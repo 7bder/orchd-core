@@ -281,12 +281,12 @@ def derive_delta(
         raise ValueError(f"task_id 非法：{task_id!r}")
     cfg = config or face_config(root, face)
     path = cfg.delta_dir / f"{task_id}.json"
-    added = {
+    added: dict[str, Any] = {
         "hard": _normalize_added(added_hard),
         "delayed": _normalize_added(added_delayed),
         "dynamic_imports": [],
     }
-    removed = {
+    removed: dict[str, Any] = {
         "hard": _normalize_added(removed_hard),
         "delayed": _normalize_added(removed_delayed),
     }

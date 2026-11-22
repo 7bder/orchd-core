@@ -287,6 +287,7 @@ def _guard_shared_entry_coverage(
         # E030 降级痕，未触及 conftest 时 eager 构造会给每个任务平白加一条噪音。
         changed_posix = {str(path).replace("\\", "/") for path in changed}
         touches_global = bool(changed_posix & set(GLOBAL_SHARED_FILES))
+        baseline_gaps: list[dict[str, Any]] | None
         if not project_root:
             baseline_gaps = None
         elif not touches_global:

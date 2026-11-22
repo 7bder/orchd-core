@@ -229,7 +229,7 @@ def _rule_verify_failed(ctx: GateContext) -> tuple[Gap, ...]:
 
 
 def _rule_verify_budget(ctx: GateContext) -> tuple[Gap, ...]:
-    if None in (ctx.verify_elapsed_s, ctx.verify_budget_s):
+    if ctx.verify_elapsed_s is None or ctx.verify_budget_s is None:
         return ()
     if ctx.verify_elapsed_s <= ctx.verify_budget_s:
         return ()

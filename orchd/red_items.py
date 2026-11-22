@@ -363,6 +363,7 @@ def collect_red_items(
         items 按 source → subject → id 排序，同一输入重复计算字节稳定。
     """
     root = Path(project_root) if project_root is not None else None
+    resolved_orchd: Path | None
     if orchd_dir is not None:
         resolved_orchd = Path(orchd_dir)
     else:

@@ -373,7 +373,7 @@ def _tx_step_remove_worktree(
         # W-7 + P7 AC3：回收前主动切出（主工作树优先，其次父目录），释放目录锁。
         _escape_info = _escape_task_dir(wt_path, stable_wt)
         cwd_self_healed = bool(_escape_info["escaped"])
-    if cwd_self_healed:
+    if cwd_self_healed and _escape_info is not None:
         recycle_log.append({
             "action": "cwd_self_heal",
             "task_id": task_id,

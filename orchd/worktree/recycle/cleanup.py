@@ -185,10 +185,10 @@ def _register_worktree_residual(
         existing = _read_worktree_residual_registry(store_root)
     except Exception:  # 读取端永不阻断登记（坏表按空表处理）
         existing = []
-    for entry in existing:
-        if entry.get("task_id") == task_id and entry.get("path") == target:
+    for existing_entry in existing:
+        if existing_entry.get("task_id") == task_id and existing_entry.get("path") == target:
             return {"registered": False, "duplicate": True,
-                    "count": len(existing), "entry": entry, "error": None}
+                    "count": len(existing), "entry": existing_entry, "error": None}
     diagnostics: dict[str, Any] = {
         key: record.get(key)
         for key in _FAILURE_FIELD_KEYS if record.get(key) not in (None, "", [], {})

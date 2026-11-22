@@ -315,6 +315,16 @@ def _claim_precheck(
                     "hint": role_error,
                 }],
             )
+    if role is None:
+        raise OrchdError(
+            ErrorCode.E007,
+            f"claim_role_required: task '{task_id}' 无法从状态派生角色",
+            [{
+                "reason": "claim_role_required",
+                "task_id": task_id,
+                "status": status_now,
+            }],
+        )
     # task-debug-claim-type-guard：``--type`` 只在**审查认领**路径有意义。实现认领分支
     # 从不消费该参数（历史行为：静默丢弃），于 agent 而言表现为「带了 --type 却按实现
     # 认领」，只能事后 retract（账本实证：task-gate-evidence-unify 08:55:29 CLAIMED →
@@ -535,7 +545,8 @@ def _design_reviewed_ids(store: Store, tasks: list[dict[str, Any]]) -> set[str]:
             continue
         if ev.get("verdict") != "APPROVED":
             continue
-        design_id = design_of.get(ev.get("task_id"))
+        raw_task_id = ev.get("task_id")
+        design_id = design_of.get(raw_task_id) if isinstance(raw_task_id, str) else None
         if design_id:
             reviewed.add(design_id)
     return reviewed

@@ -22,7 +22,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from orchd import docs_manifest
 from orchd.facts import code_digest as _code_digest
@@ -299,8 +299,8 @@ class _Deriver:
             for _form, ref in extract_md_references(
                     path.read_text(encoding="utf-8", errors="replace")):
                 try:
-                    target_rel = (path.parent / ref.split("#", 1)[0]).resolve()
-                    target_rel = target_rel.relative_to(self.root).as_posix()
+                    resolved = (path.parent / ref.split("#", 1)[0]).resolve()
+                    target_rel = resolved.relative_to(self.root).as_posix()
                 except (ValueError, OSError):
                     continue
                 if target_rel in self.files:
@@ -539,7 +539,7 @@ def closure_check(root: Path | str, plan: Mapping | None = None) -> dict:
 
 _CAPABILITY_PREFIXES = ("orchd/", "rules/", "templates/", "schema/", "skill-", "SKILL.md",
                         ".orchd/", "docs/_generated/", "release/install.py")
-HOST_PARITY_CAPABILITIES: tuple[dict[str, object], ...] = (
+HOST_PARITY_CAPABILITIES: tuple[dict[str, Any], ...] = (
     {"capability": "package-closure", "dims": PARITY_DIMENSIONS},
     {"capability": "docs-manifest", "dims": ("structured_output", "docs_validation")},
     {"capability": "repo-role", "dims": ("structured_output", "docs_validation")},
@@ -612,7 +612,7 @@ def host_parity_gaps(root: Path | str, files_to_edit: Iterable[str]) -> list[dic
         return gaps
     for spec in HOST_PARITY_CAPABILITIES:
         capability = str(spec["capability"])
-        for dimension in spec["dims"]:  # type: ignore[union-attr]
+        for dimension in spec["dims"]:
             name = f"test_parity_{capability.replace('-', '_')}_{dimension}"
             if name not in implemented:
                 gaps.append({"code": FAILURE_CODE, "kind": "parity_missing",

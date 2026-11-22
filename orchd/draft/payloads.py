@@ -132,6 +132,9 @@ def _load_card(
             diags.append(_diag("E007", "warn", "intent.overrides 必须是 JSON 对象"))
         return "intent", card, provenance
 
+    if proposal_path is None:
+        diags.append(_diag("E007", "block", "proposal 路径缺失"))
+        return "proposal", None, {}
     data, load_diags = _read_json_file(proposal_path, "proposal")
     diags.extend(load_diags)
     if data is None:
@@ -174,7 +177,7 @@ def check_payload(
     else:
         # schema 缺失已 fail-closed（E001）：不再解析输入卡（派生依赖 schema 字段集）。
         mode, card, provenance = None, None, {}
-    extras = {
+    extras: dict[str, Any] = {
         "verify": {"proposed_command": None, "tests": [], "basetemp_issues": [],
                    "preview": None},
         "depends_on": {"candidates": []},

@@ -84,7 +84,7 @@ def record_degraded_override(
     entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把一条 ``failed`` 降级改标为 ``overridden`` 并返回审计条目（D2 / AC5）。"""
-    audit = {
+    audit: dict[str, Any] = {
         "guard": guard_name,
         "status": GUARD_STATUS_OVERRIDDEN,
         "code": ErrorCode.E030.name,

@@ -35,6 +35,7 @@ class _StoreChecksMixin:
     orchd_dir: Path
     backend: StorageBackend
     _line_count: int | None
+    _line_count_gen: int
 
     if TYPE_CHECKING:
         @property

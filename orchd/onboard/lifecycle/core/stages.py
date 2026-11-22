@@ -176,7 +176,6 @@ def _guard_hook_runtime_preflight(
         hint=payload.get("hint") or None,
     )
     entry[SOURCE_FIELD] = payload.get(SOURCE_FIELD, "")
-    return entry
 
 
 def _guard_design_done_gate(

@@ -519,6 +519,16 @@ def _cmd_claim(args, tasks, orchd_dir, master, store, agent_id) -> dict:
                 HINT_KEY: _role_error,
             }],
         )
+    if role is None:
+        raise OrchdError(
+            ErrorCode.E007,
+            f"claim_role_required: task '{args.task}' 无法从状态派生角色",
+            [{
+                "reason": "claim_role_required",
+                TASK_ID_KEY: args.task,
+                STATUS_KEY: _status_now,
+            }],
+        )
     try:
         agent_id = _require_agent_id(orchd_dir)
     except OrchdError as exc:

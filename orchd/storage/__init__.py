@@ -26,7 +26,7 @@ import os
 import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 #: 归档文件名（账本根下，与 ``_ledger.jsonl`` 同级）。
 ARCHIVE_FILENAME = LEDGER_ARCHIVE_FILE
@@ -202,6 +202,18 @@ def _accumulate_archive_event(
     return count + 1
 
 
+@overload
+def _scan_archive_file(
+    path: Path, *, retain: Literal[True]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]: ...
+
+
+@overload
+def _scan_archive_file(
+    path: Path, *, retain: Literal[False]
+) -> tuple[int, list[dict[str, Any]]]: ...
+
+
 def _scan_archive_file(
     path: Path, *, retain: bool
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | tuple[int, list[dict[str, Any]]]:
@@ -339,7 +351,7 @@ def archive_event_count(store_dir: Path | str) -> int:
         cached = _cached_archive(key)
         if cached is not None:
             return len(cached[0])
-    count, _corrupt = _scan_archive_file(path, retain=False)  # type: ignore[misc]
+    count, _corrupt = _scan_archive_file(path, retain=False)
     return int(count)
 
 

@@ -843,7 +843,7 @@ def engine_managed_write_paths(project_root: Path | str) -> tuple[str, ...]:
     )
 
 
-def is_engine_managed_write(path: Any, writes: Sequence[str]) -> bool:
+def is_engine_managed_write(path: Any, writes: Iterable[str]) -> bool:
     """路径是否属引擎物化写集（精确或 ``dir/`` 目录前缀；与 identity 同口径）。"""
     key = _normalize_identity_path(path)
     if not key:
@@ -944,6 +944,7 @@ def task_engine_writes(project_root: Path | str, task_id: str) -> tuple[str, ...
     if not task_id:
         return ()
     entries = list(task_delta_files(project_root, task_id))
+    done_sync_document_paths: Any = None
     try:
         from orchd.docs_manifest import done_sync_document_paths
     except Exception:  # noqa: BLE001 - 真源不可用退化为仅增量（不静默放宽）
@@ -981,7 +982,7 @@ def filter_engine_managed_artifacts(
     ]
 
 
-def is_engine_managed_artifact(path: Any, writes: Sequence[str]) -> bool:
+def is_engine_managed_artifact(path: Any, writes: Iterable[str]) -> bool:
     """路径是否命中引擎物化主产物（只判精确文件；``dir/`` 项放行增量目录内文件）。"""
     if not isinstance(path, str):
         return False

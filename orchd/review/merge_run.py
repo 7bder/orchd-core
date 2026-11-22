@@ -793,10 +793,11 @@ def _materialize_entry(
                 if entry.companions and engine_repo
                 else None
             )
-            for companion in entry.companions if body is not None else ():
-                if _refresh_deps_conventions(root, companion, body):
-                    written.append(companion)
-                    conventions_refreshed = True
+            if body is not None:
+                for companion in entry.companions:
+                    if _refresh_deps_conventions(root, companion, body):
+                        written.append(companion)
+                        conventions_refreshed = True
         elif entry.kind == "census":
             backups = _snapshot_delta_files(root, entry.delta_dir)
             written, deleted, census_delta = _materialize_census(root, entry)
@@ -1156,7 +1157,12 @@ def _review_submit_merge_run(
         if auto and auto.get("resolved"):
             auto_resolved = True
         else:
-            conflict_files = (auto or {}).get("conflict_files") or merge_result.get("files", [])
+            fallback_files = ((auto or {}).get("conflict_files")
+                              or merge_result.get("files", []))
+            conflict_files = (
+                [str(item) for item in fallback_files]
+                if isinstance(fallback_files, list) else []
+            )
             # task-merge-tests-union-and-reviewer-fallback [fallback]：
             # 审查者显式授权解冲突兜底。仅在 authorize_reviewer_resolve=True
             # 时尝试解 REVIEW-RESOLVE 标记段，保留双方内容；只提交冲突文件。

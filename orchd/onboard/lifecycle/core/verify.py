@@ -270,14 +270,11 @@ def _build_verify_plan(
         )
     ]
     verify_command = str(task_def.get("verify_command") or "")
-    common = {
-        "budget": budget,
-        "cwd": str(project_root) if project_root is not None else None,
-    }
-    plan = plan_verify(changed, verify_command, collect=False, **common)
+    cwd = str(project_root) if project_root is not None else None
+    plan = plan_verify(changed, verify_command, collect=False, budget=budget, cwd=cwd)
     if _selection_enabled() and plan.tier == TIER_TARGETED:
         # 只有可能缩面的 targeted 才付 collect-only 的成本；shared / full 直接全量。
-        plan = plan_verify(changed, verify_command, collect=True, **common)
+        plan = plan_verify(changed, verify_command, collect=True, budget=budget, cwd=cwd)
     return plan
 
 
@@ -583,7 +580,7 @@ def rerun_verify_at_head(
             ),
         })
     started = time.monotonic()
-    base = {
+    base: dict[str, Any] = {
         "budget": verify_timeout,
         "plan": plan_record,
         "budget_source": budget_source,

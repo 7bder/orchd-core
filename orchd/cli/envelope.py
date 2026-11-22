@@ -123,7 +123,8 @@ def build(
     data = dict(payload) if isinstance(payload, Mapping) else {"result": payload}
     error = data.get("error")
     ok = not isinstance(error, Mapping)
-    code = SUCCESS_CODE if ok else str(error.get("code") or "E999")
+    error_map = error if isinstance(error, Mapping) else {}
+    code = SUCCESS_CODE if ok else str(error_map.get("code") or "E999")
     warnings = data.get("warnings")
     envelope: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

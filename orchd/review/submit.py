@@ -269,7 +269,7 @@ def _shortcircuit_record(
     task_id: str,
     decision: dict[str, Any],
     comments: str | None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """构造熔断 APPROVED 事件与响应块（不写 ``review_type`` = unified 收口语义）。
 
     事件字段 ``shortcircuit=true`` + ``shortcircuit_source_event_id``（第 N 轮打回

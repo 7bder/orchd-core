@@ -89,7 +89,8 @@ def _weight_of(
 ) -> tuple[float, bool]:
     """返回 ``(权重, 是否缺省补数)``；非数 / ≤0 一律补 ``default_weight`` 并记账。"""
     raw = task.get(weight_field)
-    if not _is_number(raw) or float(raw) <= 0:
+    if (not isinstance(raw, (int, float))
+            or isinstance(raw, bool) or float(raw) <= 0):
         return float(default_weight), True
     return float(raw), False
 

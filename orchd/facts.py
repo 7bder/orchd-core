@@ -219,7 +219,8 @@ def _release_block(project_root: Path, orchd_dir: Path) -> dict[str, Any]:
         reasons.append("snapshot_without_tag")
     # 凭据可能被手改/旧版本写坏：steps 必须是「key → 对象」；非对象项丢弃（丢弃即重跑，
     # fail-closed），否则下游 .get 会抛 AttributeError。
-    raw_steps = snapshot.get("steps") if isinstance(snapshot.get("steps"), dict) else {}
+    raw_steps: object = snapshot.get("steps")
+    raw_steps = raw_steps if isinstance(raw_steps, dict) else {}
     steps = {
         str(key): value for key, value in raw_steps.items() if isinstance(value, dict)
     }
@@ -410,11 +411,12 @@ def _summary_block(per_task: dict[str, dict[str, Any]]) -> dict[str, Any]:
             number for number in (_numeric(row.get(key)) for row in per_task.values())
             if number is not None
         ]
+        p90 = _p90(values) if values else None
         out[key] = {
             "count": len(values),
             "mean": _round6(statistics.fmean(values)) if values else None,
             "median": _round6(float(statistics.median(values))) if values else None,
-            "p90": _round6(_p90(values)) if values else None,
+            "p90": _round6(p90) if p90 is not None else None,
             "max": max(values) if values else None,
         }
     return out
@@ -560,10 +562,10 @@ def select_task_ids(
         ]
 
     if last is not None:
-        timed = [
-            (task_id, _parse_iso(last_ts[task_id]))
+        timed: list[tuple[str, datetime]] = [
+            (task_id, ts)
             for task_id in candidates
-            if task_id in last_ts and _parse_iso(last_ts[task_id]) is not None
+            if (ts := _parse_iso(last_ts.get(task_id))) is not None
         ]
         timed.sort(key=lambda item: item[1], reverse=True)
         recent = {task_id for task_id, _ts in timed}

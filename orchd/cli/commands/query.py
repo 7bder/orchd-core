@@ -600,13 +600,13 @@ def _cmd_status(args, tasks, orchd_dir, master, store, agent_id) -> dict | None:
             raise OrchdError(
                 ErrorCode.E007,
                 "status --wait 需要指定任务 id",
-                f"status <task-id> --wait --timeout {int(STATUS_WAIT_TIMEOUT_S)}",
+                [{HINT_KEY: f"status <task-id> --wait --timeout {int(STATUS_WAIT_TIMEOUT_S)}"}],
             )
         if not any(t.get(ID_FIELD) == args.task for t in tasks):
             raise OrchdError(
                 ErrorCode.E007,
                 f"status --wait 的任务不存在：{args.task}",
-                "status --text 查看可用任务 id",
+                [{HINT_KEY: "status --text 查看可用任务 id"}],
             )
         wait_info = _wait_for_task_change(
             store, args.task,

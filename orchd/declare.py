@@ -442,6 +442,7 @@ def engine_generated_entries(
     exempt = sorted(g.path for g in plan.missing if g.kind == KIND_EXEMPT_FILES)
     declared = {normalize_path(item) for item in plan.declared}
     files_added: list[str] = []
+    done_sync_document_paths: Any = None
     try:
         from orchd.docs_manifest import done_sync_document_paths
     except Exception:  # noqa: BLE001 - 真源不可用退化为旧行为（不阻断 adopt）

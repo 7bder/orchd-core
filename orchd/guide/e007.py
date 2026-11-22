@@ -90,6 +90,8 @@ def e007_guidance_override(detail: Any) -> dict[str, Any] | None:
     entry = E007_REASON_GUIDANCE.get(reason) if isinstance(reason, str) else None
     if entry is not None:
         return {**entry, "hint": entry["recovery"]}
+    text: str | None
+    read: tuple[str, ...]
     if reason == "stale_base":
         text, read = stale_base_recovery(detail), ("rules/git.md",)
     elif reason == "invalid_state" or reason in (None, "invalid_usage"):

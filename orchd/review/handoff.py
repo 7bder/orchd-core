@@ -710,7 +710,7 @@ def _load_public_task(
 def build_review_handoff(
     task_id: str | Store,
     root: Path | str | None = None,
-    phase: str | None = None,
+    phase: str | dict[str, Any] | None = None,
     *args: Any,
     **kwargs: Any,
 ) -> dict[str, Any]:

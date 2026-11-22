@@ -935,7 +935,8 @@ def _scope_text(facts: dict) -> str:
     info = scope if isinstance(scope, dict) else {}
     mode = str(info.get("mode") or "")
     if mode == "batch":
-        ids = info.get("task_ids") if isinstance(info.get("task_ids"), list) else []
+        raw_ids = info.get("task_ids")
+        ids: list = raw_ids if isinstance(raw_ids, list) else []
         unknown = info.get("unknown_task_ids")
         if not isinstance(unknown, list):
             unknown = []
@@ -961,7 +962,8 @@ def render_efficiency_report(facts: dict, statistic: str = PHASE_GATE_STATISTIC)
     rows = efficiency_rows(facts, statistic=statistic)
     gate, unmet = phase_gate(rows)
     scope_block = _scope_block(facts)
-    scope_info = scope_block.get("scope") if isinstance(scope_block.get("scope"), dict) else {}
+    raw_scope = scope_block.get("scope")
+    scope_info: dict = raw_scope if isinstance(raw_scope, dict) else {}
     summary = scope_block.get("summary")
     if not isinstance(summary, dict):
         summary = None
@@ -1024,9 +1026,9 @@ def render_efficiency_report(facts: dict, statistic: str = PHASE_GATE_STATISTIC)
             "|---|" + "---|" * len(metric_keys),
         ]
         for task_key in scope_info["task_ids"]:
-            row = per_task.get(str(task_key))
+            task_row = per_task.get(str(task_key))
             cells = " | ".join(
-                _format_value(row.get(key), "") if isinstance(row, dict) else "n/a"
+                _format_value(task_row.get(key), "") if isinstance(task_row, dict) else "n/a"
                 for key in metric_keys
             )
             lines.append(f"| {task_key} | {cells} |")
@@ -1059,7 +1061,8 @@ def render_efficiency_doc(facts: dict) -> str:
     """
     rows = efficiency_rows(facts)  # 键集合同等校验 + 稳定列（label / target / source）
     by_key = {str(row["key"]): row for row in rows}
-    scope = facts.get("scope") if isinstance(facts.get("scope"), dict) else {}
+    raw_scope = facts.get("scope")
+    scope: dict = raw_scope if isinstance(raw_scope, dict) else {}
     task_id = scope.get("task_id")
     scope_text = f"单卡 `{task_id}`" if task_id else "全量账本"
     lines = [

@@ -545,16 +545,16 @@ def _cmd_check(args: argparse.Namespace) -> tuple[dict, int]:
             design_id: texts[design_id]
         } if design_id in texts else {}
         for task_item in (master.raw.get("tasks") or []):
-            refs = [item for item in (task_item.get("design_refs") or [])
-                    if item.get("design_id") == design_id]
-            if refs:
+            design_refs = [item for item in (task_item.get("design_refs") or [])
+                           if item.get("design_id") == design_id]
+            if design_refs:
                 # 终态卡（completed/cancelled）的 version/hash 漂移只是审计信息：
                 # 卡已关闭、不再走 claim/done 门禁，stale 引用不应阻断全量 check
                 # （task-design-ref-audit-scope）。其余真实缺陷照旧阻断。
                 terminal = str(statuses.get(str(task_item.get("id")), "pending")) in (
                     "completed", "cancelled")
                 ref_issues = design_check.check_design_refs(
-                    refs, refs_by_design, require_version=True, terminal=terminal)
+                    design_refs, refs_by_design, require_version=True, terminal=terminal)
                 blocking = [issue for issue in ref_issues
                             if issue.label != "design_ref_stale_audit"]
                 for issue in ref_issues:

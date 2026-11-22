@@ -346,17 +346,17 @@ def evaluate(context: GuardEvalContext) -> tuple[GuardFinding, ...]:
             policy.shared_registry, changed, context.verify_cmd
         )
     )
-    for gap in gaps:
+    for coverage_gap in gaps:
         findings.append(
             GuardFinding(
                 guard=GUARD_NAME,
                 message=(
-                    f"共享入口 {gap['shared_entry']} 已改动，但 verify_command 未覆盖"
-                    f"登记测试 {gap['required_test']}（宿主 drift 配置）"
+                    f"共享入口 {coverage_gap['shared_entry']} 已改动但 verify_command 未覆盖"
+                    f"登记测试 {coverage_gap['required_test']}，已阻断 drift 门禁；"
                 ),
                 context={
                     "rule": RULE_SHARED_ENTRY,
-                    **gap,
+                    **coverage_gap,
                     "blocking": blocking,
                     "mode": policy.mode,
                 },

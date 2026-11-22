@@ -144,14 +144,14 @@ def _check_host_entry(entry: docs_manifest.DocArtifact, root: Path) -> dict | No
     ``artifact_missing``（drift）；其余档记 ``host_optional_missing``（调用方
     计入 skipped、不计 checked），合法缺省在输出可见且不虚增比对计数。
     """
-    files = _install_manifest_files(root)
+    files = _install_manifest_files(root) or {}
     # 宿主清单键为 .orchd/ 相对路径（rules/*.md 等），注册表产物路径为引擎仓形态
     # （.orchd/rules/*.md）：两形态归一后再查表（task-host-inheritance-closeout）。
     expected = None
     manifest_key = None
     for candidate in (entry.artifact,
                       entry.artifact.removeprefix(".orchd/")):
-        if candidate and (files or {}).get(candidate):
+        if candidate and files.get(candidate):
             expected = files[candidate]
             manifest_key = candidate
             break

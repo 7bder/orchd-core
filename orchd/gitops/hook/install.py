@@ -283,9 +283,10 @@ def ensure_hook_current(
         from .runtime import _is_orchd_hook
 
         hooks_dir, fail = _resolve_hooks_dir_checked(project_root, "hook_current")
-        if fail is not None:
+        if fail is not None or hooks_dir is None:
+            reason = fail.get("reason") if fail is not None else "hooks_dir_unavailable"
             return {"checked": False, "reason": "hooks_dir_unavailable",
-                    "error": fail.get("reason")}
+                    "error": reason}
         hook_path = hooks_dir / _HOOK_FILENAME
         if not hook_path.is_file():
             return {"checked": False, "reason": "not_installed",

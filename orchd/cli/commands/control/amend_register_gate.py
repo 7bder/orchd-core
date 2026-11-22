@@ -510,15 +510,15 @@ def _amend_register_gate(
             shared_entry_preflight,
         )
 
-        for tid in changed:
-            task = next((t for t in master.tasks if t.get("id") == tid), None)
+        for changed_tid in changed:
+            task = next((t for t in master.tasks if t.get("id") == changed_tid), None)
             if not isinstance(task, dict):
                 continue
             warning = preflight_warning(
                 shared_entry_preflight(
                     project_root, task.get("files_to_edit") or [],
                     task.get("verify_command") or ""),
-                tid,
+                changed_tid,
             )
             if warning:
                 surface_warnings.append(warning)
@@ -682,20 +682,20 @@ def _amend_register_gate(
             # 从 path（$.tasks[i].verify_command）解析任务 index → 定位 task id
             import re as _re
             m_idx = _re.search(r"\$\.tasks\[(\d+)\]", qe.path)
-            tid = None
+            qe_tid: str | None = None
             if m_idx:
                 idx = int(m_idx.group(1))
                 if 0 <= idx < len(master.tasks):
-                    tid = master.tasks[idx].get("id")
+                    qe_tid = master.tasks[idx].get("id")
             # grandfather：仅 changed 任务阻断，存量（未变更）命中跳过
-            if tid is not None and tid in changed_set:
+            if qe_tid is not None and qe_tid in changed_set:
                 blocking_errors.append({
                     "code":
                     qe.code.name,
                     "path":
                     qe.path,
                     "message":
-                    f"task '{tid}': {qe.message}",
+                    f"task '{qe_tid}': {qe.message}",
                 })
 
     if blocking_errors:

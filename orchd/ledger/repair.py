@@ -67,7 +67,7 @@ def _coerce(value: Any, expected: str) -> Any:
     raise ValueError(f"未登记的目标类型：{expected}")
 
 
-def _append_audit(project_root: Path, etype: str, **extra: Any) -> None:
+def _append_audit(project_root: Path | str, etype: str, **extra: Any) -> None:
     """把修复审计写入独立 journal（不混入任务账本，避免改变 replay 语义）。"""
     path = _ledger_path(project_root).with_name("_schema_repair.jsonl")
     record = {

@@ -11,7 +11,7 @@ from .proposals import _apply_compiled_proposal, _apply_register_proposals
 
 def _amend_admission(
     args, orchd_dir: Path, master, store,
-) -> tuple[Any, Any, Path, Path, Any, Path, str | None, str | None, Any, Any]:
+) -> tuple[Any, Any, Path, Path, Any, Path, str | None, str | None, Any, Any, int]:
     """amend 准入段：分支守卫 / canonical 目标解析 / HEAD 快照 / 修订通道前置
     （原 _amend_impl 体 L442-541）。
 

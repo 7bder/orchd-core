@@ -59,7 +59,8 @@ def _collect_validation_diags(
                 path.startswith(task_path + "[")):
             continue
         code = getattr(getattr(err, "code", None), "name", "E007")
-        level = level_by_code.get(getattr(err, "code", None), "block")
+        raw_code = getattr(err, "code", None)
+        level = level_by_code.get(raw_code, "block") if isinstance(raw_code, ErrorCode) else "block"
         out.append(_diag(code, level, str(getattr(err, "message", "")),
                          task=task_id, path=path))
     return out

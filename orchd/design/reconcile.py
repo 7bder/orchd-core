@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from orchd.design import check as design_check
 
@@ -121,9 +121,9 @@ def _cycle(graph: Mapping[str, set[str]], candidates: Iterable[str]) -> list[str
                 return found if wanted & set(found) else None
             if dep in done or dep not in graph:
                 continue
-            found = visit(dep)
-            if found:
-                return found
+            nested = visit(dep)
+            if nested:
+                return nested
         stack.pop()
         visiting.discard(node)
         done.add(node)
@@ -160,7 +160,7 @@ def stale_conflicts(proposal: Mapping[str, Any], *, master_head: str | None,
 
 def _umbrella_conflicts(proposal: Mapping[str, Any],
                         existing: Mapping[str, Mapping[str, Any]],
-                        cards: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+                        cards: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     umbrella = proposal.get("umbrella")
     if not isinstance(umbrella, str) or umbrella not in existing:
         return []
@@ -174,7 +174,7 @@ def _umbrella_conflicts(proposal: Mapping[str, Any],
         f"伞包 {umbrella} 未覆盖提案卡：{', '.join(missing)}", umbrella)]
 
 
-def _manifest_gaps(cards: list[Mapping[str, Any]],
+def _manifest_gaps(cards: Sequence[Mapping[str, Any]],
                    existing: Mapping[str, Mapping[str, Any]],
                    statuses: Mapping[str, str]) -> list[dict[str, Any]]:
     sources = {str(card.get("source")) for card in cards if card.get("source")}

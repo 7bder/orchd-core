@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from typing import Never
 
 from orchd import __version__
 from orchd.cli.commands import register as _register_commands
@@ -32,7 +33,7 @@ class _OrchdArgumentParser(argparse.ArgumentParser):
     #: 本次解析的 argv（直调 ``main([...])`` 时 sys.argv 是宿主进程的）
     orchd_argv: list[str] = []
 
-    def error(self, message: str) -> None:  # noqa: D401 - argparse 钩子
+    def error(self, message: str) -> Never:  # noqa: D401 - argparse 钩子
         self.print_usage(sys.stderr)
         sys.stderr.write(f"{self.prog}: error: {message}\n")
         raise UsageError(message, argv=self.orchd_argv or list(sys.argv[1:]))
@@ -58,7 +59,7 @@ def _resolve_version() -> str:
     return __version__
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser() -> _OrchdArgumentParser:
     """构建 argparse 解析器并注册全部子命令。
 
     顶层参数（--version / --guidance）在此定义；子命令注册委托给
