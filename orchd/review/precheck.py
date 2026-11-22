@@ -25,6 +25,7 @@ def _review_submit_precheck(
     comments: str | None,
     project_root: Path | None,
     rework_scope: str | None,
+    allow_reclaimed: bool = False,
 ) -> dict[str, Any]:
     """review 提交前置门（原 _review_submit_impl 主 try 体 L670-774，17 条语句）。
 
@@ -32,6 +33,13 @@ def _review_submit_precheck(
     基线与当前分支 tip 漂移检测 → CHANGES_REQUESTED 空意见门 → 自审事实判定 →
     rework_scope 仅 code 打回可携带的形态门。返回 5 名供事件段使用；
     段内全部 E007 站点带机读 reason（登记表见 tests/test_e007_reasons.py）。
+
+    ``allow_reclaimed``（task-materialize-failure-diagnostics）：「merge 已落地、
+    上次记账失败」的重试通道。调用方**必须先验证** ``task/<id>`` 已是 trunk 祖先
+    才可置 True；此时审查认领可能已随租约回收（watchdog/retract 清理），若仍按
+    「review not claimed by this session」拒绝，唯一出路只剩 ``force-status`` 力控，
+    审计链断裂。放宽的只是「认领记录存在性」，自审门与 lineage 门
+    （``_finalize_precheck``）逐字不变：伪造 lineage 仍 E016。
     """
     integrity_warnings = store.check_integrity()
     state = store.replay()
@@ -43,6 +51,33 @@ def _review_submit_precheck(
         return _recent_transitions(store, task_id, derived=derived)
 
     if not ts or ts.status != "in_review":
+        # task-control-plane-compensate：控制面事务化后，in_review→pending 的
+        # force-status 会在同锁内级联撤回审查认领。此时 reviewer 再提交不应得到
+        # 泛化 E007 invalid_state，而应明确告知「认领已被力控级联撤回」并给出
+        # 重新 claim 的可操作路径（与 hook 的 review_freeze 派生标记同源：
+        # 两者都以未撤回事件流的派生视图为准，不再各 grep 一份原始账本）。
+        from orchd.ledger.store_apply import latest_force_status_event
+
+        forced = latest_force_status_event(store, task_id)
+        cascaded = list((forced or {}).get("cascade_event_ids") or [])
+        if forced and cascaded:
+            raise OrchdError(
+                ErrorCode.E007,
+                f"review_claim_cascaded: task '{task_id}' 的审查认领已被 force-status "
+                f"'{forced.get('event_id')}' 级联撤回（目标状态 "
+                f"{forced.get('target_status')}），本次审查提交未落账",
+                [{"reason": "review_claim_cascaded",
+                  "task_id": task_id,
+                  "force_event_id": forced.get("event_id"),
+                  "cascade_event_ids": cascaded,
+                  "target_status": forced.get("target_status"),
+                  "actual_status": ts.status if ts else "pending",
+                  "recent_transitions": _err_transitions(),
+                  "hint": "审查认领已被力控级联撤回：待实现者重新 claim 并 done 后，"
+                          "执行 python .orchd/__main__.py request 取候选，再运行 "
+                          f"python .orchd/__main__.py claim --task {task_id} --confirm "
+                          "重新认领审查（不要复用旧认领）"}],
+            )
         raise OrchdError(
             ErrorCode.E007,
             f"invalid_state: task '{task_id}' not in_review",
@@ -73,7 +108,12 @@ def _review_submit_precheck(
         )
     else:
         claimed_other = ts.review_claimed_by != agent_id
-    if claimed_other:
+    # AC4：放宽只对「认领记录缺失」（被 retract / 租约回收）生效。
+    # 他人在册认领一律拒绝——且必须在 merge/materialize **之前**拒（否则先跳过
+    # merge、真跑 materialize，再在 finalize 软失败，正是本卡要消灭的
+    # 「物化已落、账未落」）。
+    claim_record_missing = ts.review_claimed_by is None
+    if claimed_other and not (allow_reclaimed and claim_record_missing):
         raise OrchdError(
             ErrorCode.E007,
             f"invalid_state: review not claimed by this session "

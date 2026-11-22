@@ -82,6 +82,24 @@ Windows 下同样用正斜杠（`c:/path/to/repo/.githooks`）；每台机器 / 
 
 > `core.hooksPath` 属本地配置，不入库、不共享；若仓库已自定义为别的 hooks 目录，请沿用自定义目录，不要强行改为 `.githooks`。
 
+## 宿主身份注入（会话身份复合派生）
+
+宿主接入层必须为每个**实现对话**注入 `ORCHD_SESSION_ID`（值 = `orchd session start` 返回的 `session_token`）；写命令 runtime 硬校验，缺失 / 停用 / 过期分别 E033 `session_not_found` / `session_inactive` / `session_expired`。
+
+**推荐做法（按可用性降级）**
+
+1. 显式对话码：注入 `ORCHD_CONVERSATION_ID`（每对话唯一，最高优先）。
+2. 宿主原生对话码：让引擎读取默认 allowlist `CODEBUDDY_SESSION_ID` → `CLAUDE_SESSION_ID`（首个非空）；自定义变量名用 `ORCHD_HOST_CONV_ENVS`（逗号分隔）运行时追加，不改默认清单。
+3. 无对话码：引擎退回 workspace 级身份（`identity_scope=workspace` + `identity_scope_unscoped` 告警，不阻断）；多个并行对话共享项目级码会造成归属混淆 / E011 忙度冲突 / E016 自审纠缠，发现后应在接入层补齐每对话码。
+
+**回滚与验证**：`ORCHD_IDENTITY_DERIVE=auto`（默认）/ `host` / `legacy`（回滚旧公式），非法值按 auto 继续并报 `identity_derive_invalid` 告警。装好后跑：
+
+```bash
+python .orchd/__main__.py session current   # 检查 identity_source / identity_scope / host_conversation_id / legacy_token_fingerprint 与 warnings
+```
+
+**宿主与开发仓等价**：同一 `(ORCHD_SESSION_ID, host_conv_id)` 在开发仓与安装后的宿主 `.orchd` 下必须得到逐字节一致的 `session_id` / `fingerprint`；无对话码时等于旧公式。契约测试 `tests/contract/test_identity_host_parity.py` 覆盖该双跑等价与 installed 面完整性（宿主未注入对话码时输出显式 `{"skipped": "identity_scope_unscoped", ...}`，不得静默跳过）。
+
 ## 初始化阶段 (first agent in a new project)
 
 1. Read `requirements.md`; run `python .orchd/__main__.py bootstrap` — outputs master schema, architect prompt, decomposition guide

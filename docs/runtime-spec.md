@@ -28,11 +28,11 @@
 | `merge-ack` | --task | 写 | 是 | merge_warning 人工销账 |
 | `restore` | --path | 写 | 是 | 受管工作树还原 |
 | `request` | --sort --phase | 只读 | 否 | 获取下一个候选任务 |
-| `claim` | --task --type --confirm | 写 | 是 | 认领任务 |
-| `done` | --task --changes | 写 | 是 | 报告任务完成 |
+| `claim` | --task --as --type --confirm | 写 | 是 | 认领任务 |
+| `done` | --task --changes --response-file | 写 | 是 | 报告任务完成（--response-file 原子落盘完整响应） |
 | `review` | --task --type --verdict | 写 | 是 | 提交审查结果 |
 | `pool` | - | 只读 | 否 | 列出就绪池 |
-| `status` | --text --audit-task | 只读 | 否 | 全局状态快照 |
+| `status` | --text --audit-task --audit-dag | 只读 | 否 | 全局状态快照 |
 | `show` | <task-id> | 只读 | 否 | 单任务卡面详情 |
 | `watchdog` | --timeout --takeover --full | 写 | 否 | 僵死任务巡检 / 接管 |
 | `doctor` | --path --fix --dry-run --backup-dir | 写 | 否 | git 仓库完整性检测 / 残留清理 |
@@ -43,8 +43,11 @@
 | `intake` | - | 写 | 是 | 提交摄入产物 |
 | `roadmap-land` | <version> | 写 | 是 | ROADMAP 规划落地为 IDEAS |
 | `context-digest` | - | 只读 | 否 | 必读面内容哈希 |
+| `facts` | --task --refresh | 只读 | 否 | L0 事实层派生投影（只读；--refresh 重算缓存） |
+| `ledger` | repair | 写 | 是 | 账本维护：ledger repair 单行 schema 修复/隔离 |
 | `ledger-compact` | --dry-run | 写 | 是 | 终态事件归档 |
 | `migrate` | --dry-run | 写 | 是 | schema 版本前移 |
+| `upgrade` | --path --check | 写 | 是 | 一站式 schema 升级（migrate+validate+doctor） |
 | `master-archive` | - | 写 | 是 | 终态任务定义归档 |
 | `storage-rollback` | - | 写 | 是 | sqlite→file 回滚 |
 | `storage-recutover` | --dry-run | 写 | 是 | 回滚残留并账 |
@@ -61,7 +64,12 @@
 | `guards` | list check init | 写 | 否 | 宿主 guard 配置与检查 |
 | `deps` | init check sync | 写 | 否 | 依赖图真源 |
 | `docs` | list check write sync | 写 | 是 | 契约文档产物清单与生成 |
+| `package` | closure | 只读 | 否 | 分发闭包静态推导与三类缺口检查（C-CLOSURE@1） |
 | `surfaces` | list validate check assemble | 写 | 是 | 落地面登记与汇总：surfaces list / validate / check / assemble |
+| `draft` | check compile | 写 | 否 | 任务卡草案诊断/编译：draft check（只读）/ draft compile（内存编译） |
+| `design` | new init adopt link unlink note approve exception revise sync check status scaffold-cards apply-cards | 写 | 是 | 设计绑定：设计卡交付物、卡级 note/exception、引用绑定与校验（design §7） |
+| `policy` | show check waive waivers | 只读 | 否 | 策略阈值真源：policy show/check；放宽审批账：policy waive / waivers |
+| `features` | list check | 只读 | 否 | 特性清单：features list（稳定 id 全量声明）/ features check（映射全覆盖门禁） |
 <!-- END GENERATED: commands-runtime-spec -->
 
 > `status` 选项语义（总览块不逐项承载）：默认仅活跃任务（pending/claimed/done/in_review）；`--all` 回退全量（含终态 completed/cancelled）；跟 task-id 输出单任务详情（与 `show` 等价）；summary 含 active + total + 六状态计数。
@@ -205,6 +213,7 @@ CLI 行为：
 - mismatched — 当 reason=capability_mismatch 时，列出就绪但能力不匹配的任务：[{task_id, requires}]
 - excluded_conflicts — 因文件冲突被排除的候选任务列表
 - cooldown_excluded — 因 retract 认领冷却期（默认 300s）被暂时排除的任务：[{task_id, retracted_at, seconds_ago}]；message 中会包含冷却归因说明
+- review_deferred — 包内豁免命中时的留痕：{count, task_ids, reason: "package_priority"}；仅当同 source 多卡包存在可领下一张、让位清审查时出现
 - guidance — 空池时附加 stop_wait 引导，明确停止等待用户指令
 
 审查者模式额外分流（存在 in_review 任务时 `request` 自动优先返回审查候选，或经 `review_priority` 提示）：
@@ -214,6 +223,9 @@ CLI 行为：
 - 字段缺失/为空（指纹身份模型，生产 `_master.json` 常态）→ 跳过名单门禁，仅按会话指纹去重；自审任务**不会成为候选**（`request` 一律排除，认领侧另有 E016 硬门）。
   `is_self_review` 字段仍落账到 `REVIEW_CLAIMED` / `REVIEW_SUBMITTED` 事件与派生状态
   `review_self_review`，但自审在 claim 阶段即被拒绝，故恒为 `false`。
+- 包内豁免（2026-11-10 修订 2026-09-20 裁定）：存在同 source 多卡包的可领实现卡时，不返回
+  `review_first`，正常返回实现候选并附加 `review_deferred`（reason=`package_priority`）；
+  无可领包卡时行为与上述审查优先语义完全一致。
 ```
 
 ```
@@ -259,7 +271,7 @@ Agent 将 candidate + prompt 呈现给人。人作出判断：
          {"path": ".orchd/shared/conventions.md", "priority": "reference", "hint": "编码规范（高风险领域自动附加）"}
        ],
        "files_to_edit": ["src/ringbuffer.py"],
-       "review_comments": "如果有历史审查意见（含打回历史），内联在此",
+       "review_comments": "最后一轮为原文；更早轮次为 [R…] 存根（含完整 event_id / chars 与一句话结论，仅作导航）；需要原文回取：review --show --task <id> --event <event_id>",
        "previous_changes": "上一个实现者的 changes_description（如果是返工任务）"
      }
 
@@ -577,7 +589,8 @@ orchd review --task {task_id} --type spec|code --verdict APPROVED|CHANGES_REQUES
     -> append REVIEW_SUBMITTED(type, CHANGES_REQUESTED, comments)
     -> 任务回到就绪池
     -> 更新 checkpoint
-    -> 下次实现者 request 时，review_comments + previous_changes 内联返回
+    -> 下次实现者 request 时，review_comments（末轮原文 + 历史轮 [R…] 存根）+
+       previous_changes 内联返回；存根需原文时 review --show --event 回取，不得仅凭存根判定
     -> 返工后无论哪一轮被打回，DONE 后均重新进入 spec review -> code review 两轮完整审查
        （v1 策略：简单且安全；不记录"已通过的审查阶段"）
 
@@ -867,3 +880,47 @@ Orchd 运行时存在四类独立锁文件，均落于**共享账本根**（cont
 **活性判定**：新式锁（含 `flock_active` 标记）优先以非阻塞 OS flock 探活判定是否 stale；缺失标记的旧纯 JSON 锁按 timeout / no_active_task 兼容判定，不误清。
 
 **.gitignore**：全部运行时锁形态（`.session-*.lock` / `.session.lock` / `.session.gate.lock` / `.intake.lock` / `.lock`）已在 `.gitignore` 覆盖；误提交（如 504e39c 历史教训）需从 git 索引移除并保留本地文件。
+
+## 4. 策略阈值注册表（policy，task-policy-limits-registry）
+
+数值阈值的单一真源 = `orchd/policy/limits.py::LIMITS`；下表由注册表生成（勿手改，块外正文不受影响）。
+查询 / 自校验：`policy show --markdown`（人读）、`policy show --json`（机器读）、`policy check`（违规非零退出）。
+**接线状态**：真源由 `task-policy-limits-registry` 建立，消费点由 `task-policy-limits-wire` 全部改为
+`policy.get(name)` / `policy.value(name)` 读取（无就地字面量，由 `tests/test_policy_no_hardcoded_limits.py` 的 AST 扫描锁定）；
+默认值与接线前逐字一致（`tests/test_policy_limits.py` 锁定），读取期只判正数、不按硬上限钳制（钳制留给 waiver 通道）。
+
+<!-- BEGIN GENERATED: limits-runtime-spec -->
+> 生成物，勿手改：本表由 `orchd/policy/limits.py` 的 `LIMITS` 注册表单源生成，块外正文逐字节不动。
+> 重新生成：`python .orchd/__main__.py docs write --changed orchd/policy/limits.py`；
+> 同源命令输出：`python .orchd/__main__.py policy show --markdown`；自校验：`python .orchd/__main__.py policy check`。
+
+| 阈值 | 类型 | 环境变量 | 默认 | 硬上限 | 单位 | 需 waiver | 文档锚点 |
+|---|---|---|---|---|---|---|---|
+| `verify.timeout_s` | 阈值 | — | 120 | 600 | s | 是 | `.orchd/rules/verify.md` |
+| `verify.budget_per_target_s` | 阈值 | — | 20 | 120 | s | 否 | `.orchd/rules/verify.md` |
+| `verify.budget_hard_cap_s` | 阈值 | — | 600 | 900 | s | 否 | `.orchd/rules/verify.md` |
+| `verify.xdist_workers` | 阈值 | `ORCHD_VERIFY_XDIST_WORKERS` | 0 | 16 | workers | 否 | `.orchd/rules/verify.md` |
+| `verify.rerun_timeout_s` | 阈值 | — | 120 | 120 | s | 否 | `.orchd/rules/verify.md` |
+| `verify.full_regression_timeout_s` | 阈值 | — | 300 | 600 | s | 否 | `.orchd/rules/verify.md` |
+| `verify.selection` | 开关 | `ORCHD_VERIFY_SELECTION` | 0 | 1 | bool | 否 | `docs/runtime-spec.md` |
+| `regression.full_timeout_s` | 阈值 | — | 600 | 600 | s | 否 | `.orchd/rules/verify.md` |
+| `control.full_regression_timeout_s` | 阈值 | — | 300 | 300 | s | 否 | `.orchd/rules/verify.md` |
+| `claim.stale_s` | 阈值 | `ORCHD_CLAIM_STALE_SECS` | 600 | 3600 | s | 否 | `.orchd/rules/session.md` |
+| `watchdog.timeout_min` | 阈值 | — | 60 | 1440 | min | 否 | `.orchd/rules/session.md` |
+| `review.stale_s` | 阈值 | `ORCHD_REVIEW_STALE_SECS` | 300 | 1800 | s | 是 | `.orchd/rules/review.md` |
+| `lease.ttl_s` | 阈值 | `ORCHD_LEASE_TTL_SECS` | 1800 | 3600 | s | 否 | `.orchd/rules/session.md` |
+| `retract.cooldown_s` | 阈值 | — | 300 | 1800 | s | 否 | `.orchd/rules/session.md` |
+| `store.lock_timeout_s` | 阈值 | — | 10 | 60 | s | 否 | `docs/runtime-spec.md` |
+| `lockfile.default_timeout_s` | 阈值 | — | 10 | 60 | s | 否 | `docs/runtime-spec.md` |
+| `lockfile.poll_interval_s` | 阈值 | — | 0.05 | 1 | s | 否 | `docs/runtime-spec.md` |
+| `lockfile.retry_after_s` | 阈值 | — | 5 | 30 | s | 否 | `docs/runtime-spec.md` |
+| `intake.lock_timeout_s` | 阈值 | — | 120 | 600 | s | 否 | `.orchd/rules/intake.md` |
+| `intake.lock_wait_s` | 阈值 | `ORCHD_INTAKE_LOCK_WAIT_SECS` | 60 | 300 | s | 是 | `.orchd/rules/intake.md` |
+| `census.file_max_lines` | 阈值 | — | 500 | 1000 | lines | 是 | `.orchd/shared/conventions.md` |
+| `census.function_max_lines` | 阈值 | — | 300 | 500 | lines | 是 | `.orchd/shared/conventions.md` |
+| `census.class_max_lines` | 阈值 | — | 500 | 1000 | lines | 是 | `.orchd/shared/conventions.md` |
+| `session.ttl_minutes` | 阈值 | `ORCHD_SESSION_TTL_MIN` | 1440 | 10080 | min | 是 | `.orchd/rules/session.md` |
+| `handoff.max_bytes` | 阈值 | `ORCHD_HANDOFF_MAX_BYTES` | 4096 | 65536 | bytes | 是 | `docs/runtime-spec.md` |
+
+列口径：**默认** = 当前代码默认值（逐字搬移现状）；**硬上限** = 任务级 / 环境变量显式调高也不得越过的上界；**需 waiver** = 放宽须走豁免通道；**文档锚点** = 该阈值语义正文的出处（`policy check` 校验文件存在）。
+<!-- END GENERATED: limits-runtime-spec -->

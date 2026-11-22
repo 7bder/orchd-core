@@ -7,18 +7,19 @@
 若它们留在 ``store.py`` 而 ``store.py`` 又要导入四个 mixin 作基类，就会形成循环导入；集中到本
 模块后依赖单向：``store.py`` 与四个 mixin 都 → 本模块，无环。
 
-依赖方向：标准库 + ``orchd.contracts.events``（任务状态名真源）+ ``orchd.errors``。
+依赖方向：标准库 + ``orchd.contracts.events``（任务状态名真源）+ ``orchd.errors``
++ ``orchd.policy``（阈值真源，task-policy-limits-wire）。
 """
 from __future__ import annotations
 
-import os
 import uuid
 
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from orchd.constants import ORCHD_REVIEW_STALE_SECS_ENV
+import orchd.policy as policy
+from orchd.constants import ORCHD_REVIEW_STALE_SECS_ENV  # noqa: F401  (env 名契约面)
 from orchd.contracts.events import STATUS_IN_REVIEW, STATUS_PENDING
 
 # checkpoint 字段 schema 版本（P2-10 / ROADMAP 1.4.1 引擎性能）：
@@ -127,19 +128,14 @@ class TaskState:
 
 # 僵尸审查认领（W-2）：审查认领超过该时长且未见提交，即由 request / status /
 # doctor 浮出、可供接管。默认 10 分钟（复用本次实测校准值）。
-_REVIEW_STALE_DEFAULT_S = 300
+# task-policy-limits-wire：真源 = ``orchd/policy`` 的 ``review.stale_s``（env 覆盖
+# 由 policy 统一承担，本域只保留同名绑定供既有测试按名取用）。
+_REVIEW_STALE_DEFAULT_S = policy.value("review.stale_s")
+
 
 def review_stale_timeout_s() -> float:
-    """返回审查认领超时秒数；环境变量 ``ORCHD_REVIEW_STALE_SECS`` 可覆盖（测试用）。"""
-    env = os.environ.get(ORCHD_REVIEW_STALE_SECS_ENV)
-    if env is not None:
-        try:
-            v = float(env)
-            if v > 0:
-                return v
-        except ValueError:
-            pass
-    return _REVIEW_STALE_DEFAULT_S
+    """返回审查认领超时秒数；``ORCHD_REVIEW_STALE_SECS`` 覆盖由 policy 承担。"""
+    return policy.value("review.stale_s")
 
 def review_claim_age_s(claimed_at: str | None, now: str | None = None) -> float | None:
     """审查认领距今秒数。时间戳缺失/不可解析 → None（不判 stale，避免误伤）。"""
@@ -159,28 +155,31 @@ def stale_review_claims(
 ) -> dict[str, dict[str, Any]]:
     """从派生状态找出「僵尸审查认领」：in_review 且有认领、认领超时未见提交。
 
-    仅依据派生状态（status / review_claimed_by / review_claimed_at）判定，不加
-    ledger 扫描、不引入独立标志位（与 replay 同源，判定即派生）。``timeout_s`` /
-    ``now`` 缺省取常量/环境覆盖与当前时刻，便于测试注入。
+    task-claim-lease-heartbeat 起，本函数只是 ``orchd.ledger.lease`` 的**兼容
+    形状适配**（判定唯一真源在 lease 派生视图）：无 IO 的
+    :func:`orchd.ledger.lease.derive_leases_from_state` 走年龄兜底，
+    ``timeout_s`` / ``now`` 仍可注入，输出键与历史一致。
 
     返回 ``{task_id: {claimed_by, claimed_session, review_phase, age_s, timeout_s}}``。
     """
-    tmo = review_stale_timeout_s() if timeout_s is None else timeout_s
-    stale: dict[str, dict[str, Any]] = {}
-    for tid, ts in state.items():
-        if not (ts.status == STATUS_IN_REVIEW and ts.review_claimed_by
-                and ts.review_claimed_at):
+    from orchd.ledger.lease import (
+        LEASE_KIND_REVIEW,
+        LEASE_STATE_STALE,
+        derive_leases_from_state,
+    )
+
+    out: dict[str, dict[str, Any]] = {}
+    for lease in derive_leases_from_state(state, now=now, timeout_s=timeout_s):
+        if lease.kind != LEASE_KIND_REVIEW or lease.state != LEASE_STATE_STALE:
             continue
-        age = review_claim_age_s(ts.review_claimed_at, now)
-        if age is not None and age >= tmo:
-            stale[tid] = {
-                "claimed_by": ts.review_claimed_by,
-                "claimed_session": ts.review_claimed_session,
-                "review_phase": ts.review_phase or "spec",
-                "age_s": round(age),
-                "timeout_s": tmo,
-            }
-    return stale
+        out[lease.task_id] = {
+            "claimed_by": lease.owner,
+            "claimed_session": lease.owner_session or "",
+            "review_phase": lease.review_phase or "spec",
+            "age_s": round(float(lease.age_s or 0)),
+            "timeout_s": lease.threshold_s,
+        }
+    return out
 
 def generate_event_id() -> str:
     """生成事件 ID：``evt-{uuid4-hex-16}``（64 bit 熵，L-9）。

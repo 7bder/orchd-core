@@ -427,6 +427,10 @@ _RUNTIME_STATE_FILES = _RuntimeStateFiles({
     # 并账后改名的活名快照，同为引擎自写且长期保留——漏登记即重演上一条同型事故。
     "_ledger.jsonl.recutover-bak",
     "_checkpoint.json.recutover-bak",
+    # review-freeze 派生标记（ledger.store_apply.REVIEW_FREEZE_FILENAME）：每次
+    # append 由引擎物化，同属运行时状态——漏登记会让无 git 快照把它当项目改动，
+    # done 的 E010 越界门禁被自身派生文件拦下（task-storage-test-matrix 同型）。
+    "review-freeze.json",
 })
 
 

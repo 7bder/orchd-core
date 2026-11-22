@@ -11,6 +11,7 @@ from typing import Any
 from orchd.contracts.events import (
     STATUS_CANCELLED, STATUS_CLAIMED, STATUS_COMPLETED,
     STATUS_DONE, STATUS_IN_REVIEW, STATUS_PENDING,
+    STATUS_WAIT_TIMEOUT_S,
 )
 from orchd.contracts.task_schema import PHASE_FIELD
 from orchd.ledger import Store, TaskState
@@ -149,8 +150,14 @@ def _fallback_next_action(status_value: str, task_id: str) -> str | None:
         STATUS_PENDING: f"request → claim --task {task_id} --confirm",
         STATUS_CLAIMED: (
             f"实现 files_to_edit → 任务分支提交 → done --task {task_id}"),
-        STATUS_DONE: "等待审查：由实现会话 spawn 独立 subagent 领取审查",
-        STATUS_IN_REVIEW: "等待审查结论（review --verdict approved / changes_requested）",
+        STATUS_DONE: (
+            f"等待审查：status {task_id} --wait "
+            f"--timeout {int(STATUS_WAIT_TIMEOUT_S)}"
+            "（由实现会话 spawn 独立 subagent 领取审查；超时再调一次）"),
+        STATUS_IN_REVIEW: (
+            f"等待审查结论：status {task_id} --wait "
+            f"--timeout {int(STATUS_WAIT_TIMEOUT_S)}"
+            "（review --verdict approved / changes_requested）"),
         STATUS_COMPLETED: "任务已收口（实现+审查+merge 全部完成）",
         STATUS_CANCELLED: "任务已取消",
     }.get(status_value)

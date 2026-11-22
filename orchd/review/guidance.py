@@ -24,6 +24,7 @@ def _audit_merge_read_paths() -> list[str]:
 def _build_completion_guidance(
     task_id: str, worktree_recycled: dict[str, Any] | None,
     main_worktree: str | None = None,
+    audit_task: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构造 code APPROVED + merge 成功后的完成态 guidance（AC1/AC2）。
 
@@ -43,6 +44,23 @@ def _build_completion_guidance(
         f"{_ENTRY_CMD} status --audit-merge 复核确认 merge_audit.warnings 为空"
         "（rules/review.md 硬要求）。"
     )
+    # task-audit-task-inline（§6.3）：内联 audit_task 始终说明；issues 非空时
+    # 才给手动复核命令；skipped 时说明原因且不要求手动跑。
+    at = audit_task or {}
+    if at:
+        if at.get("skipped"):
+            hint += (
+                f" 内联 audit_task 已执行但跳过"
+                f"（reason={at.get('reason') or 'unknown'}），无需手动复核。"
+            )
+        elif at.get("issues"):
+            hint += (
+                f" 内联 audit_task 发现 {len(at.get('issues') or [])} 项完整性告警；"
+                f"请在**主工作树**执行 {_ENTRY_CMD} status --audit-task 复核，"
+                "并按 issues 逐条处置（main_residual 需提交或撤回残留改动）。"
+            )
+        else:
+            hint += " 内联 audit_task 未发现完整性告警（issues 为空）。"
     wr = worktree_recycled or {}
     if wr.get("removed") is False:
         residual = wr.get("residual") or {}

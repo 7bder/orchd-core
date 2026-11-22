@@ -147,6 +147,12 @@ class _StoreWriteMixin:
         # H4：已校准时追加 1 行（写入成功才递增；未校准则保持 None 惰性校准）
         if self._line_count is not None:
             self._line_count += 1
+        # task-control-plane-compensate：物化 review-frozen 派生标记（hook / precheck
+        # 的唯一判据）。best-effort：函数内部吞掉 IO 异常，不影响已成功的账本写入。
+        # 函数级惰性导入保持「store_write 不新增顶层兄弟段依赖」的既有结构约定。
+        from orchd.ledger.store_apply import materialize_review_freeze
+
+        materialize_review_freeze(self, event)
         # Session TTL（task-audit-session-ttl-lazy-expiry）：写命令路径事件追加
         # 成功后刷新当前会话 last_seen——写事件是宿主活动的最强信号，惰性过期
         # 据此判活。best-effort，任何异常不反向影响已成功的账本写入。

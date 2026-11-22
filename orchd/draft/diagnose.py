@@ -1,0 +1,336 @@
+"""把「注册期会发生什么」渲染成诊断项（复用结构/质量/source/共享面/deps/预演真源）。"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+from orchd.errors import ErrorCode, OrchdError
+from orchd.schema_policy import required_task_fields
+from orchd.spec.quality import validate_quality
+from orchd.spec.sources import validate_source
+from orchd.spec.structure import Master, validate_structure
+from orchd.spec.verify_cmd import _basetemp_platform_issues
+from orchd.spec.verify_preview import preview_verify_command
+
+from .common import (
+    _BLOCKING_PREVIEW_CLASSES,
+    _BLOCKING_QUALITY_CODES,
+    CROSS_PLATFORM_BASETEMP,
+    _TASK_ID_RE,
+    _diag,
+    _or_empty_list,
+)
+from .derive import _is_code_task, _related_tests, _synthesize_verify_command
+
+def _patched_master(master: Master, card: dict[str, Any]) -> Master:
+    raw = copy.deepcopy(master.raw)
+    tasks = raw.setdefault("tasks", [])
+    if not isinstance(tasks, list):
+        tasks = []
+    tasks.append(copy.deepcopy(card))
+    raw["tasks"] = tasks
+    return Master(raw=raw, source_path=master.source_path)
+
+
+def _new_task_path(master: Master, card: dict[str, Any]) -> str:
+    """新任务在 patched master 中的 JSON Path 前缀。"""
+    try:
+        idx = len(master.tasks) - 1
+    except Exception:  # noqa: BLE001
+        idx = 0
+    return f"$.tasks[{idx}]"
+
+
+def _collect_validation_diags(
+    errors: list[Any],
+    task_path: str,
+    *,
+    task_id: str | None,
+    level_by_code: dict[ErrorCode, str] | None = None,
+) -> list[dict]:
+    """把 ValidationError 过滤到新任务并转成诊断项。"""
+    level_by_code = level_by_code or {}
+    out: list[dict] = []
+    for err in errors:
+        path = str(getattr(err, "path", "") or "")
+        if not (path == task_path or path.startswith(task_path + ".") or
+                path.startswith(task_path + "[")):
+            continue
+        code = getattr(getattr(err, "code", None), "name", "E007")
+        level = level_by_code.get(getattr(err, "code", None), "block")
+        out.append(_diag(code, level, str(getattr(err, "message", "")),
+                         task=task_id, path=path))
+    return out
+
+
+def _quality_level(code: Any) -> str:
+    return "block" if code in _BLOCKING_QUALITY_CODES else "warn"
+
+
+def _diagnose_card(
+    card: dict[str, Any],
+    project_root: Path,
+    master: Master,
+    diags: list[dict],
+) -> dict[str, Any]:
+    """跑全部只读门禁，返回诊断扩展（verify / depends / exempt / 粒度 / 面 / 边）。"""
+    extras: dict[str, Any] = {
+        "verify": {"proposed_command": None, "tests": [], "basetemp_issues": [],
+                   "preview": None},
+        "depends_on": {"candidates": []},
+        "exempt_files": {"candidates": [], "declared": []},
+        "granularity": {"files": 0, "hours": 0, "ac": 0, "over_limit": []},
+        "surfaces": {"warnings": [], "blocked": []},
+        "deps_edges": {"warnings": [], "blocked": []},
+    }
+
+    task_id = str(card.get("id") or "")
+    files = [str(item) for item in _or_empty_list(card.get("files_to_edit"))]
+    acs = _or_empty_list(card.get("acceptance_criteria"))
+
+    # 0a) 资源 fail-closed：schema 缺失时不得把 FileNotFoundError 升级成 E999；
+    #     deps.json 缺失时不得静默跳过依赖边诊断（两边都给 block 级诊断）。
+    from orchd.spec.schema import _SCHEMA_DIR
+
+    schema_file = Path(_SCHEMA_DIR) / "_master.schema.json"
+    if not schema_file.is_file():
+        diags.append(_diag(
+            "E001", "block", f"缺 schema 文件：{schema_file}",
+            task=task_id or None,
+            hint="恢复 schema/_master.schema.json（或重跑 release/install.py）后重试",
+        ))
+        return extras
+    deps_file = Path(project_root) / ".orchd" / "shared" / "deps.json"
+    deps_missing = not deps_file.is_file()
+    if deps_missing:
+        diags.append(_diag(
+            "E007", "block",
+            "缺 .orchd/shared/deps.json：依赖边诊断无法执行（fail-closed，不再静默跳过）",
+            task=task_id or None,
+            hint="恢复 .orchd/shared/deps.json 后重试；无依赖图时不得输出 ok=true",
+        ))
+
+    # 0) verify 面（合成建议 / 跨平台 basetemp）
+    verify_cmd = str(card.get("verify_command") or "")
+    related = _related_tests(files, project_root)
+    suggested = verify_cmd or (
+        _synthesize_verify_command(related)
+        if related and _is_code_task(files)
+        else None
+    )
+    extras["verify"] = {
+        "proposed_command": suggested,
+        "proposed_source": (
+            "declared" if verify_cmd
+            else ("derived_suggestion" if suggested else None)
+        ),
+        "tests": related,
+        "basetemp_issues": [],
+        "preview": None,
+    }
+    if verify_cmd:
+        extras["verify"]["basetemp_issues"] = list(_basetemp_platform_issues(verify_cmd))
+        for issue in extras["verify"]["basetemp_issues"]:
+            diags.append(_diag("E027", "block", f"verify_command basetemp 非跨平台：{issue}",
+                               task=task_id,
+                               hint=f"改用 {CROSS_PLATFORM_BASETEMP} 模板"))
+    elif _is_code_task(files):
+        diags.append(_diag("E022", "block",
+                           "缺 verify_command 且本卡含代码文件：注册会被 E022 阻断",
+                           task=task_id,
+                           hint=(f"建议 verify_command：{suggested}" if suggested
+                                 else "补充可推导的测试文件声明，或显式给出 verify_command")))
+
+    # 1) id 形状 / 重复
+    if not task_id:
+        diags.append(_diag("E007", "block", "任务缺少 id：intent 应给出 name 供派生",
+                           task=task_id or None))
+    elif not _TASK_ID_RE.match(task_id):
+        diags.append(_diag("E007", "block", f"id 不符合 ^task-[a-z0-9-]+$：{task_id}",
+                           task=task_id))
+    else:
+        existing_ids = {
+            str(task.get("id"))
+            for task in master.tasks
+            if isinstance(task, dict) and task.get("id")
+        }
+        if task_id in existing_ids:
+            diags.append(_diag("E007", "block",
+                               f"register_proposal_dup_id：id 已存在于 _master.json：{task_id}",
+                               task=task_id,
+                               hint="换 name/显式 id，或确认是既有任务而非新注册"))
+
+    # 2) 必填字段
+    required = sorted(required_task_fields())
+    missing = [
+        field for field in required
+        if field not in card or card.get(field) in (None, "", [])
+    ]
+    if missing:
+        diags.append(_diag("E007", "block",
+                           "缺必填字段：" + "、".join(missing),
+                           task=task_id or None,
+                           hint="补齐 Layer A 语义核后重跑 draft check"))
+        return extras
+
+    # 3) 结构 / 质量 / source（在 patched master 上按 $.tasks[last] 过滤）
+    patched = _patched_master(master, card)
+    task_path = _new_task_path(patched, card)
+
+    diags.extend(_collect_validation_diags(
+        validate_structure(patched), task_path, task_id=task_id or None))
+    diags.extend(_collect_validation_diags(
+        validate_quality(patched), task_path, task_id=task_id or None,
+        level_by_code={code: _quality_level(code)
+                       for code in (
+                           ErrorCode.E022, ErrorCode.E023, ErrorCode.E024,
+                           ErrorCode.E026, ErrorCode.E027, ErrorCode.E029,
+                           ErrorCode.E037, ErrorCode.E038, ErrorCode.E040,
+                       )}))
+    try:
+        diags.extend(_collect_validation_diags(
+            validate_source(patched, project_root), task_path, task_id=task_id or None))
+    except Exception as exc:  # noqa: BLE001 - source 面异常降级为诊断，不炸整份报告
+        diags.append(_diag("E025", "warn", f"source 校验执行异常：{exc}", task=task_id))
+
+    # 4) 共享面闸门（新声明只登记 files_to_edit；exempt 视作越界豁免）
+    try:
+        from orchd.cli.commands.control.declarations import _surface_admission_gate
+
+        warnings = _surface_admission_gate(
+            master=patched,
+            existing_tasks={str(t.get("id")): t for t in master.tasks
+                            if isinstance(t, dict) and t.get("id")},
+            project_root=project_root,
+            exempt_policy="amend_only",
+            scope_task=task_id or None,
+        )
+        for warning in warnings:
+            extras["surfaces"]["warnings"].append(warning)
+            diags.append(_diag("E007", "warn",
+                               f"共享面 warning：{warning.get('type', 'surface')}",
+                               task=task_id, detail=warning))
+    except OrchdError as exc:
+        items = list(exc.details or [])
+        for item in items:
+            extras["surfaces"]["blocked"].append(item)
+            diags.append(_diag(exc.code.name, "block",
+                               "surface_admission_blocked："
+                               f"{item.get('surface', '')} {item.get('path', '')}",
+                               task=task_id,
+                               hint=item.get("hint"), detail=item))
+        if not items:
+            diags.append(_diag(exc.code.name, "block", str(exc.message), task=task_id))
+
+    # 5) deps 边硬门（E042）
+    if not deps_missing:
+        try:
+            from orchd.cli.commands.control.amend_register_gate import (
+                _register_precheck_warnings,
+            )
+
+            warnings = _register_precheck_warnings(patched, [task_id], project_root)
+            for warning in warnings:
+                extras["deps_edges"]["warnings"].append(warning)
+                kind = str(warning.get("type") or "deps_edge")
+                level = "info" if "defer" in kind else "warn"
+                diags.append(_diag("E042", level, f"依赖边预检：{kind}", task=task_id,
+                                   detail=warning))
+        except OrchdError as exc:
+            detail = {"code": exc.code.name, "message": str(exc.message),
+                      "details": exc.details or []}
+            extras["deps_edges"]["blocked"].append(detail)
+            diags.append(_diag(exc.code.name, "block",
+                               f"deps 边预检阻断：{exc.message}", task=task_id,
+                               hint="登记 .orchd/shared/deps.json 对应边，或把该文件放进 "
+                                    "files_to_edit（deferred 放行）"))
+
+    # 6) 依赖 / 豁免候选（只给候选，不自动声明 depends_on）
+    existing = [t for t in master.tasks if isinstance(t, dict) and t.get("id")]
+    for task in existing:
+        overlap = sorted(set(files) & {str(f) for f in _or_empty_list(task.get("files_to_edit"))})
+        if overlap:
+            extras["depends_on"]["candidates"].append({
+                "task_id": str(task.get("id")),
+                "overlap": overlap,
+                "reason": "files_to_edit 重叠（E010 候选）",
+            })
+    extras["exempt_files"]["declared"] = [str(item) for item in
+                                          _or_empty_list(card.get("exempt_files"))]
+    extras["exempt_files"]["candidates"] = [
+        candidate for candidate in related if candidate not in files
+    ]
+
+    # 7) 粒度只读诊断（与 E029 同锚点）
+    try:
+        from orchd.spec.quality_terms import (
+            _GRANULARITY_MAX_AC,
+            _GRANULARITY_MAX_FILES,
+            _GRANULARITY_MAX_HOURS,
+        )
+
+        hours = card.get("estimated_hours") or 0
+        over = []
+        if len(files) > _GRANULARITY_MAX_FILES:
+            over.append("files")
+        if isinstance(hours, (int, float)) and hours > _GRANULARITY_MAX_HOURS:
+            over.append("hours")
+        if len(acs) > _GRANULARITY_MAX_AC:
+            over.append("ac")
+        extras["granularity"] = {
+            "files": len(files),
+            "hours": hours,
+            "ac": len(acs),
+            "over_limit": over,
+        }
+    except Exception:  # noqa: BLE001 - 锚点不可读时保留空粒度信息
+        pass
+
+    return extras
+
+
+def _run_preview(
+    card: dict[str, Any],
+    project_root: Path,
+    diags: list[dict],
+    run_dry_run: bool,
+) -> dict[str, Any]:
+    """dry-run 预演（复用 verify_preview 单一实现），返回 dry_run 段。"""
+    info: dict[str, Any] = {"executed": False, "classification": None,
+                            "reason": None, "hint": ""}
+    verify_cmd = str(card.get("verify_command") or "")
+    if not run_dry_run or not verify_cmd:
+        return info
+    task_id = str(card.get("id") or "")
+    files = [str(item) for item in _or_empty_list(card.get("files_to_edit"))]
+    exempt = [str(item) for item in _or_empty_list(card.get("exempt_files"))]
+    preview = preview_verify_command(
+        verify_cmd, project_root, files_to_edit=[*files, *exempt])
+    classification = str(preview.get("classification") or "")
+    info.update({
+        "executed": True,
+        "classification": classification,
+        "reason": preview.get("reason"),
+        "hint": preview.get("hint") or "",
+        "exit_code": preview.get("exit_code"),
+        "blocking": bool(preview.get("blocking")),
+    })
+    if classification == "unsafe_shell":
+        diags.append(_diag("E027", "block", "verify_command 含 shell 注入风险段，预演拒绝执行",
+                           task=task_id, hint=str(preview.get("hint") or "")))
+    elif classification == "timeout":
+        diags.append(_diag("E028", "warn", "dry-run 预演超时（>30s）：verify 命令过重",
+                           task=task_id, hint=str(preview.get("hint") or "")))
+    elif classification == "ok":
+        diags.append(_diag("E028", "info", "dry-run 预演通过", task=task_id))
+    elif classification in _BLOCKING_PREVIEW_CLASSES or preview.get("blocking"):
+        diags.append(_diag("E028", "block",
+                           f"dry-run 阻断分类：{classification}",
+                           task=task_id, hint=str(preview.get("hint") or "")))
+    else:
+        diags.append(_diag("E028", "warn",
+                           f"dry-run 非阻断失败分类：{classification}",
+                           task=task_id, hint=str(preview.get("hint") or "")))
+    return info

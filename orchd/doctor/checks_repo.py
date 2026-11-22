@@ -29,6 +29,7 @@ from orchd.doctor.checks_runtime import (
     _check_checkpoint_consistency, _check_event_schema, _check_hung_git_processes,
     _check_lessons_runtime, _check_migration_consistency,
 )
+from orchd.doctor.checks_schema import _check_master_schema_version
 from orchd.doctor.proposals import _load_master_task_ids
 from orchd.doctor.residue import _detect_residual_dirs, _detect_stale_worktree_registry
 from orchd.doctor.runtime import (
@@ -329,6 +330,11 @@ def check_repo(project_root: Path) -> list[dict[str, str]]:
     # 全 off 不改变引擎行为；配置非法 fail-closed（不静默当「全 off」）。
     checks.extend(_check_host_guards(project_root))
 
+    # 7i) master schema 版本（task-schema-upgrade-gate，只读）：master 落后引擎
+    # 支持的 v3 记 warn（非阻断，附 `orchd upgrade` 精确命令）；master 高于引擎记
+    # fail（旧引擎写新 master 不可信）。
+    checks.extend(_check_master_schema_version(project_root))
+
     return checks
 
 
@@ -342,6 +348,7 @@ _GENERATED_DOCS = (
     "events.md",
     "statemachine.md",
     "dependency-graph.md",
+    "efficiency-report.md",
 )
 
 _GENERATED_MARKER = "生成物，勿手改"

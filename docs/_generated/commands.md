@@ -7,9 +7,13 @@
 - claim
 - context-digest
 - deps
+- design
 - docs
 - doctor
 - done
+- draft
+- facts
+- features
 - force-status
 - full-regression
 - git
@@ -20,6 +24,7 @@
 - init
 - intake
 - layout-migrate
+- ledger
 - ledger-compact
 - lesson
 - line-sync
@@ -27,6 +32,8 @@
 - merge-ack
 - migrate
 - milestone-check
+- package
+- policy
 - pool
 - release
 - request
@@ -41,5 +48,6 @@
 - storage-rollback
 - surfaces
 - sync
+- upgrade
 - validate
 - watchdog

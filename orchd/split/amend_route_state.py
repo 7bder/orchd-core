@@ -2,6 +2,12 @@ from __future__ import annotations
 
 from orchd.contracts.task_schema import (
     ACCEPTANCE_CRITERIA_FIELD,
+    DESIGN_EXCEPTION_FIELD,
+    DESIGN_NOTE_FIELD,
+    DESIGN_REFS_FIELD,
+    DESIGN_TIER_COMPUTED_FIELD,
+    DESIGN_TIER_EFFECTIVE_FIELD,
+    DESIGN_TIER_FIELD,
     EXEMPT_FILES_FIELD,
     FILES_TO_EDIT_FIELD,
 )
@@ -10,6 +16,19 @@ from orchd.schema_policy import amendable_fields, terminal_attachable_fields
 from typing import Any
 from pathlib import Path
 from .validate import _TERMINAL_TEXT_REVISABLE_FIELDS
+
+
+#: claimed 态额外放行的字段（task-design-meta-write-window）。
+#: ``design_tier_computed`` / ``design_tier_effective`` 由 apply_tier_fields 现算后
+#: 同批落盘，故必须一并放行；语义真源仍是 orchd/design/service.py 的写窗口判定。
+DESIGN_META_FIELDS: frozenset[str] = frozenset({
+    DESIGN_REFS_FIELD,
+    DESIGN_NOTE_FIELD,
+    DESIGN_EXCEPTION_FIELD,
+    DESIGN_TIER_FIELD,
+    DESIGN_TIER_COMPUTED_FIELD,
+    DESIGN_TIER_EFFECTIVE_FIELD,
+})
 
 
 def _canonical_decl_path(path: Any, project_root: Path) -> str:
@@ -155,7 +174,10 @@ def _amend_route_state_matrix(
             for key in set(task) | set(old_task)
             if task.get(key) != old_task.get(key)
         }
-        if changed_fields <= amendable_fields():
+        # task-design-meta-write-window：design 元数据不是实现写集，审查前补登记
+        # 不应迫使 retract 撤认领往返（E044 的判定点在 done，旧口径的唯一可写点是
+        # pending，中间态恰好是整段实现期）。仅放行 design_* 声明域，其余字段规则不变。
+        if changed_fields <= (amendable_fields() | DESIGN_META_FIELDS):
             # task-amend-scope-add：claimed 任务 files_to_edit 只增不删
             # 添加遗漏连带文件允许，删除已声明文件拒绝（E007）
             # task-engine-defect-fix-unified-u1 AC2：撤回窗口——仅 ghost 声明

@@ -1,0 +1,10 @@
+{
+  "schema": "orchd.design-proposal/1",
+  "design_id": "<design_id>",
+  "version": "0.1.0",
+  "content_hash": "sha256:<64-hex>",
+  "generated_at": "<ISO-8601 UTC>",
+  "cards": [],
+  "umbrella": null,
+  "warnings": []
+}

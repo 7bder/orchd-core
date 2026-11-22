@@ -31,13 +31,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from orchd.names import (
+    HOOK_DEGRADED_FILE,
+    HOOK_LOCK_FILE,
     LAYOUT_FILE,
 )
 from orchd.constants import (
     ORCHD_BAKED_PY_ENV, ORCHD_BAKED_SRC_ENV, ORCHD_HOME_ENV,
     ORCHD_LINE_TASK_PREFIX_ENV,
 )
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, Mapping, cast
 
 from orchd.contracts.events import (
     EVENT_FORCE_STATUS,
@@ -91,6 +93,30 @@ def _detect_stale_worktree_registry(
     return stale
 
 
+# 引擎运行时可再生产物：任务 worktree 回收失败时最常见的残留就是
+# ``.orchd/hook.lock``（进程打开的句柄），它不含任何用户工作。
+_ENGINE_RUNTIME_JUNK_NAMES = frozenset({
+    HOOK_LOCK_FILE, HOOK_DEGRADED_FILE, LAYOUT_FILE,
+})
+
+
+def _is_engine_runtime_only(path: Path) -> bool:
+    """``.orchd`` 子树是否只含引擎可再生产物（锁 / 降级标记 / 布局标记）。
+
+    不能直接用 ``_is_junk_entry``（它按文件名后缀判定，且不覆盖 ``.orchd``
+    的引擎语义）；这里要求整棵子树只剩白名单文件，任何未知条目一律视为内容。
+    """
+    try:
+        for entry in path.rglob("*"):
+            if entry.is_dir() and not entry.is_symlink():
+                continue
+            if entry.is_symlink() or entry.name not in _ENGINE_RUNTIME_JUNK_NAMES:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _dir_contains_real_content(path: Path) -> bool:
     """目录树内是否存在「非可再生杂项」条目（真实工作痕迹）（DR-3）。
 
@@ -108,6 +134,8 @@ def _dir_contains_real_content(path: Path) -> bool:
         return True
     for entry in entries:
         if _is_junk_entry(entry.name):
+            continue
+        if entry.name == ".orchd" and _is_engine_runtime_only(entry):
             continue
         try:
             is_dir = entry.is_dir() and not entry.is_symlink()
@@ -217,6 +245,14 @@ def _detect_residual_dirs(project_root: Path) -> list[dict[str, Any]]:
     ``has_content`` → ``action="residual_dir_manual"``（**不自动删**，单列人工处置，
     防止「丢 .git 指针但含真实工作」的目录被递归永久抹除）；两项均带 ``content``
     字段，供 dry-run 预览如实呈现可清 / 需人工。
+
+    取证对齐（task-doctor-residue-safety AC5）：无 ``.git`` 标记的 task-* 目录还须
+    有 **git worktree registry 证据**（``<common_dir>/worktrees/<name>``，与
+    ``worktree.prune`` 的 P0-19 判据单一同源 ``git_worktree_registry_dir``）才允许
+    ``delete_dir``——prune 对无证据目录恒 ``keep``（``no_git_registry_evidence``，
+    「无证据 = 他人/无关目录」），doctor 若对同目录产 ``delete_dir`` 会与 prune
+    各执一词；对齐后无证据目录按 ``residual_dir_manual`` 报告（自动通道拒绝执行，
+    等效 keep），有证据目录维持原分级处置。
     """
     residues: list[dict[str, Any]] = []
     try:
@@ -282,6 +318,19 @@ def _detect_residual_dirs(project_root: Path) -> list[dict[str, Any]]:
                 "action": "delete_dir",
             })
             continue
+        # AC5 取证对齐：无 .git 标记 → 查 git worktree registry 证据（与
+        # worktree.prune P0-19 单一同源）；无证据 = 他人/无关目录，prune 恒 keep，
+        # doctor 不得对该目录产 delete_dir（同目录两处判据各执一词是本卡 AC5 的
+        # 缺陷原型）——按 residual_dir_manual 报告（自动通道拒绝执行，等效 keep）。
+        try:
+            from orchd.worktree.prune import git_worktree_registry_dir
+
+            registry_dir = git_worktree_registry_dir(Path(project_root))
+            registered = registry_dir is not None \
+                and (registry_dir / entry.name).exists()
+        except Exception:
+            # 取证不可判定 → 保守按无证据处理（keep 方向安全：宁留勿删）
+            registered = False
         try:
             content = _classify_residual_dir(entry)
         except OSError as exc:
@@ -303,12 +352,80 @@ def _detect_residual_dirs(project_root: Path) -> list[dict[str, Any]]:
                 "residual_dir_manual",
             })
             continue
+        if not registered:
+            residues.append({
+                "path": str(entry),
+                "type": "residual_dir",
+                "content": content,
+                "reason": ("残留目录（无 .git 登记且无活跃绑定）缺 git worktree "
+                           "registry 证据——与 prune no_git_registry_evidence "
+                           "判据对齐：无证据 = 他人/无关目录，保留待人工处置"),
+                "action": "residual_dir_manual",
+            })
+            continue
         residues.append({
             "path": str(entry),
             "type": "residual_dir",
             "content": content,
             "reason": "残留任务 worktree 目录（无 .git 登记且无活跃绑定）",
             "action": "delete_dir",
+        })
+    return residues
+
+
+def _detect_registered_worktree_residuals(
+        project_root: Path) -> list[dict[str, Any]]:
+    """读回收失败登记表，把待办转成 doctor 项（task-failure-observability D10-1）。
+
+    回收失败时 ``remove_task_wt`` 在**同一次调用**内往
+    ``<store_root>/worktree-residual-registry.jsonl`` 追加一条
+    ``action=worktree_residual_manual`` 的待办；此前失败只写响应体，
+    ``red_items`` / status 看不到，只能人工翻响应。
+
+    判据：
+    - 登记表与账本同根（``resolve_store_dir``），container 布局自动落到
+      ``<容器>/.orchd-runtime/``；
+    - 目录已消失 → 不再报出（待办随实际残留收敛，不伪造 red item）；
+    - 恒 ``manual``（action ∈ ``_MANUAL_ACTIONS``）：自动通道拒绝处置，只报告。
+    """
+    residues: list[dict[str, Any]] = []
+    try:
+        from orchd.ledger import resolve_store_dir
+        from orchd.worktree.recycle.cleanup import (
+            _read_worktree_residual_registry,
+        )
+
+        store_root = resolve_store_dir(Path(project_root) / ".orchd")
+        entries = _read_worktree_residual_registry(store_root)
+    except Exception as exc:  # INV-4a：登记表不可读时留痕，不静默当「无待办」
+        return [_unavailable_residue(
+            "worktree_residual_registry", exc, project_root)]
+    for entry in entries:
+        raw_path = str(entry.get("path") or "").strip()
+        if not raw_path:
+            continue
+        target = Path(raw_path)
+        try:
+            exists = target.exists()
+        except OSError:
+            # 不可判定 → 保守报出（待办不能因为一次 stat 失败而消失）
+            exists = True
+        if not exists:
+            continue
+        residues.append({
+            "path": raw_path,
+            "type": "worktree_residual",
+            "content": "registered_failure",
+            "task_id": entry.get("task_id"),
+            "reason": (str(entry.get("reason") or "") or
+                       "回收失败已登记待办（见 errno/winerror/blockers）"),
+            "action": "worktree_residual_manual",
+            **{
+                key: entry[key]
+                for key in ("errno", "winerror", "blockers", "holder",
+                            "hint", "ladder", "registered_at")
+                if entry.get(key) not in (None, "", [], {})
+            },
         })
     return residues
 
@@ -465,18 +582,61 @@ def _detect_hook_enforcement_gaps(project_root: Path) -> list[dict[str, Any]]:
         return []
 
 
+def _protected_store_roots(project_root: Path, canonical: Path) -> set[Path]:
+    """活账本所在目录集合：``canonical`` + 布局标记推导出的主工作树账本根。
+
+    从容器根起跑巡检时 ``orchd_dir`` 指向不存在的 ``<container>/.orchd``，
+    ``resolve_store_dir`` 按 flat 回退成 ``<container>/.orchd``，真活账本所在的
+    ``<container>/.orchd-runtime`` 就会被当成野账本搬走。这里补上主工作树的
+    ``resolve_store_dir``（判据只认 ``.layout.json`` 的 ``main_worktree``，不按
+    目录名猜——``<main>/.orchd-runtime`` 这类历史副本仍应被回收）。
+    """
+    from orchd.ledger import resolve_store_dir
+    from orchd.worktree import detect_layout
+
+    protected: set[Path] = {canonical}
+    candidates = [Path(project_root), Path(project_root) / "main"]
+    try:
+        candidates += [p for p in Path(project_root).iterdir() if p.is_dir()]
+    except OSError:
+        pass
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            key = cand.resolve()
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        if not (key / ".orchd" / LAYOUT_FILE).is_file():
+            continue
+        try:
+            layout = detect_layout(key)
+            main_wt = str(layout.get("main_worktree") or "").strip()
+            if main_wt:
+                protected.add(resolve_store_dir(Path(main_wt) / ".orchd").resolve())
+        except Exception:  # 单个候选布局不可读不影响其余候选
+            continue
+    return protected
+
+
 def _detect_stray_ledgers(project_root: Path) -> list[dict[str, Any]]:
     """空壳/野账本（P2 自愈）：容器根、主工作树根、task worktree 根、孤儿 runtime
     副本与 flat 遗留；canonical 账本根不计（活账本）。auto_clean 移入回收桶，只搬不删。"""
     from orchd.ledger import resolve_store_dir
     from orchd.names import (LEDGER_ARCHIVE_FILE, LEDGER_FILE, LEDGER_SQLITE_FILE,
                              RUNTIME_DIR)
+    from orchd.storage import SQLITE_DB_SIDECAR_SUFFIXES
     from orchd.worktree import detect_layout
 
     def _files(directory: Path) -> list[Path]:
-        return [p for p in (directory / n for n in
-                            (LEDGER_FILE, LEDGER_ARCHIVE_FILE, LEDGER_SQLITE_FILE))
-                if p.is_file()]
+        # sqlite 伴生（-wal/-shm/-journal）与主库同属一份账本：受保护目录整目录
+        # 跳过时自然不漏，非受保护目录则须一并进入候选，否则搬走主库后残留伴生。
+        names = list((LEDGER_FILE, LEDGER_ARCHIVE_FILE, LEDGER_SQLITE_FILE))
+        names += [f"{LEDGER_SQLITE_FILE}{suffix}"
+                  for suffix in SQLITE_DB_SIDECAR_SUFFIXES]
+        return [p for p in (directory / n for n in names) if p.is_file()]
 
     def _item(path: Path, reason: str) -> dict[str, Any]:
         return {"path": str(path), "type": "stray_ledger",
@@ -490,7 +650,14 @@ def _detect_stray_ledgers(project_root: Path) -> list[dict[str, Any]]:
         canonical = resolve_store_dir(orchd_dir).resolve()
     except Exception as exc:  # INV-4a：布局/账本根解析不可用
         return [_unavailable_residue("stray_ledgers", exc, orchd_dir)]
-    if canonical != orchd_dir:
+    # task-stray-ledger-runtime-root-guard：从 **容器根** 起跑巡检时 orchd_dir 指向
+    # 不存在的 <container>/.orchd，resolve_store_dir 会按 flat 回退成 <container>/.orchd，
+    # 于是真正的活账本 <container>/.orchd-runtime/<LEDGER_SQLITE_FILE> 被当成「孤儿 runtime
+    # 副本」整文件搬走（2026-11-13 实测：5.4MB 账本 + 10.7MB 归档被移入回收桶，
+    # 引擎随即读到空账本）。故把「主工作树布局标记推导出的账本根」一并纳入保护：
+    # 不论从主工作树还是容器根起跑，活账本都不进 stray 候选。
+    protected_store_roots = _protected_store_roots(Path(project_root), canonical)
+    if canonical != orchd_dir and orchd_dir not in protected_store_roots:
         residues.extend(
             _item(p, "flat 遗留野账本（账本根已重定向）")
             for p in _files(orchd_dir) if p.name != LEDGER_FILE)
@@ -506,10 +673,10 @@ def _detect_stray_ledgers(project_root: Path) -> list[dict[str, Any]]:
     for root in dict.fromkeys(roots):
         dirs = [root]
         if ((root / RUNTIME_DIR).is_dir()
-                and (root / RUNTIME_DIR).resolve() != canonical):
+                and (root / RUNTIME_DIR).resolve() not in protected_store_roots):
             dirs.append(root / RUNTIME_DIR)
         for directory in dirs:
-            if directory.resolve() == canonical:
+            if directory.resolve() in protected_store_roots:
                 continue
             residues.extend(
                 _item(p, "不在 canonical 账本根的野账本")
@@ -649,6 +816,12 @@ def detect_residues(project_root: Path) -> list[dict[str, Any]]:
     _run_detector(residues, "residual_dirs", project_root,
                   lambda: _detect_residual_dirs(project_root))
 
+    # 7b) 回收失败登记的自助待办（task-failure-observability D10-1）：
+    #     remove_task_wt 失败同一次调用落表，这里转成恒 manual 的 doctor 项，
+    #     status / red_items 无需再翻 recycle 响应即可看到。
+    _run_detector(residues, "worktree_residual_registry", project_root,
+                  lambda: _detect_registered_worktree_residuals(project_root))
+
     # 8) flat 遗留状态文件（container 布局下 main/.orchd 的历史 runtime 文件）
     _run_detector(residues, "legacy_flat_residues", project_root,
                   lambda: _detect_legacy_flat_residues(project_root))
@@ -718,6 +891,12 @@ def detect_residues(project_root: Path) -> list[dict[str, Any]]:
     #     超 30 天先报告暂不自动删（action rescue_ref_manual ∈ _MANUAL_ACTIONS）
     _run_detector(residues, "stale_rescue_refs", project_root,
                   lambda: _detect_stale_rescue_refs(project_root))
+
+    # 21) worktree 回收降级保全目录（task-worktree-recycle-handle AC3）：
+    #     L2 ignored 文件备份 / L3 隔离 / L4 bundle+patch 的产物。数据保全
+    #     副本唯一来源，--fix 与 auto_clean 恒不删，只列入人工处置展示。
+    _run_detector(residues, "preserved_worktrees", project_root,
+                  lambda: _detect_preserved_worktrees(project_root))
 
     # 与自动清理通道判据对齐（task-takeover-residue-alignment AC3）：为每项标注处置档
     # （auto_clean / legacy_move / manual），单一事实源为 _AUTO_CLEAN_TYPES /
@@ -925,6 +1104,40 @@ def _ghost_retract_target(events: list[dict[str, Any]]) -> str | None:
 #     stray_ledger → 移入 <store_root>/.recycle-journal/stray-ledger/<ts>/（可回滚；
 #                    只搬不删，同桶 manifest 记 sha256 供逐字节回滚）
 #   Legacy move（可回滚）：legacy_flat_residue → 移入 .doctor-backup/legacy/<ts>/ 滚动区
+def _detect_preserved_worktrees(project_root: Path) -> list[dict[str, Any]]:
+    """worktree 回收降级保全目录（L2 ignored 备份 / L3 隔离 / L4 bundle+patch）。
+
+    这些目录是数据保全的唯一副本（手动备份 / 救援提交之外的 ignored 用户文件），
+    ``--fix`` 与 ``auto_clean`` 一律不删除；只作为人工处置项列入 doctor 展示，
+    让「降级保全后没人知道」的静默残留可被巡检看见。
+    """
+    base = Path(project_root) / ".orchd" / ".doctor-backup" / "worktrees"
+    residues: list[dict[str, Any]] = []
+    try:
+        if not base.is_dir():
+            return residues
+        entries = sorted(base.iterdir())
+    except OSError:
+        return residues
+    for entry in entries:
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        residues.append({
+            "path": str(entry),
+            "type": "preserved_worktree",
+            "action": "preserved_worktree_manual",
+            "reason": (
+                "worktree 回收降级保全目录（L2 ignored 文件 / L3 隔离 / "
+                "L4 bundle+patch 产物）：确认不再需要后人工删除，"
+                "doctor --fix 不会动它"
+            ),
+        })
+    return residues
+
+
 _AUTO_CLEAN_TYPES = frozenset({
     "orphan_session_lock",
     "zombie_session",
@@ -970,6 +1183,12 @@ _MANUAL_ACTIONS = frozenset({
     # 救援的唯一副本不入库不推送，误删不可恢复——先报告暂不自动删，人工确认
     # 后处置（未登记 action 会落 --fix 默认删除分支，登记是硬安全约束）。
     "rescue_ref_manual",
+    # worktree 回收降级保全目录（task-worktree-recycle-handle AC3）：L2 ignored
+    # 文件 / L3 隔离 / L4 bundle+patch 的唯一数据副本，--fix 与 auto_clean 恒跳过。
+    "preserved_worktree_manual",
+    # 回收失败登记的自助待办（task-failure-observability D10-1）：失败同一次调用
+    # 落表的 red item（errno/winerror/blockers/holder），只能人工处置。
+    "worktree_residual_manual",
 })
 
 
@@ -1000,6 +1219,53 @@ def _residue_disposition(rtype: str | None, action: str | None = None) -> str:
     if rtype in _LEGACY_MOVE_TYPES:
         return "legacy_move"
     return "manual"
+
+
+#: 自动通道（auto_clean / doctor --fix）可执行 action 的**显式分支名单**
+# （task-doctor-residue-safety AC2）：两处执行器的 if/elif 分支名与这里逐一对应，
+#: 名单外的 action 一律拒绝执行——旧实现「未知 action 落默认删除分支」是数据
+#: 安全事故（把含真实内容的目录搬进系统 temp），fail-closed 后默认删除分支对
+#: 未知 action 永不可达（测试用 AST 断言钉住）。
+EXECUTABLE_ACTIONS = frozenset({
+    "delete",                     # 通用文件删除（auto_clean 与 --fix 的收尾分支）
+    "delete_dir",                 # 残留目录 → 备份区（DR-3 可回滚）
+    "move_to_backup",             # 整文件搬移 → 备份区/回收桶
+    "git_worktree_prune",         # 全局 worktree prune（DR-13）
+    "git_rm_cached_then_delete",  # 先 untrack 再删（DR-11）
+    "archive_proposal",           # 提案草稿归档（只搬不删）
+    "retract_ghost",              # 幽灵任务账本修复（--fix 专用受管通道）
+})
+
+
+def is_auto_executable(item: Mapping[str, Any]) -> tuple[bool, str]:
+    """自动通道处置资格**单一判据**（task-doctor-residue-safety AC3）。
+
+    ``auto_clean``（:func:`orchd.doctor.fix.autoclean._auto_clean_item`）与
+    ``doctor --fix``（:func:`orchd.doctor.fix.fixrun._doctor_fix_impl`）共用本
+    谓词，不再各自维护 type/action 白名单；返回 ``(True, "")`` = 可执行，
+    ``(False, 原因)`` = 拒绝（原因首词即结构化类别，供调用方归档）：
+
+    - ``manual_notice``：action ∈ :data:`_MANUAL_ACTIONS`（恒人工，DR-3——含
+      ``residual_dir_manual`` / ``preserved_worktree_manual`` 等全部人工档动作，
+      两通道同拒，AC1）；
+    - ``unknown_action``：action 不在 :data:`EXECUTABLE_ACTIONS` —— fail-closed，
+      未知形态绝不定向到删除/搬移分支（AC2，默认删除分支对其不可达）。
+
+    type 处置档（:func:`_residue_disposition`）**不参与**可执行判定：它是报告面
+    分级（manual 档 = 卫生门禁可见），不是执行禁令——既有受管通道
+    （``retract_ghost`` 修幽灵账本、``git_rm_cached_then_delete`` 删被追踪锁）
+    的 type 都是 manual 档但 --fix 必须照常执行（AC6 零回归）。auto 通道的 type
+    分级闸门在 ``_auto_clean_impl`` 的 ``rtype in _AUTO_CLEAN_TYPES`` 分支，与此
+    正交。
+    """
+    action = item.get("action", "delete")
+    if action in _MANUAL_ACTIONS:
+        return False, (f"manual_notice: action={action} 恒人工处置"
+                       "（_MANUAL_ACTIONS，DR-3 自动通道拒绝执行）")
+    if action not in EXECUTABLE_ACTIONS:
+        return False, (f"unknown_action: {action!r} 不在自动通道显式分支名单"
+                       "（fail-closed：默认删除分支对未知 action 不可达）")
+    return True, ""
 
 
 def _detect_hook_guard_gaps(project_root: Path) -> list[dict[str, Any]]:

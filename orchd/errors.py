@@ -1,7 +1,7 @@
 """Orchd 统一错误处理模块。
 
 本模块提供四个核心组件：
-- ErrorCode 枚举：定义 E001–E042 码段的错误码（含 E031/E032/E035 三个
+- ErrorCode 枚举：定义 E001–E059 码段的错误码（含 E031/E032/E035 三个
   告警/拒绝码，统一纳入枚举以保证错误响应契约完整性）。**成员数量以枚举成员
   为准，本处不记账**——历史教训：此处写死的计数与成员数漂移（写 36 实为 38），
   根治见 task-contract-drift-and-metatest-sync，契约由
@@ -21,7 +21,7 @@ from typing import Any
 
 
 class ErrorCode(Enum):
-    """全码段错误码枚举（E001–E042，无空洞）。
+    """全码段错误码枚举（E001–E059，无空洞）。
 
     成员数量以本枚举成员为准：注释与文档不重复记账，避免与枚举漂移
     （写死计数曾出现「注释 36 / 实际 38」）。码段范围同样由本类 docstring
@@ -73,6 +73,26 @@ class ErrorCode(Enum):
     E040 = "ac_verify_gap"  # AC 声称「零残留 / 全仓」可判定性质但 verify_command 未覆盖（warning 级，task-ac-verify-coverage）
     E041 = "serial_source_claim_conflict"  # 同 source 串行门：同 source 存在在手（claimed/done/in_review）任务时拒绝 claim 该 source 其他卡（channel A，engine-discipline-hardening 停服施工 2026-10-23）
     E042 = "deps_edge_undeclared"  # 注册期/done 期依赖边未登记（channel A，task-deps-hard-gate）
+    E043 = "package_closure_incomplete"  # 分发闭包不完整 / 宿主等价用例缺失（done 前置阻断，语义码 E-PKG-CLOSURE，task-closure-host-parity）
+    # 设计绑定码段（design-binding-design §13）：整体顺延一位——E043 已被
+    # package_closure_incomplete 占用，故 design 卡从 E044 起；顺序/名称与
+    # §13 表逐行一致。
+    E044 = "design_card_missing"  # 实现卡 L2/L3 无 design_refs，或 refs 指向不存在的设计卡
+    E045 = "design_doc_missing"  # 设计卡声明的文档不存在/未提交
+    E046 = "design_not_approved"  # 设计文档 meta.status 不是 approved
+    E047 = "design_hash_mismatch"  # 正文哈希与 refs/meta 不一致（stale）
+    E048 = "design_ref_invalid"  # section/decision/version 不存在或为空
+    E049 = "design_tier_downgrade_requires_exception"  # 无有效 exception 且 effective < computed
+    E050 = "design_review_required"  # L3 缺独立设计审查记录
+    E051 = "design_self_approval_forbidden"  # 批准指纹等于设计卡作者/claimed_by
+    E052 = "design_card_map_invalid"  # card map JSON/依赖/伞包/AC 不合法
+    E053 = "design_reconcile_hard_conflict"  # 拆解 reconciliation hard 冲突
+    E054 = "design_reconcile_soft_conflict"  # soft 冲突未带 reason/reviewer
+    E055 = "design_umbrella_gap"  # 伞包未覆盖全部卡或覆盖越界
+    E056 = "design_host_policy_invalid"  # 宿主 design.json 不合法（通道 B）
+    E057 = "design_meta_invalid"  # meta JSON/字段/哈希格式不合法（通道 B）
+    E058 = "design_path_invalid"  # 文档路径不符合 design_dir/naming（通道 B）
+    E059 = "design_note_missing"  # L1 缺四段 note 或为空
 
 
 # warning 级错误码（设计 §5）：不阻断操作，默认不触发 lesson 注入，仅 agent 主动打点。
@@ -92,6 +112,12 @@ WARNING_CODES = frozenset({
 SUGGEST_REPORT_CODES = frozenset({
     ErrorCode.E030.name,  # runtime_file_integrity：深层问题征兆，允许主动 lesson 沉淀
 })
+
+# L3 裁决层（task-gate-single-pass，设计 §5.4）：gate 规则的适用 scope 词表。
+# **纯增量**：不新增、不改动任何 ErrorCode 成员——E 码语义与
+# docs/_generated/error-codes.md 均保持原样；gate 只把既有码当作缺口分类键
+# （规则库见 orchd/gate/rules.py，判据冻结由 tests/contract/test_gate_single_pass.py 锁定）。
+GATE_SCOPES = ("done", "merge", "release")
 
 # 双语境码登记（task-channel-a-severity-param-raise ①）：既属 ``WARNING_CODES``
 # （语义上「建议修」）又拥有**通道 A** 位点（可硬阻断）。``to_json_response`` 的

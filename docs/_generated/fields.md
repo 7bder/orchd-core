@@ -1,6 +1,6 @@
 # 字段表（生成物，勿手改）
 
-- 真源唯一 = `schema/_master.schema.json`；可达 property 60 处（properties / $defs / items 递归）
+- 真源唯一 = `schema/_master.schema.json`；可达 property 83 处（properties / $defs / items 递归）
 - `x-amendable: true` = amend 声明域白名单（`orchd/schema_policy.py::amendable_fields` 同源）；`x-terminal-attachable: true` = 终态可附加字段集
 - 重新生成：`python scripts/gen_contract_docs.py --write docs/_generated`
 
@@ -19,6 +19,29 @@
 | `modules[].role` | string | required | - | - | 模块在整个项目中的定位。 | - | - |
 | `modules[].estimated_hours` | number | optional | - | 0 | 模块预估总工时。 | - | - |
 | `tasks` | array | required | - | - | - | - | - |
+| `tasks[].kind` | enum | optional | ["design","implementation"] | implementation | 任务类型：design=设计卡（交付设计文档与 card map），implementation=实现卡（缺省）。见 design/design-binding-design.md 5.1。 | false | false |
+| `tasks[].design_id` | string | optional | - | - | 设计文档 id（文件名去 .md）；仅设计卡使用，对应任务 id task-<design_id>。 | false | false |
+| `tasks[].design_refs` | array | optional | - | - | 实现卡到设计文档的关联真源；文档 cards 与 files_to_read 均为派生视图。 | false | false |
+| `tasks[].design_refs[].design_id` | string | required | - | - | 关联设计文档 id。 | - | - |
+| `tasks[].design_refs[].sections` | array | required | - | - | 依据的稳定 section id，至少一条。 | - | - |
+| `tasks[].design_refs[].decisions` | array | optional | - | - | 依据的决策 id；review checklist 逐条生成。 | - | - |
+| `tasks[].design_refs[].version` | string | optional | - | - | 设计文档 meta.version；register 可缺省，claim 必填。 | - | - |
+| `tasks[].design_refs[].content_hash` | string | optional | - | - | 设计正文 SHA-256（不含 meta 块）；register 可缺省，claim 必填。 | - | - |
+| `tasks[].design_note` | object | optional | - | - | L1 实现卡的四段式内联设计（5.3）；L2/L3 不得用它替代设计文档。 | false | false |
+| `tasks[].design_note.problem` | string | required | - | - | - | - | - |
+| `tasks[].design_note.decision` | string | required | - | - | - | - | - |
+| `tasks[].design_note.alternatives` | anyOf | required | - | - | 考虑过但没选的方案及原因；四段式内联设计的 alternatives 段。 | - | - |
+| `tasks[].design_note.rollback` | string | required | - | - | - | - | - |
+| `tasks[].risk_flags` | array | optional | - | [] | 高风险标记（state_machine/cli_contract/...）；分级计算输入。 | false | false |
+| `tasks[].design_tier` | enum | optional | ["L1","L2","L3"] | - | 人工声明的设计分级；只能上调，缺省按引擎计算值处理。 | false | false |
+| `tasks[].design_tier_computed` | enum | optional | ["L1","L2","L3"] | - | 引擎按文件数/模块数/高风险标记计算的分级底档（只读字段）。 | false | false |
+| `tasks[].design_tier_effective` | enum | optional | ["L1","L2","L3"] | - | 有效分级 = max(computed, declared)；有效 exception 时取 exception.effective_tier。 | false | false |
+| `tasks[].design_exception` | object | optional | - | - | 分级下调例外；effective_tier 必须低于 computed 且由独立审查者批准。 | false | false |
+| `tasks[].design_exception.reason` | string | required | - | - | - | - | - |
+| `tasks[].design_exception.requested_tier` | enum | required | ["L1","L2","L3"] | - | - | - | - |
+| `tasks[].design_exception.effective_tier` | enum | required | ["L1","L2","L3"] | - | - | - | - |
+| `tasks[].design_exception.reviewer_fingerprint` | string | required | - | - | - | - | - |
+| `tasks[].design_exception.approved_at` | string | required | - | - | - | - | - |
 | `tasks[].id` | string | required | - | - | 任务 ID，格式 task-{name}。 | false | false |
 | `tasks[].name` | string | required | - | - | 任务名称。 | false | false |
 | `tasks[].brief` | string | required | - | - | 任务一句话描述。 | false | false |

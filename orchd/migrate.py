@@ -52,6 +52,40 @@ def is_empty_archive_skeleton(value: Any) -> bool:
     return value is None or value == {}
 
 
+def master_schema_report(path: Path | str) -> dict[str, Any]:
+    """只读：master schema 版本与引擎支持版本的关系（upgrade --check / doctor 共用）。
+
+    返回 ``{path, exists, current, latest, behind, ahead, up_to_date}``。
+    文件缺失时 ``exists=False`` 且 ``current=None``；文件不可读/不可解析时异常上抛
+    （检测故障不得伪装成「已最新」——doctor 侧把异常记为检测不可用 fail）。
+    ``schema_version`` 缺席按 v1 计（与 ``migrate_master_file`` 的回读口径一致）。
+    """
+    p = Path(path)
+    if not p.is_file():
+        return {
+            "path": str(p),
+            "exists": False,
+            "current": None,
+            "latest": LATEST_SCHEMA_VERSION,
+            "behind": False,
+            "ahead": False,
+            "up_to_date": False,
+        }
+    data = json.loads(p.read_text(encoding="utf-8"))
+    version = data.get("schema_version", EARLIEST_SCHEMA_VERSION)
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise SchemaVersionError(f"schema_version 非整数：{version!r}")
+    return {
+        "path": str(p),
+        "exists": True,
+        "current": version,
+        "latest": LATEST_SCHEMA_VERSION,
+        "behind": version < LATEST_SCHEMA_VERSION,
+        "ahead": version > LATEST_SCHEMA_VERSION,
+        "up_to_date": version == LATEST_SCHEMA_VERSION,
+    }
+
+
 def migrate_master_data(
     data: dict[str, Any], target: int = LATEST_SCHEMA_VERSION
 ) -> tuple[dict[str, Any], bool]:

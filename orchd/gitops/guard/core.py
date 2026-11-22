@@ -26,6 +26,11 @@ from orchd.gitops._const import (
 
 from orchd.gitops.query import check_workspace_state
 
+# D2 / AC5 ``--allow-degraded`` 越权能力在 ``override`` 域，此处别名复用。
+from .override import (GUARD_STATUS_OVERRIDDEN, active_degraded_overrides,
+                       record_degraded_override, set_active_degraded_overrides,
+                       split_degraded_overrides, validate_degraded_override_names)
+
 # 门禁执行器的「语义三分类 + 降级可审计」纪律说明见聚合入口 __init__.py 的 docstring 之后。
 
 # 校验故障处置策略（run_guard 的 on_error 取值）
@@ -127,6 +132,11 @@ def _guard_failed(
         context=context,
         hint=hint,
     )
+    # D2 / AC5：``done --allow-degraded=<guard>`` 精确点名本次要越过的门禁（只对
+    # fail-closed 分支生效，且须留痕：条目改标 overridden + 追加审计条目）。
+    if guard_name in active_degraded_overrides():
+        record_degraded_override(degraded, guard_name=guard_name, entry=entry)
+        return fallback
     message = f"guard_failed: 门禁 {guard_name} 校验故障，fail-closed 拒绝放行"
     details = [{
         **entry,

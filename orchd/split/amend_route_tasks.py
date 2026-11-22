@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 import re
 from .amend_route_state import _amend_route_state_matrix
+from .amend_persist import AmendScope, normalize_scope
 
 def _amend_route_tasks(
     *,
@@ -39,7 +40,7 @@ def _amend_route_tasks(
     attachable_sync: list[dict[str, Any]],
     terminal_decl_sync: list[dict[str, Any]],
     terminal_text_revisions: list[dict[str, Any]],
-    scope_task: str | None = None,
+    scope_task: str | AmendScope | None = None,
     snapshot_drift_warnings: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
     """amend 分派段：逐任务变更比对与状态矩阵准入 + 源引用校验（原 L611-961）。
@@ -56,6 +57,7 @@ def _amend_route_tasks(
     conflict_warnings: list[dict[str, Any]] = []
     if snapshot_drift_warnings is None:
         snapshot_drift_warnings = []
+    _scope = normalize_scope(scope_task)
     for task in tasks:
         tid = task.get(ID_FIELD, "")
         new_task_ids.add(tid)
@@ -63,6 +65,12 @@ def _amend_route_tasks(
         status = ts.status if ts else STATUS_PENDING
 
         if tid not in existing_tasks:
+            # 注册期唯一变更集：scope 外的新增候选（快照失同步造成的「伪新卡」）
+            # 既不做 source 硬校验，也不进入 new_tasks；快照仍由 persist 段按
+            # master 重写。scope=None 保持全量语义（兼容裸 amend）。
+            if _scope is not None and not _scope.allows(tid):
+                unchanged_tasks.append(tid)
+                continue
             # 新增任务强制 source 声明（2026-08-11 硬约束 + 存量豁免）。
             # 存量任务（snapshot 中存在）grandfather：不要求 source、不校验引用。
             # A4（task-amend-terminal-exempt）：快照漂移的终态卡不按新卡要求溯源。
@@ -127,7 +135,7 @@ def _amend_route_tasks(
         # 矩阵，一个历史终态卡的 files_to_read 写法差异（main/design vs design）
         # 会全局阻断无关补登，并把 hint 指向 force-status 终态卡（错误处置）。
         # 这里只留可见告警；快照仍由 persist 段按 master 重写收敛。
-        if scope_task is not None and tid != scope_task:
+        if _scope is not None and not _scope.allows(tid):
             if old_task != task:
                 drift_fields = sorted(
                     key for key in set(task) | set(old_task)
@@ -174,17 +182,12 @@ def _amend_route_tasks(
     # 被删除的任务（snapshot 中存在但 master 已移除）：不阻止，仅报告
     removed_tasks = sorted(set(existing_tasks) - new_task_ids)
 
-    # E025：新增任务 source 引用硬校验（2026-08-11，task-source-amend-enforce）。
-    # validate_source 对全量校验（含存量），但仅对新增任务硬阻断；存量任务
-    # grandfather 豁免（不校验引用、不要求 source）。按 path 定位到 task id，
-    # 仅收集新增任务命中。
+    # E025：新增任务 source 引用硬校验（task-source-amend-enforce）；存量任务豁免。
     if new_tasks:
         new_task_set = set(new_tasks)
         violations = validate_source(master, project_root=orchd_dir.parent)
         for v in violations:
-            # task-split-additional-sources-gate：主 source 与附加引用同等
-            # 硬门（此前正则仅匹配 `.source` 结尾，新任务附加引用非法被静默
-            # 跳过；validate 告警仍在，只丢 amend 硬阻断）。
+            # task-split-additional-sources-gate：主 source 与附加引用同等硬门。
             m = re.match(
                 r"\$\.tasks\[(\d+)\]\.(?:source|additional_sources\[\d+\])$",
                 v.path)
@@ -197,9 +200,7 @@ def _amend_route_tasks(
             if tid in new_task_set:
                 sources_invalid.append(tid)
                 source_errors.append({
-                    "task_id": tid,
-                    "status": "new",
-                    "message": v.message,
+                    "task_id": tid, "status": "new", "message": v.message,
                 })
 
     if source_errors:

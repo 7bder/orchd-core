@@ -44,7 +44,7 @@ from orchd.ledger import (
 )
 from orchd.ledger.session import require_review_lineage as _require_review_lineage
 from orchd.onboard.serial_source import serial_busy_siblings
-from orchd.pool import detect_file_conflict
+from orchd.pool import _build_claimed_files
 from orchd.review import (
     extract_last_done as _extract_last_done,
     find_last_done_event as _find_last_done_event,
@@ -65,6 +65,70 @@ from .precheck import (
     _owns_task,
     _setup_nogit_worktree,
 )
+
+
+def _declared_conflicts(
+    state: dict[str, TaskState],
+    tasks: list[dict[str, Any]],
+    target_task: dict[str, Any],
+    *,
+    include_pending: bool = False,
+    claimed_files: dict[str, tuple[list[str], str]] | None = None,
+) -> list[dict[str, Any]]:
+    """声明层冲突（含判据等级 ``reason`` 与 ``blocking``），claim/request 同一判据出口。
+
+    write-conflict-concurrency-design D1/D3（task-write-conflict-a2-wiring）：判定**只经**
+    ``parallel_face.verdict``——peer 集合由 :func:`_build_claimed_files` 供给，本函数不自行
+    拼集合。返回条目同时带等级与阻断位，使 claim 的 E010 details 与 request 的候选注解对
+    同一对任务给出**同一等级**（契约测试 `tests/contract/test_conflict_verdict_parity.py`）。
+
+    Args:
+        state: ``Store.replay()`` 结果。
+        tasks: 全部任务定义。
+        target_task: 目标任务。
+        include_pending: 是否把 pending 兄弟纳入比对（request 预检为 True，claim 门为 False）。
+        claimed_files: 预计算的 peer 映射 ``{task_id: (files, claimed_by)}``。
+
+    Returns:
+        ``[{"task_id", "files", "claimed_by", "reason", "blocking"}]``，按 task_id 升序；
+        空列表 = 无阻断级冲突。
+    """
+    target_files = list(target_task.get(FILES_TO_EDIT_FIELD, []))
+    if not target_files:
+        return []
+    target_id = target_task.get(ID_FIELD, "")
+    from orchd.parallel_face import verdict
+
+    if claimed_files is None:
+        claimed_files = _build_claimed_files(
+            state, tasks, include_pending=include_pending
+        )
+    entries: list[dict[str, Any]] = []
+    for tid, (files, claimed_by) in sorted(claimed_files.items()):
+        if tid == target_id:
+            continue
+        # fail-closed：判据异常 ⇒ 按冲突处理（细节留空），不假设无冲突。
+        try:
+            judged = verdict(target_files, files)
+        except Exception:
+            entries.append({
+                "task_id": tid,
+                "files": [],
+                "claimed_by": claimed_by,
+                "reason": "criteria_error",
+                "blocking": True,
+            })
+            continue
+        if not judged.blocking:
+            continue
+        entries.append({
+            "task_id": tid,
+            "files": list(judged.files) or list(judged.units),
+            "claimed_by": claimed_by,
+            "reason": judged.kind,
+            "blocking": judged.blocking,
+        })
+    return entries
 
 
 def _claim_setup_worktree(
@@ -363,20 +427,16 @@ def _validate_claim_state(
                           "hint": "同 source 串行包：兄弟任务在手（claimed/done/in_review），"
                                   "等其 completed 或 retract 后再 claim；收口卡须待全部终态"}])
 
-        conflicts = detect_file_conflict(state, tasks, task_def)
+        conflicts = _declared_conflicts(state, tasks, task_def)
         if conflicts:
             try:
                 from orchd.guide import amend_patch_cmd as _amend_cmd2
                 _patch = _amend_cmd2(task_id, files=["<file>"], entry="orchd")
             except Exception:
                 _patch = "orchd amend --task <id> --files-to-edit <file>"
-            raise OrchdError(ErrorCode.E010, "conflict", [
-                # task-debug-claim-register-ux：重叠文件已在 Conflict.files 里算好，
-                # 此前只回 task_id ⇒ agent 必须手读 _master.json 才能比对。
-                {"task_id": c.task_id, "files": list(c.files),
-                 "claimed_by": getattr(c, "claimed_by", None)}
-                for c in conflicts
-            ] + [{
+            # task-debug-claim-register-ux / D1：条目自带 files / claimed_by / reason /
+            # blocking（判据等级来自 parallel_face.verdict，与 request 注解同源同值）。
+            raise OrchdError(ErrorCode.E010, "conflict", conflicts + [{
                 "hint": ("与在途任务声明文件冲突：等其完成、或用 depends_on 串行化；"
                          "若本任务确需新增文件，先在主工作树补声明："
                          f"{_patch}"),
@@ -395,45 +455,55 @@ def _validate_claim_state(
                              "先在主工作树补声明后重试："
                              f"{_patch_ac}"),
                 }])
-    for tid, t_state in state.items():
-        if (t_state.status in (STATUS_CLAIMED, STATUS_DONE, STATUS_IN_REVIEW)
-                and _owns_task(t_state, agent_id, session_id)
-                and tid != task_id):
-            # task-v163-claim-budget-and-errors：活跃认领滞留任务分支时，分支/工作区
-            # 守卫（E018）优先于 agent_busy（E011）——否则 agent 会误以为只需等待，
-            # 实际现场是「主工作树停在他人活跃任务的 task 分支」。此判定先于
-            # implementer 滞留自愈，保证不自愈、不切换分支（主工作树原地不动）。
-            _cur_branch = get_current_branch(project_root) if project_root else None
-            if _cur_branch and _cur_branch.startswith("task/"):
-                raise OrchdError(
-                    ErrorCode.E018,
-                    f"wrong_branch: claim 须在默认分支执行，当前滞留 {_cur_branch}",
-                    [{"agent_id": agent_id, "task_id": task_id,
-                      "blocking_task": tid,
-                      "blocking_status": t_state.status,
-                      "current_branch": _cur_branch,
-                      "hint": "主工作树停在活跃任务的 task 分支：先完成/retract 该任务"
-                              "回到默认分支后再领取；引擎不得在此状态自愈或切换分支"}])
+    # task-claim-lease-heartbeat：忙度只认「租约」——实现侧只有仍为 CLAIMED 的
+    # 在开认领算 busy；done / in_review 等待审查的卡不再阻止领新卡（仍禁双 CLAIMED）。
+    # 审查认领沿用原语义：同一会话不得同时持有两张审查认领。
+    from orchd.ledger.lease import (
+        LEASE_KIND_IMPLEMENT,
+        LEASE_KIND_REVIEW,
+        busy_leases,
+        derive_leases,
+    )
+
+    _leases = derive_leases(store, state)
+    for lease in busy_leases(
+        _leases, kind=LEASE_KIND_IMPLEMENT, agent_id=agent_id,
+        session_id=session_id, exclude_task_id=task_id,
+    ):
+        tid = lease.task_id
+        _blocking_status = getattr(state.get(tid), "status", STATUS_CLAIMED)
+        # task-v163-claim-budget-and-errors：活跃认领滞留任务分支时，分支/工作区
+        # 守卫（E018）优先于 agent_busy（E011）——否则 agent 会误以为只需等待，
+        # 实际现场是「主工作树停在他人活跃任务的 task 分支」。此判定先于
+        # implementer 滞留自愈，保证不自愈、不切换分支（主工作树原地不动）。
+        _cur_branch = get_current_branch(project_root) if project_root else None
+        if _cur_branch and _cur_branch.startswith("task/"):
             raise OrchdError(
-                ErrorCode.E011, f"agent_busy {tid}",
-                [{"agent_id": agent_id, "blocking_task": tid,
-                  "blocking_status": t_state.status,
-                  "hint": "任务完成审查（completed/cancelled）或被打回"
-                          "（pending）后才可领取新任务"}])
-        if (t_state.status == STATUS_IN_REVIEW
-                and tid != task_id
-                and _owns_review(t_state, agent_id, session_id)):
-            rid = ""
-            for ev in store._read_ledger_lines(from_line=1):
-                if (ev.get("task_id") == tid
-                        and ev.get("type") == EVENT_REVIEW_CLAIMED
-                        and ev.get("agent_id") == agent_id):
-                    rid = ev.get("event_id", "")
-            raise OrchdError(
-                ErrorCode.E011, f"review busy {tid}",
-                [{"agent_id": agent_id, "blocking_task": tid,
-                  "review_claim_event_id": rid,
-                  "hint": "retract" if rid else "no event"}])
+                ErrorCode.E018,
+                f"wrong_branch: claim 须在默认分支执行，当前滞留 {_cur_branch}",
+                [{"agent_id": agent_id, "task_id": task_id,
+                  "blocking_task": tid,
+                  "blocking_status": _blocking_status,
+                  "current_branch": _cur_branch,
+                  "hint": "主工作树停在活跃任务的 task 分支：先完成/retract 该任务"
+                          "回到默认分支后再领取；引擎不得在此状态自愈或切换分支"}])
+        raise OrchdError(
+            ErrorCode.E011, f"agent_busy {tid}",
+            [{"agent_id": agent_id, "blocking_task": tid,
+              "blocking_status": _blocking_status,
+              "hint": "任务完成审查（completed/cancelled）或被打回"
+                      "（pending）后才可领取新任务"}])
+    for lease in busy_leases(
+        _leases, kind=LEASE_KIND_REVIEW, agent_id=agent_id,
+        session_id=session_id, exclude_task_id=task_id,
+    ):
+        tid = lease.task_id
+        rid = lease.event_id
+        raise OrchdError(
+            ErrorCode.E011, f"review busy {tid}",
+            [{"agent_id": agent_id, "blocking_task": tid,
+              "review_claim_event_id": rid,
+              "hint": "retract" if rid else "no event"}])
     return is_self_review
 
 

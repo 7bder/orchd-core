@@ -18,8 +18,10 @@ def _amend_persist_commit(
     patch_task: str | None,
     register_path: str | None,
     changed: list[str],
+    from_intent: bool = False,
     project_root: Path,
     register_warnings: list[dict[str, Any]] | None = None,
+    extra_commit_paths: list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """amend 落盘段：master 持久化 + 提案消费 + 自动提交与告警（原 L1065-1134）。
 
@@ -27,7 +29,9 @@ def _amend_persist_commit(
     路径零修改），同一硬化序 _persist_master_durable；注册通道落盘之后消费提案草稿
     （失败路径不消费，草稿原样保留可重试）；成功后 best-effort 提交 master +
     IDEAS.md + ROADMAP.md（非 default 分支降级 not_on_main；commit 未执行且非
-    no_changes 时写 commit_warning 可审计）。返回 (result, proposal_consumed)。
+    no_changes 时写 commit_warning 可审计）。``extra_commit_paths`` 把注册期派生的
+    连带产物（如 closeout 包清单）纳入同一笔提交，新注册路径生成的清单不再以未跟踪
+    文件形态留在工作区。返回 (result, proposal_consumed)。
     """
     import json as _json
 
@@ -48,13 +52,12 @@ def _amend_persist_commit(
     if patch_task is not None:
         _persist_master_durable(master_path, _payload_preserving_trailing_newline())
 
-    # task-amend-register-channel-hotfix（2026-09-21）：--register 路径内存追加后落盘。
-    # split.amend() 只重写快照不写 master（写盘仅 --task 分支 577 行），缺此行则注册
-    # 仅存于内存/快照、canonical master 丢失（新任务幽灵化；下次快照重生成连快照痕迹
-    # 一并消失，响应却报 amended:true）。位置：blocking_errors/dry-run 阻断之后、
-    # amend() 成功之后——失败路径不落盘；与 577 行同格式（无尾换行）。
-    # task-master-write-atomic：同上，--register 路径走同一硬化序（§11-13 续）。
-    if register_path is not None:
+    # task-amend-register-channel-hotfix / task-master-write-atomic：split.amend() 只重写
+    # 快照不写 master，故 --register 路径须在此落盘（阻断/dry-run 之后：失败路径不落盘）。
+    if register_path is not None or from_intent:
+        # task-register-from-intent（Phase 2）：--from-intent --apply 与 --register 同注册
+        # 语义——编译产物已进内存 master，落盘必须走同一硬化序（否则响应 amended:true
+        # 但 canonical master 不落盘、快照幽灵化）。from_intent 无提案草稿可消费。
         _persist_master_durable(master_path, _payload_preserving_trailing_newline())
         # 注册即消费提案（task-hygiene-gate-executor-and-proposal-lifecycle AC1，
         # 根因修复）：位置必须在本行之后——此前 _apply_register_proposals 只把提案
@@ -63,8 +66,13 @@ def _amend_persist_commit(
         # [proposals] FAIL），卫生门禁 check 3 恒红。放在落盘之后 → 任何失败路径
         # （提案校验 E007/E002、amend 的 E007/E025/E028、os.replace 自身抛错）
         # 都不消费，草稿原样保留可重试；锁仍持有（写+提交原子区内）。
-        proposal_consumed = _consume_registered_proposal(
-            Path(register_path), project_root)
+        # 落盘与提案消费仍分离：--from-intent 无提案草稿可消费（register_path 为空），
+        # 只有 --register 路径才归档 .orchd/proposals 下的已注册草稿。
+        if register_path is not None:
+            proposal_consumed = _consume_registered_proposal(
+                Path(register_path), project_root)
+            from orchd.register_telemetry import record_register
+            record_register(Path(project_root) / ".orchd", changed)
 
     # 成功后 best-effort 自动提交（锁内、不阻塞状态机，语义对齐 merged:false）
     summary = ", ".join(changed) if changed else "snapshot refresh"
@@ -91,7 +99,7 @@ def _amend_persist_commit(
                 str(master_path),
                 str(ws_root / "IDEAS.md"),
                 str(ws_root / "ROADMAP.md")
-            ],
+            ] + [str(item) for item in (extra_commit_paths or []) if str(item).strip()],
             f"chore(intake): orchd amend — {summary}",
         )
         result["commit"] = commit

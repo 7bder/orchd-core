@@ -50,8 +50,10 @@ from orchd.contracts.task_schema import (
     FILES_TO_EDIT_FIELD,
     ID_FIELD,
     IMPORTANCE_FIELD,
+    MAX_ATTEMPTS_FIELD,
     MODULE_FIELD,
     NAME_FIELD,
+    PHASE_FIELD,
     REVIEWERS_FIELD,
     SOURCE_FIELD,
     VERIFY_COMMAND_FIELD,
@@ -61,7 +63,6 @@ from orchd.ledger import structured_error
 from orchd.line import TASK_BRANCH_ROOT
 
 from orchd.cli.identity import (
-    _detect_claim_role,
     _identity_warning,
     _require_agent_id,
     _session_collision_warning,
@@ -75,13 +76,18 @@ from orchd.contracts.responses import (
     COUNT_KEY,
     DONE_KEY,
     ERROR_KEY,
+    EVENT_ID_KEY,
     GUIDANCE_KEY,
     HINT_KEY,
+    MERGED_KEY,
     MESSAGE_KEY,
     NEXT_ACTION_KEY,
+    OK_KEY,
+    STATUS_KEY,
     SUMMARY_KEY,
     TASK_ID_KEY,
     TASK_STATUS_KEY,
+    VERDICT_KEY,
 )
 
 
@@ -96,7 +102,7 @@ def _cmd_request(args, tasks, orchd_dir, master, store, agent_id) -> dict:
     不再有 --agent/--role。
     返回: 匹配的任务信息或空结果。--auto-claim 时附加 claim 结果（或错误）。
     """
-    from orchd.ledger import stale_review_claims
+    from orchd.ledger.lease import stale_review_leases
     from orchd.onboard import request
     from orchd.onboard.claim import claim
     # P0-2（task-review-hardblock-e2-request-gate）：自审候选在 request 侧
@@ -132,7 +138,7 @@ def _cmd_request(args, tasks, orchd_dir, master, store, agent_id) -> dict:
     # （判定复用 ledger 派生，与 status/doctor 一致）。
     stale_reviews: dict[str, dict[str, Any]] = {}
     try:
-        stale_reviews = stale_review_claims(store.replay())
+        stale_reviews = stale_review_leases(store)
     except Exception:
         pass
     if stale_reviews:
@@ -272,8 +278,10 @@ def claim_preview(
     # task-review-comments-gate-and-stale-timeout（D）：预览阶段只透出意见条数，
     # 不摆正文（token 克制）；完整意见仅在 claim --confirm 返回体的 review_comments
     # 字段一次给出。初次实现任务无意见 → 0；返工任务 → 实际条数。
-    from orchd.review import extract_review_comments as _ecr
-    preview["review_comments_count"] = len(_ecr(store, task_id, derived))
+    # task-review-context-engine：条数与装配同源（build_review_comments），
+    # 保证「存根条数 == 预览 count」在历史轮被压缩后仍成立。
+    from orchd.review import build_review_comments as _build_rc
+    preview["review_comments_count"] = len(_build_rc(store, task_id))
 
     # git 状况（best-effort，非 git 环境降级为 available:false）
     if project_root is not None:
@@ -293,23 +301,30 @@ def claim_preview(
     ]
 
     # 校验预期（与 claim() 锁内校验一致，透明展示；失败仅提示不阻断预览）
-    # task-debug-claim-register-ux：E011 的两类在手判定对两个角色都生效，故在分支前
-    # 统一计算，并复用 execute 的 _owns_task / _owns_review（session 优先，禁止另写副本）。
+    # task-claim-lease-heartbeat：忙度与 confirm 侧共用租约谓词——实现侧只把
+    # 仍为 CLAIMED 的在开认领算 busy（done / in_review 等待审查不再拦截），
+    # 审查认领仍禁同一会话并行持有两张。
     from orchd.ledger import resolve_session_identity as _resolve_session
-    from orchd.onboard.claim.execute import _owns_review, _owns_task
+    from orchd.ledger.lease import (
+        LEASE_KIND_IMPLEMENT,
+        LEASE_KIND_REVIEW,
+        busy_leases,
+        derive_leases,
+    )
 
     session_id = _resolve_session(store.orchd_dir)["session_id"]
+    _leases = derive_leases(store, state)
     busy_tasks = [
-        tid for tid, t_state in state.items()
-        if tid != task_id
-        and t_state.status in (STATUS_CLAIMED, STATUS_DONE, STATUS_IN_REVIEW)
-        and _owns_task(t_state, agent_id, session_id)
+        lease.task_id for lease in busy_leases(
+            _leases, kind=LEASE_KIND_IMPLEMENT, agent_id=agent_id,
+            session_id=session_id, exclude_task_id=task_id,
+        )
     ]
     busy_reviews = [
-        tid for tid, t_state in state.items()
-        if tid != task_id
-        and t_state.status == STATUS_IN_REVIEW
-        and _owns_review(t_state, agent_id, session_id)
+        lease.task_id for lease in busy_leases(
+            _leases, kind=LEASE_KIND_REVIEW, agent_id=agent_id,
+            session_id=session_id, exclude_task_id=task_id,
+        )
     ]
     if role == "reviewer":
         done_author, _ = _extract_last_done(store, task_id, derived)
@@ -462,7 +477,48 @@ def _cmd_claim(args, tasks, orchd_dir, master, store, agent_id) -> dict:
     # _propagate_container_marker 会把任务 worktree 布局标记的 main_worktree
     # 写成容器根，导致任务 worktree 账本解析错位（done 报 not in claimed）。
     project_root = resolve_canonical_project_root(orchd_dir.parent)
-    role = _detect_claim_role(store, tasks, args.task)
+    # task-rework-transaction：角色由跃迁表派生；--as 仅用于显式消歧，禁止再
+    # 按状态静默把实现者当审查者（in_review 的真实含义由 review_type 与
+    # 审查 lineage 承担）。
+    from orchd.ledger.transitions import resolve_claim_role
+
+    try:
+        _status_now = getattr(store.replay().get(args.task), "status", STATUS_PENDING)
+    except Exception:
+        _status_now = STATUS_PENDING
+    role, _role_error = resolve_claim_role(
+        _status_now, getattr(args, "as_role", None))
+    if _role_error:
+        # 已认领（implementer 在手）时角色门不得抢先出 E007：精确语义是
+        # E009 already_claimed（由持有者完成/retract 后再试），否则调用方
+        # 会把「等待他人」误读成「状态不可认领」。
+        if _status_now == STATUS_CLAIMED:
+            try:
+                _ts_now = store.replay().get(args.task)
+            except Exception:
+                _ts_now = None
+            _holder = getattr(_ts_now, "claimed_by", None)
+            if _holder:
+                raise OrchdError(
+                    ErrorCode.E009,
+                    f"already_claimed by {_holder}",
+                    [{
+                        TASK_ID_KEY: args.task,
+                        "claimed_by": _holder,
+                        HINT_KEY: (f"任务已被 {_holder} 认领，等待其完成或由其 "
+                                   "retract 后重试，禁止重复 claim"),
+                    }],
+                )
+        raise OrchdError(
+            ErrorCode.E007,
+            f"claim_role_required: {_role_error}",
+            [{
+                "reason": "claim_role_required",
+                TASK_ID_KEY: args.task,
+                STATUS_KEY: _status_now,
+                HINT_KEY: _role_error,
+            }],
+        )
     try:
         agent_id = _require_agent_id(orchd_dir)
     except OrchdError as exc:
@@ -496,11 +552,14 @@ def _cmd_claim(args, tasks, orchd_dir, master, store, agent_id) -> dict:
 
     result = claim(
         store, tasks, agent_id=agent_id, task_id=args.task,
+        role=role,
         project_root=project_root, shared=shared,
         review_type=getattr(args, "review_type", None),
         with_context=getattr(args, "with_context", False),
         force=getattr(args, "force", False),
     )
+    result.setdefault("claim_role", role)
+    result.setdefault("role_derived", not bool(getattr(args, "as_role", None)))
     # engine-discipline-hardening 轻 guidance（2026-10-23 停服施工）：同 source 串行包
     # 实现前复核提示（tier=suggest / exit_type=continue，不阻断、不新增错误码）。
     # 顶层 serial_hint 键——不预置 guidance dict，避免挡掉 skeleton 的标准 guidance。
@@ -558,20 +617,35 @@ def _done_deps_gate(
     if decision.status in (GATE_SKIPPED, GATE_OFF):
         return
     if decision.status == GATE_HARD:
+        hint = (
+            "修复 .orchd/shared/deps.json 后重试；引擎仓坏图必须 "
+            "fail-closed，不允许以告警放行"
+        )
+        payload: dict[str, Any] = {
+            "code": ErrorCode.E007.name,
+            TASK_ID_KEY: task_id,
+            "reason": REASON_GRAPH_UNAVAILABLE,
+            "path": decision.error_path or decision.policy.deps_rel,
+            MESSAGE_KEY: decision.message,
+            HINT_KEY: hint,
+        }
+        if decision.problems:
+            payload["problems"] = list(decision.problems)
+        if decision.error_is_delta:
+            from orchd.surfaces_delta import delta_template
+
+            payload["template"] = json.dumps(
+                delta_template(task_id), ensure_ascii=False, indent=2
+            )
+            payload[HINT_KEY] = (
+                f"按上面的 template 修正 {decision.error_path}（task_id 必须与文件名一致，"
+                "added / removed 至少一侧非空，removed 不接受 dynamic_imports）；"
+                "改完重跑 done"
+            )
         raise OrchdError(
             ErrorCode.E007,
             f"deps_graph_unavailable: {decision.message}",
-            [{
-                "code": ErrorCode.E007.name,
-                TASK_ID_KEY: task_id,
-                "reason": REASON_GRAPH_UNAVAILABLE,
-                "path": decision.policy.deps_rel,
-                MESSAGE_KEY: decision.message,
-                HINT_KEY: (
-                    "修复 .orchd/shared/deps.json 后重试；引擎仓坏图必须 "
-                    "fail-closed，不允许以告警放行"
-                ),
-            }],
+            [payload],
         )
     graph = decision.graph
     if graph is None:  # GATE_OK 保证图非空；其余状态已在上面分流
@@ -622,6 +696,86 @@ def _done_deps_gate(
     )
 
 
+def _handoff_summary(payload: dict[str, Any], path: str | None = None) -> dict[str, Any]:
+    """对话可见摘要：路径 + 关键字段 + 大小（不含 token / prompt 正文）。"""
+    from orchd.review.handoff import UNIFIED_PHASE, json_bytes
+
+    files = payload.get("files_to_review") or []
+    return {
+        TASK_ID_KEY: payload.get("task_id"),
+        PHASE_FIELD: payload.get(PHASE_FIELD) or UNIFIED_PHASE,
+        "path": path,
+        "reviewer_session_id": payload.get("reviewer_session_id"),
+        "parent_session_id": payload.get("parent_session_id"),
+        "worktree": payload.get("worktree"),
+        "template": payload.get("template"),
+        "files_to_review_count": len(files),
+        "files_to_review": [f.get("path") for f in files[:50] if isinstance(f, dict)],
+        "prompt_chars": len(payload.get("prompt") or ""),
+        "handoff_bytes": json_bytes(payload),
+    }
+
+
+# done 响应中允许被引用化的大字段（基础状态字段与安全告警摘要必须可见）。
+# ``auto_clean`` 是真实 done 响应里最大字段（doctor 清理明细可达 ~8.6KB），必须列在最前；
+# 遗漏它会让截断后仍超预算（P4 spec 打回：AC2 阈值未真正生效）。
+_DONE_BUDGET_FIELDS = (
+    "auto_clean", "previous_changes", "surface_changes", "gate", "degraded_guards",
+    "review_handoff",
+)
+# ``handoff_ref`` 是交接物的稳定句柄：预算裁剪后仍必须可从响应直接取到，
+# 否则调用方只能从被截断的管道尾部猜测（task-done-handoff-contract AC1）。
+HANDOFF_REF_KEY = "handoff_ref"
+_DONE_BUDGET_PROTECTED = (
+    DONE_KEY, "task_id", "status", "attempt_count", "review_created", "commit",
+    "event_id", "return_budget", HANDOFF_REF_KEY,
+)
+
+
+def _budget_done_result(result: dict[str, Any], orchd_dir: Path, task_id: str) -> None:
+    """把超过阈值的 done 结构化返回截断为 ``ref#id``（I4：引擎主动截断）。
+
+    阈值优先级见 :func:`orchd.review.handoff.resolve_return_budget`；完整原样响应先落
+    ``<runtime>/artifacts``，再按字段实际字节**降序**引用化直到 ≤ 预算（仅当确实变小，
+    否则回滚保留摘要），保证调用方可二次取回。基础状态字段永不引用化。
+    """
+    from orchd.review.handoff import json_bytes, persist_artifact, resolve_return_budget
+
+    budget = resolve_return_budget()
+    size = json_bytes(result)
+    result["return_budget"] = {"max_bytes": budget, "bytes": size, "truncated": size > budget}
+    if size <= budget:
+        return
+    stored = persist_artifact(result, orchd_dir, "done-response", task_id)
+    if not stored.get("ref"):
+        result["return_budget"]["ref_error"] = stored.get("error")
+        return
+    result["return_budget"].update({"ref": stored["ref"], "path": stored.get("path"), "truncated": True})
+    for key in sorted(  # 降序：最大字段（auto_clean）第一轮即把总量压回预算内
+        (k for k in _DONE_BUDGET_FIELDS if result.get(k) and k not in _DONE_BUDGET_PROTECTED),
+        key=lambda k: json_bytes(result[k]), reverse=True,
+    ):
+        if json_bytes(result) <= budget:
+            break
+        value, before = result[key], json_bytes(result)
+        result[key] = block = {"ref": stored["ref"], "field": key, "bytes": json_bytes(value),
+                               "truncated": True,
+                               HINT_KEY: f"完整响应已落盘：python .orchd/__main__.py status --ref {stored['ref']}"}
+        if key == "degraded_guards" and isinstance(value, list):  # 保留数量 + guard 名
+            block.update({COUNT_KEY: len(value),
+                          "guards": [i.get("guard") for i in value[:20] if isinstance(i, dict)]})
+        elif key == "review_handoff" and isinstance(value, dict):
+            # AC1 对话可见面（path/phase/摘要计数）保留；ref 仍指向完整 handoff 对象。
+            block.update({k: value.get(k) for k in
+                          ("path", "phase", "persisted", "files_to_review_count")})
+            block["ref"] = value.get("ref") or block["ref"]
+        if json_bytes(result) >= before:
+            result[key] = value  # 字段过小，引用化无正收益：回滚保持摘要可读
+    result["return_budget"]["bytes"] = json_bytes(result)
+    if json_bytes(result) > budget:
+        result["return_budget"]["budget_exceeded"] = True
+
+
 def _attach_review_handoff(
     result: dict[str, Any],
     store: Any,
@@ -629,30 +783,47 @@ def _attach_review_handoff(
     task_def: dict[str, Any] | None,
     task_id: str,
     master: Any,
+    review_created: dict[str, Any] | None = None,
+    apply_budget: bool = True,
 ) -> None:
-    """done 成功后挂 ``review_handoff``（交接失败只降级，不改 done 语义）。
+    """done / spec APPROVED 成功后挂 ``review_handoff``（交接失败只降级，不改提交语义）。
 
-    task-review-handoff-engine AC1 / AC6：done 既有字段与成功语义不变；审查会话
-    mint、prompt 渲染的任何失败都收敛为结构化 ``error``，调用方（宿主）据
-    ``error`` 字段 fail-closed，而不是让 done 变成失败。
+    two_phase 的 spec APPROVED 分支只写 REVIEW_READY(code)、不会再次 done，故由
+    review 提交侧以 ``review_created={"type": "code"}`` 显式调用本函数补挂 code
+    阶段交接；身份仍由引擎 mint（parent=最后一次 DONE 的 session_id），prompt
+    仍由引擎渲染，lineage 硬门口径不变。
+
+    task-review-handoff-engine AC1 / AC6 + P4：mint 审查会话、渲染 prompt 后
+    **自动落盘**完整交接（``<runtime>/handoff/<task>-<phase>.json``）；对话响应只给
+    路径与摘要（含 ``ref`` 供二次取回），完整对象不进入对话负载。任何环节失败
+    （渲染/持久化/超阈值落盘）都收敛为结构化 ``error``，调用方 fail-closed，done 不变失败。
 
     Args:
-        result: done 响应（原地并入 ``review_handoff``）。
+        result: done 响应（原地并入 ``review_handoff`` / ``return_budget``）。
         store: 账本 Store（取最后一次 DONE 的 session_id 作 lineage 父）。
         orchd_dir: ``<项目>/.orchd``（mint 审查会话的 runtime 根）。
         task_def: 任务定义（取 files_to_edit 组审查清单）；None 时按空定义降级。
         task_id: 任务 id。
         master: 已加载的 master（取 shared 上下文；缺失按 None 处理）。
-
-    Returns:
-        None（副作用落在 ``result`` 上）。
+        review_created: 显式阶段信封；None 表示沿用 done 响应的 ``review_created``。
+            非 None 时即使响应无 ``done`` 键也执行（review 提交路径专用）。
+        apply_budget: 是否执行 done 专用的超阈值引用化；review 提交路径传 False。
     """
-    if not result.get(DONE_KEY):
+    explicit_phase = review_created is not None
+    effective_review_created = (
+        review_created if explicit_phase else result.get("review_created")
+    )
+    if not (result.get(DONE_KEY) or explicit_phase):
         return
     try:
         # import 也必须在 try 内：DONE 已落账，模块导入失败同样只能降级，
         # 不得把 done 翻成失败（AC6）。
-        from orchd.review.handoff import build_review_handoff
+        from orchd.review.handoff import (
+            build_review_handoff,
+            persist_artifact,
+            persist_review_handoff,
+            review_phase_of,
+        )
 
         handoff = build_review_handoff(
             store,
@@ -660,9 +831,30 @@ def _attach_review_handoff(
             task_def or {},
             task_id,
             project_root=orchd_dir.parent,
-            review_created=result.get("review_created"),
+            review_created=effective_review_created,
             shared=getattr(master, "shared", None),
         )
+        if not handoff.get(ERROR_KEY):
+            phase = review_phase_of(effective_review_created)
+            stored = persist_review_handoff(handoff, orchd_dir, task_id, phase)
+            if stored.get("path"):
+                view = _handoff_summary(handoff, stored["path"])
+                view["persisted"] = True
+                view["read_cmd"] = (
+                    f"python .orchd/__main__.py status --handoff {task_id} "
+                    f"--handoff-phase {view[PHASE_FIELD]}"
+                )
+                # 摘要永远不含 prompt/token；完整对象另存 artifacts，给 ref 二次取回。
+                artifact = persist_artifact(handoff, orchd_dir, "handoff", task_id)
+                if artifact.get("ref"):
+                    view["ref"] = artifact["ref"]
+                    view[HINT_KEY] = (
+                        "把 path 文件里的 prompt 原样交给当前会话 spawn 的独立 subagent；"
+                        "完整对象也可按 ref 二次取回"
+                    )
+                handoff = view
+            else:
+                handoff["persist"] = stored
     except Exception as exc:  # noqa: BLE001 —— done 已落账，交接异常一律降级
         handoff = {
             ERROR_KEY: {
@@ -673,6 +865,13 @@ def _attach_review_handoff(
             }
         }
     result["review_handoff"] = handoff
+    if isinstance(handoff, dict):
+        # 顶层稳定句柄：即使 review_handoff 被预算裁剪，调用方仍能按 ref 取回完整交接。
+        ref = handoff.get("ref")
+        if ref:
+            result[HANDOFF_REF_KEY] = ref
+    if apply_budget:
+        _budget_done_result(result, orchd_dir, task_id)
 
 
 def _surface_summary_fallback(changes: str | None, task_def: dict[str, Any] | None) -> str:
@@ -742,20 +941,189 @@ def _allow_existing_surface_fragments(
     task_def: dict[str, Any],
     task_id: str,
 ) -> None:
-    """done 重试放行：把该任务已存在的片段路径并入 early 范围守卫的 exempt_files。"""
+    """done 重试放行：把该任务已存在的片段路径并入 early 范围守卫的 exempt_files。
+
+    D5-2（task-fragment-entry-single）：片段路径只由 ``surfaces.task_fragment_exempt_paths``
+    派生（内部唯一命名器 ``fragment_path``，后缀随注册表分类），本处不再拼接
+    ``.changed.md`` 之类的固定后缀。
+    """
     try:
         from orchd import surfaces
 
         from orchd.gitops_ops import resolve_task_worktree
 
         root = resolve_task_worktree(project_root, task_id, strict=False) or project_root
-        existing = surfaces.existing_fragment_rel_paths(root, task_id)
+        existing = surfaces.task_fragment_exempt_paths(root, task_id)
     except Exception:  # noqa: BLE001 - 片段域异常不得阻断 done 主流程
         return
     if not existing:
         return
     merged = list(dict.fromkeys([*(task_def.get(EXEMPT_FILES_FIELD, []) or []), *existing]))
     task_def[EXEMPT_FILES_FIELD] = merged
+
+
+def _gate_done_report(
+    project_root: Path, task_def: dict | None, task_id: str, tasks, store,
+) -> dict:
+    """L3 裁决层（task-gate-single-pass）：done 前置**一次求值**全部规则。
+
+    返回 ``{"ok", "scope", "gaps", "gap_count", "evaluated", "skipped"}``，随 done
+    响应附在 ``gate`` 段。**不改变既有 E 码判据与 raise 顺序**（AC3 冻结）：既有
+    early guard / deps gate / verify 仍按原语义逐项阻断，本段只提供一次性全景与
+    可直接执行的修复命令（设计 §5.4「门禁强度不变，只改何时求值与一次给几条」）。
+    """
+    try:
+        from orchd.gate import SCOPE_DONE, build_context, evaluate
+
+        state = store.replay() if store is not None else {}
+        status = getattr((state or {}).get(task_id), "status", None)
+        # 设计 D4（task-write-conflict-a3-amend-gate）：此处原有一段只为
+        # ``done.file_conflict`` 存在 的 declared 交集计算（claimed/in_review 兄弟
+        # 声明与目标声明求交）。该规则已删除——done 主流程从不阻断，并发强制点
+        # 改为 claim（进入）与 amend（写集变更）。故连同计算一并移除。
+        ctx = build_context(
+            project_root, task_def, task_id, state_status=status,
+        )
+        report = evaluate(SCOPE_DONE, ctx)
+    except Exception as exc:  # noqa: BLE001 - 附带报告失败不得影响 done 主流程，但必须留痕
+        return {
+            OK_KEY: False, "available": False,
+            ERROR_KEY: f"{type(exc).__name__}: {exc}",
+            HINT_KEY: "gate 全景不可用；既有门禁判据不受影响",
+        }
+    report["available"] = True
+    report["advisory"] = True
+    report[HINT_KEY] = "一次性缺口全景；既有 E 码判据与阻断顺序不变（AC3 冻结）"
+    return report
+
+
+def _changelog_collision_policy(args: Any) -> str:
+    """从 done 参数解析 collision 策略（真源在 ``orchd.surfaces``）。"""
+    from orchd import surfaces as _surfaces
+
+    return _surfaces.resolve_collision_policy(
+        getattr(args, "changelog_collision", None),
+        allow_legacy=bool(getattr(args, "allow_changelog_collision", False)),
+    )
+
+
+SHORTCIRCUIT_DEGRADED_GUARD = "review_shortcircuit"
+
+
+SHORTCIRCUIT_FALLBACK_HINT = (
+    "熔断尝试未生效，已回落常规审查交接（review_handoff）；done 未受影响"
+)
+
+
+def _shortcircuit_degraded(
+    result: dict, reason: str, detail: str, hint: str | None = None,
+) -> None:
+    """熔断尝试的降级留痕（写进 done 响应的 ``degraded_guards``，不阻断 done）。
+
+    降级方向恒为 fail-closed（不伪造轮次、done 不因熔断尝试失败），但**降级不静默**：
+    计数读失败 / 熔断提交抛出都必须可见，否则「这次 done 为什么又挂 handoff」
+    无从追溯（task-review-attempt-cap-shortcircuit B1）。
+
+    ``hint`` 必须与后续代码走向一致：计数降级（``count_degraded``）之后仍会照常判定
+    「够不够上限」，故不能复用「已回落常规交接」这句（A2）。
+    """
+    guards = result.setdefault("degraded_guards", [])
+    if not isinstance(guards, list):
+        return
+    guards.append({
+        "guard": SHORTCIRCUIT_DEGRADED_GUARD,
+        "code": "E030",
+        "severity": "warning",
+        STATUS_KEY: "failed",
+        "reason": reason,
+        HINT_KEY: hint or SHORTCIRCUIT_FALLBACK_HINT,
+        "context": {COMMAND_KEY: "done"},
+        "details": [{"reason": reason, ERROR_KEY: detail}],
+    })
+
+
+def _maybe_shortcircuit_review(
+    result: dict,
+    tasks: list,
+    orchd_dir,
+    store,
+    agent_id: str,
+    task_def,
+    task_id: str,
+) -> bool:
+    """done 后的审查循环熔断（task-review-attempt-cap-shortcircuit）。
+
+    命中条件由 :func:`resolve_shortcircuit_decision` 单一判定（账本活跃+归档的
+    ``CHANGES_REQUESTED`` 轮次 ≥ ``max_attempts`` 且任务不要求独立审查）。命中时
+    **不再** mint reviewer、**不再**挂 ``review_handoff``，改由 review 的熔断通道
+    写 ``REVIEW_SUBMITTED(APPROVED, shortcircuit=true)`` 并走既有受管 merge。
+
+    **可失败但不伤 done**（B1）：本函数接入的是每一次 done 的收尾，且此刻 DONE
+    已落账。故两条失败路径都只降级、不抛出——
+    ① 决策/计数读失败 → 只留痕（``degraded_guards``）；决策读失败按不命中回落常规
+       交接，计数降级则仍按现有口径判定是否够上限（够则照常熔断）；
+    ② 熔断提交抛出（E010 声明门 / 材料化 / 生成面失败等）→ 捕获后回落。
+
+    返回 True = 已收口为 completed（调用方不得再挂 handoff）；False 一律交给调用方
+    回落常规 handoff（标准审查路径不被熔断尝试堵死）。
+    """
+    from orchd.review.handoff import resolve_shortcircuit_decision
+    from orchd.review import review_submit
+
+    try:
+        decision = resolve_shortcircuit_decision(store, task_def, task_id)
+    except Exception as exc:  # noqa: BLE001 - 统计失败不得打断 done（B1 ①）
+        _shortcircuit_degraded(
+            result, "decision_error", f"{type(exc).__name__}: {exc}"
+        )
+        return False
+    if decision.get("degraded"):
+        # 计数读降级（活跃/归档段读失败）：只留痕，不改变判定走向——口径不完整只会
+        # 让计数偏小，故仍照常判「够不够上限」：够到上限照常熔断，不够则回落常规交接。
+        _shortcircuit_degraded(
+            result, "count_degraded", str(decision["degraded"]),
+            hint=(
+                "计数读降级（口径不完整）；已留痕，若计数仍达上限将照常熔断，"
+                "否则回落常规审查交接"
+            ),
+        )
+    if not decision["eligible"]:
+        return False
+    audit_comments = (
+        f"[review_shortcircuit] 返修轮次已达上限（已打回 "
+        f"{decision['changes_requested_count']} 次 / max_attempts="
+        f"{decision[MAX_ATTEMPTS_FIELD]}，require_independent_review=false）："
+        f"按审查循环熔断免审收口，引用最近一轮意见 "
+        f"{decision['source_event_id']} 复核。"
+    )
+    try:
+        submitted = review_submit(
+            store, tasks, agent_id, task_id, None, "APPROVED",
+            comments=audit_comments,
+            project_root=orchd_dir.parent,
+            shortcircuit=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - 熔断提交抛出不得让 done 失败（B1 ②）
+        _shortcircuit_degraded(
+            result, "submit_error", f"{type(exc).__name__}: {exc}"
+        )
+        return False
+    block = dict(submitted.get("shortcircuit") or {})
+    block[TASK_STATUS_KEY] = submitted.get("task_status")
+    block[MERGED_KEY] = submitted.get("merged")
+    block[VERDICT_KEY] = submitted.get("verdict")
+    if submitted.get("reason"):
+        block["reason"] = submitted["reason"]
+    result["review_shortcircuit"] = block
+    completed = submitted.get("task_status") == STATUS_COMPLETED
+    if completed:
+        result[STATUS_KEY] = STATUS_COMPLETED
+        result["review_handoff_skipped"] = "review_shortcircuit"
+    else:
+        # 熔断尝试失败不得静默：账本没写、任务仍在 in_review，回落常规审查交接。
+        block["fallback"] = "review_handoff"
+        result["review_shortcircuit"] = block
+    return completed
 
 
 @_cli_skeleton
@@ -787,20 +1155,95 @@ def _cmd_done(args, tasks, orchd_dir, master, store, agent_id) -> dict:
         _early_scope_guard(orchd_dir.parent, _task_def_early, args.task, [])
     # done 期 deps 复检（task-deps-hard-gate）：实际 diff 未登记边 → E042 阻断。
     _done_deps_gate(orchd_dir.parent, args.task, _task_def_early)
-    result = done(
-        store, tasks, agent_id=agent_id, task_id=args.task,
-        changes_description=changes or "", concerns=args.concerns,
-        project_root=orchd_dir.parent,
-        skip_lesson_review=getattr(args, "skip_lesson_review", False),
-        surface_entries=surface_entries,
+    # L3 一次求值（task-gate-single-pass）：随响应附全部缺口全景（advisory）。
+    gate_report = _gate_done_report(
+        orchd_dir.parent, _task_def_early, args.task, tasks, store
     )
+    # D2 / AC5：--allow-degraded 只接受精确 guard 名（拒绝通配），在进入守卫链
+    # 前写进进程内名单；done 返回后把真正越过的门禁写成 DEGRADED_OVERRIDE 审计。
+    from orchd.gitops.guard.core import (
+        active_degraded_overrides,
+        set_active_degraded_overrides,
+        validate_degraded_override_names,
+    )
+    _allow_degraded = list(getattr(args, "allow_degraded", None) or [])
+    validate_degraded_override_names(_allow_degraded)
+    set_active_degraded_overrides(_allow_degraded)
+    try:
+        result = done(
+            store, tasks, agent_id=agent_id, task_id=args.task,
+            changes_description=changes or "", concerns=args.concerns,
+            project_root=orchd_dir.parent,
+            skip_lesson_review=getattr(args, "skip_lesson_review", False),
+            surface_entries=surface_entries,
+            surface_collision=_changelog_collision_policy(args),
+        )
+    finally:
+        overridden = sorted(active_degraded_overrides())
+        set_active_degraded_overrides([])
+    result["degraded_overrides"] = _record_degraded_overrides(
+        store, args.task, agent_id, overridden, result.get("degraded_guards"),
+    )
+    if _allow_degraded and not result["degraded_overrides"]["matched"]:
+        result["degraded_overrides"]["unused"] = _allow_degraded
     warning = _identity_warning(agent_id, orchd_dir)
     if warning:
         result["warning"] = warning
+    result["gate"] = gate_report
     # task-review-handoff-engine：done 成功即交接审查身份与 spawn prompt
     # （引擎 mint reviewer session，实现方无需再拼取号命令）。
-    _attach_review_handoff(result, store, orchd_dir, _task_def_early, args.task, master)
+    # task-review-attempt-cap-shortcircuit：返修轮次已耗尽（且非独立审查卡）时
+    # 由熔断通道直接收口 completed，不再 mint reviewer / 不再挂 handoff。
+    if not _maybe_shortcircuit_review(
+        result, tasks, orchd_dir, store, agent_id, _task_def_early, args.task
+    ):
+        _attach_review_handoff(
+            result, store, orchd_dir, _task_def_early, args.task, master
+        )
     return result
+
+
+def _record_degraded_overrides(
+    store, task_id: str, agent_id: str, names: list[str],
+    degraded: list[dict] | None,
+) -> dict:
+    """把 ``--allow-degraded`` 真正越过的门禁写成 ``DEGRADED_OVERRIDE`` 审计事件。
+
+    D2 / AC5：越过 failed 门禁必须留痕（账本事件），且只能点名**本次确实 failed**
+    的门禁；未失败/未出现/``not_applicable`` 的名字不算越过，记入 ``unused``。
+
+    Returns:
+        ``{"matched": [...], "unused": [...], "events": [{"guard", "event_id"?}]}``
+    """
+    from orchd.contracts.events import EVENT_DEGRADED_OVERRIDE
+    from orchd.gitops.guard.core import split_degraded_overrides
+    from orchd.gitops_ops.events import make_event
+
+    matched, unused = split_degraded_overrides(names, degraded)
+    entries = {
+        str(entry.get("guard")): entry
+        for entry in (degraded or [])
+        if isinstance(entry, dict) and entry.get("status") == "overridden"
+    }
+    written: list[dict] = []
+    for name in matched:
+        event = make_event(
+            task_id,
+            agent_id,
+            EVENT_DEGRADED_OVERRIDE,
+            guard=name,
+            guard_status="failed",
+            command="done",
+            reason="agent 以 --allow-degraded 精确点名放行 failed 门禁",
+            evidence={
+                key: (entries.get(name) or {}).get(key)
+                for key in ("reason", ERROR_KEY, "context")
+                if (entries.get(name) or {}).get(key) is not None
+            },
+        )
+        store.append_event(event)
+        written.append({"guard": name, EVENT_ID_KEY: event.get("event_id")})
+    return {"matched": matched, "unused": unused, "events": written}
 
 
 def _cmd_review_show(args) -> dict:
@@ -812,7 +1255,7 @@ def _cmd_review_show(args) -> dict:
     """
     from orchd.ledger import Store
     from orchd.cli import _load_tasks
-    from orchd.review import extract_review_history
+    from orchd.review import extract_declaration_history, extract_review_history
 
     if getattr(args, "verdict", None) is not None:
         raise OrchdError(
@@ -829,8 +1272,68 @@ def _cmd_review_show(args) -> dict:
             [{TASK_ID_KEY: args.task, HINT_KEY: f"任务 {args.task} 在 _master.json 中不存在，检查 id 拼写或注册"}],
         )
     store = Store(orchd_dir)
+    event_id = getattr(args, "event", None)
+    if event_id:
+        from orchd.review import find_review_submitted
+
+        found = find_review_submitted(store, args.task, event_id)
+        if found["degraded"]:
+            raise OrchdError(
+                ErrorCode.E030,
+                "review --show --event 回读降级：账本或归档不可读",
+                found["degraded"],
+            )
+        if not found["found"]:
+            raise OrchdError(
+                ErrorCode.E005,
+                f"event '{event_id}' not found for task '{args.task}'",
+                [{"arguments": ["--event"],
+                  HINT_KEY: "该 event_id 不属于此任务、写错或账本中不存在；"
+                            "本任务全部轮次可用 review --show --task <id> 查看"}],
+            )
+        event = found["event"] or {}
+        return {
+            TASK_ID_KEY: args.task,
+            COMMENTS_KEY: event.get("comments", ""),
+            COUNT_KEY: 1,
+            "event": event,
+        }
     history = extract_review_history(store, args.task)
-    return {TASK_ID_KEY: args.task, COMMENTS_KEY: history, COUNT_KEY: len(history)}
+    declarations = extract_declaration_history(store, args.task)
+    return {
+        TASK_ID_KEY: args.task,
+        COMMENTS_KEY: history,
+        COUNT_KEY: len(history),
+        "declarations": declarations,
+    }
+
+
+def _cmd_review_heartbeat(args) -> dict:
+    """刷新审查租约心跳（task-claim-lease-heartbeat）。
+
+    只更新 session runtime 的 ``review_heartbeat_at`` / ``last_seen``，**不写
+    账本事件、不提交审查结论**；租约派生据此避免「长时间读文件」被误判 stale。
+    ``holds_review_claim`` 是 best-effort 回显（非门禁）。
+    """
+    from orchd.ledger import Store
+    from orchd.ledger.session import session_heartbeat
+
+    orchd_dir = _find_orchd_dir()
+    result = session_heartbeat(orchd_dir, review=True)
+    result[TASK_ID_KEY] = args.task
+    holds = False
+    try:
+        state = Store(orchd_dir).replay()
+        ts = state.get(args.task)
+        holds = bool(
+            ts is not None
+            and getattr(ts, "status", None) == STATUS_IN_REVIEW
+            and getattr(ts, "review_claimed_session", None) == result["session_id"]
+        )
+    except Exception:
+        holds = False
+    result["holds_review_claim"] = holds
+    return result
 
 
 def _cmd_review(args) -> dict:
@@ -849,6 +1352,8 @@ def _cmd_review(args) -> dict:
     from orchd.ledger import Store
     from orchd.review import review_submit
 
+    if getattr(args, "heartbeat", False):
+        return _cmd_review_heartbeat(args)
     if getattr(args, "show", False):
         return _cmd_review_show(args)
     if getattr(args, "verdict", None) is None:
@@ -861,7 +1366,27 @@ def _cmd_review(args) -> dict:
         args.comments, args.comments_file, "--comments", "--comments-file",
         required=False,
     )
-    tasks, orchd_dir, _ = _load_tasks()
+    # AC4（设计 ⑫）：审查输出 schema **双向校验**——结构非法（缺字段/未知字段/类型错）
+    # 与语义不可能（APPROVED 却带 items、coverage 为空）都直接拒绝，并给可执行修复命令；
+    # 不进入人恢复流程（不写事件、不落审查记录）。错误码用 E003（schema 校验），
+    # 不动 E007/E010/E017/E020/E039/E014/E016 的既有判据（AC3 冻结）。
+    from orchd.gate import validate_review_output
+
+    _schema_gaps = validate_review_output(
+        {
+            TASK_ID_KEY: args.task,
+            VERDICT_KEY: args.verdict,
+            COMMENTS_KEY: comments or "",
+            PHASE_FIELD: args.type or "code",
+        }
+    )
+    if _schema_gaps:
+        raise OrchdError(
+            ErrorCode.E003,
+            "审查输出 schema 非法：已拒绝（按 fix_command 修正后重试）",
+            [gap.as_dict() for gap in _schema_gaps],
+        )
+    tasks, orchd_dir, master = _load_tasks()
     task_map = {t.get(ID_FIELD, ""): t for t in tasks}
     if task_map.get(args.task) is None:
         raise OrchdError(
@@ -889,6 +1414,15 @@ def _cmd_review(args) -> dict:
     # 任务进入终态后自动触发 IDEAS 归档（best-effort，用户无感）
     if result.get("task_status") == STATUS_COMPLETED:
         result["ideas_archive"] = _maybe_archive_ideas(orchd_dir)
+    # two_phase：spec APPROVED 只写 REVIEW_READY(code)，不会再次 done，
+    # 故在此按 done 同款链路补挂 code 阶段交接（引擎 mint 身份 + 渲染 prompt +
+    # 落盘 <task>-code.json）。review 响应不走 done 专用的预算引用化。
+    if result.get("next_review") == "code":
+        _attach_review_handoff(
+            result, store, orchd_dir, task_map.get(args.task), args.task, master,
+            review_created={"type": "code"},
+            apply_budget=False,
+        )
     return result
 
 
@@ -912,6 +1446,9 @@ def register(sub) -> None:
     # claim
     p = sub.add_parser("claim", help="认领任务")
     p.add_argument("--task", required=True)
+    p.add_argument("--as", dest="as_role", choices=["impl", "implementer", "reviewer"],
+                   help="显式认领角色；缺省时由跃迁表派生（pending→implementer，"
+                        "in_review→reviewer）")
     p.add_argument("--type", dest="review_type", choices=["spec", "code"],
                    help="reviewer 认领时指定审查阶段（默认锁任务当前阶段）")
     p.add_argument("--confirm", action="store_true",
@@ -920,6 +1457,9 @@ def register(sub) -> None:
                    help="显式附加全部共享上下文（architecture + conventions），默认按需")
     p.add_argument("--force", action="store_true",
                    help="绕过 retract 认领冷却期（task-retract-bind-cooloff）")
+    p.add_argument("--json", action="store_true",
+                   help="统一 JSON 信封输出（{schema_version, ok, code, action, data, "
+                        "warnings, next_action}）")
     p.set_defaults(func=_cmd_claim)
 
     # done
@@ -931,12 +1471,30 @@ def register(sub) -> None:
     p.add_argument("--skip-lesson-review", dest="skip_lesson_review",
                    action="store_true",
                    help="跳过 lesson 收尾 hook（CI/CD/自动化场景，§8.6 bypass）")
+    p.add_argument("--allow-degraded", dest="allow_degraded", action="append",
+                   metavar="GUARD",
+                   help="越过 failed 门禁并留 DEGRADED_OVERRIDE 审计（精确 guard 名，"
+                        "仅对 status=failed 生效；可重复）")
     p.add_argument("--surface-entry", dest="surface_entry", action="append",
                    help="done 期写落地面片段（JSON：{surface,category,summary}；可重复）")
     p.add_argument("--changelog-category", dest="changelog_category",
                    help="CHANGELOG 片段分类（added/changed/deprecated/removed/fixed/security）")
     p.add_argument("--changelog-summary", dest="changelog_summary",
                    help="CHANGELOG 片段摘要（缺省取 --changes 首行，其次任务名）")
+    p.add_argument("--changelog-collision", dest="changelog_collision",
+                   choices=["error", "replace", "append"], default=None,
+                   help="同任务片段已存在时的策略：error 报错（默认）/ replace 重写 / "
+                        "append 追加到既有行尾")
+    p.add_argument("--allow-changelog-collision", dest="allow_changelog_collision",
+                   action="store_true",
+                   help="兼容别名：等价 --changelog-collision replace")
+    p.add_argument("--response-file", dest="response_file", default=None,
+                   help="把完整响应 JSON 原子写入指定路径（UTF-8/LF，与 stdout 逐字段"
+                        "一致；外层 shell/tool 超时后响应仍可取回，"
+                        "task-runtime-cli-contracts AC1）")
+    p.add_argument("--json", action="store_true",
+                   help="统一 JSON 信封输出（{schema_version, ok, code, action, data, "
+                        "warnings, next_action}）")
     p.set_defaults(func=_cmd_done)
 
     # review
@@ -954,5 +1512,12 @@ def register(sub) -> None:
                    help="打回范围分类（仅 code 阶段 CHANGES_REQUESTED 可用：code=仅实现问题，返工直达 code；缺省 spec=全退重走）")
     p.add_argument("--show", action="store_true",
                    help="只读回看该任务全部历史审查意见（与 --verdict 互斥，不写事件）")
+    p.add_argument("--event",
+                   help="--show 模式下按 event_id 回读单轮审查意见原文（归档感知）")
+    p.add_argument("--heartbeat", action="store_true",
+                   help="只刷新审查租约心跳（不提交结论、不写账本事件；长审查按节奏续租）")
+    p.add_argument("--json", action="store_true",
+                   help="统一 JSON 信封输出（{schema_version, ok, code, action, data, "
+                        "warnings, next_action}）")
     p.set_defaults(func=_cmd_review)
 

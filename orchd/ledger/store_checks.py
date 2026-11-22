@@ -264,6 +264,11 @@ class _StoreChecksMixin:
           展示与 checkpoint ``ledger_line``（偏小即多读几行增量，replay 结果不变），
           **绝不作为删除 / 覆盖 / 篡改判据**。
         """
+        # 全量替换走 backend 直写（不经 append 的 +1 维护）：代际变化即失效缓存。
+        gen = getattr(self.backend, "replace_generation", 0)
+        if self._line_count is not None and gen != self._line_count_gen:
+            self._line_count = None
+        self._line_count_gen = gen
         if self._line_count is not None:
             return self._line_count
         held = (

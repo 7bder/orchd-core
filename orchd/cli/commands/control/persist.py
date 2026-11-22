@@ -29,7 +29,13 @@ def _persist_master_durable(master_path: Path, payload: str) -> None:
     doctor 运行时谓词在变更检测中忽略，git 侧本就被 ``.orchd/*`` 忽略）。
     """
     tmp = master_path.with_name(f"{master_path.name}.{os.getpid()}.tmp")
-    tmp.write_text(payload, encoding="utf-8")
+    # task-master-eol-preserving-write：**必须显式 newline="\n"**。
+    # 此前用裸 write_text（newline=None）→ 在 Windows 上把 \n 翻译成 os.linesep(\r\n)，
+    # 而 _write_text_atomic（design link 等写点）固定写 LF，且 .gitattributes 明文声明
+    # 主快照为 LF（.orchd/_master.json -text + 「由 _write_text_atomic 保证 LF」）。
+    # 两个写者 EOL 相反 ⇒ 任一方写一次就把整文件翻转（实测 63153/63118 行幻影差异，
+    # 真实改动仅 +49/-14），并让 claim 的 dirty 判据误判、diff 判净失真。
+    tmp.write_text(payload, encoding="utf-8", newline="\n")
     _fsync_file_durable(tmp)
     _atomic_replace(tmp, master_path)
     _fsync_dir(master_path.parent)

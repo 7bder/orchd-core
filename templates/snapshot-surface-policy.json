@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "description": "宿主快照面默认策略模板。复制到 .orchd/shared/surfaces.json 即显式锁定快照/增量面的引擎默认口径；未列出的面继续使用引擎内置默认（orchd/surfaces.py::load_surfaces 合并语义），因此可只保留本机需要覆盖的面。delta_dir 是任务侧唯一允许写的增量目录，materialize 是 merge 点的物化入口。",
+  "surfaces": {
+    "dependency_graph": {
+      "mode": "generated",
+      "path": "docs/_generated/dependency-graph.md",
+      "generator": "docsgen"
+    },
+    "deps": {
+      "mode": "snapshot",
+      "path": ".orchd/shared/deps.json",
+      "generator": "deps",
+      "delta_dir": ".orchd/shared/deps.d",
+      "materialize": "deps:write"
+    },
+    "file_census": {
+      "mode": "generated",
+      "path": "file-census-baseline.json",
+      "generator": "file_census",
+      "delta_dir": ".orchd/shared/census.d",
+      "materialize": "file_census:write"
+    }
+  }
+}

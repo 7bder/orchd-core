@@ -7,8 +7,13 @@ import json
 from typing import Any
 from pathlib import Path
 
-from orchd.contracts.events import STATUS_CLAIMED, STATUS_IN_REVIEW
+from orchd.contracts.events import (
+    EVENT_REVIEW_SUBMITTED,
+    STATUS_CLAIMED,
+    STATUS_IN_REVIEW,
+)
 from orchd.errors import ErrorCode, OrchdError
+from orchd.gitops_ops import make_event
 from orchd.ledger import Store
 from orchd.ledger.session import (
     _session_runtime_path,
@@ -25,9 +30,10 @@ from orchd.gitops import session_lock_release
 from .decl_gate import _review_submit_decl_gate
 from .guidance import _build_completion_guidance
 from .merge_finalize import _review_submit_merge_finalize
-from .merge_run import _review_submit_merge_run
+from .merge_run import _review_submit_merge_run, branch_already_merged
 from .precheck import _review_submit_precheck
 from .record import _review_submit_record
+from .handoff import resolve_shortcircuit_decision
 
 # 自动压实（task-ledger-auto-compact-after-merge）：活跃 payload 阈值、硬上限、
 # 前缀最小比例。
@@ -194,6 +200,107 @@ def _init_review_routing(project_root: Path | None) -> None:
         init_routing(canonical_orchd, Path(canonical))
 
 
+def _shortcircuit_precheck(
+    *,
+    store: Store,
+    task_id: str,
+    task_def: dict[str, Any] | None,
+    verdict: str,
+) -> dict[str, Any]:
+    """熔断提交的前置门（task-review-attempt-cap-shortcircuit AC1/AC3）。
+
+    与常规审查前置门的差别是**有意而为的**：本次没有审查会话，故不查审查认领、
+    不查 self_review/lineage（那两者保护的是「独立审查」，熔断恰恰是免审路径）。
+    保留的门禁只回答一件事：现在真的该熔断吗？
+
+    - 结论只能是 ``APPROVED``（熔断不是放行任意结论的旁路）；
+    - 任务必须 ``in_review``（done 刚落账、还没进入审查）；
+    - 任务的 ``require_independent_review`` 非真，且账本打回轮次已达 ``max_attempts``
+      （判定与 done 侧共用 :func:`resolve_shortcircuit_decision`，单一真源）。
+    """
+    if verdict != "APPROVED":
+        raise OrchdError(
+            ErrorCode.E007,
+            f"invalid_verdict: shortcircuit 只允许 APPROVED（got {verdict!r}）",
+            [{"reason": "shortcircuit_invalid_verdict", "task_id": task_id,
+             "verdict": verdict,
+             "hint": "熔断是「返修轮次耗尽后的免审通过」，不接受打回结论"}],
+        )
+    if task_def is None:
+        raise OrchdError(
+            ErrorCode.E007,
+            f"invalid_state: task '{task_id}' not found in master",
+            [{"reason": "shortcircuit_task_unknown", "task_id": task_id,
+             "hint": "任务定义缺失，无法判定 require_independent_review / max_attempts"}],
+        )
+    state = store.replay()
+    ts = state.get(task_id)
+    if not ts or getattr(ts, "status", None) != STATUS_IN_REVIEW:
+        raise OrchdError(
+            ErrorCode.E007,
+            f"invalid_state: task '{task_id}' not in_review",
+            [{"reason": "shortcircuit_state_mismatch", "task_id": task_id,
+             "actual": getattr(ts, "status", None) if ts else "pending",
+             "hint": "熔断只能发生在 done 刚落账的 in_review 瞬间"}],
+        )
+    decision = resolve_shortcircuit_decision(store, task_def, task_id)
+    if not decision["eligible"]:
+        raise OrchdError(
+            ErrorCode.E007,
+            "shortcircuit_not_eligible: 未达熔断条件",
+            [{"reason": "shortcircuit_not_eligible", "task_id": task_id,
+             "decision_reason": decision["reason"],
+             "changes_requested_count": decision["changes_requested_count"],
+             "max_attempts": decision["max_attempts"],
+             "require_independent_review": decision["require_independent_review"],
+             "hint": "independent_review_required → 必须走独立 subagent 审查；"
+                     "below_cap → 走常规 done→review 路径"}],
+        )
+    return {
+        "decision": decision,
+        "review_phase": getattr(ts, "review_phase", None),
+        "integrity_warnings": store.check_integrity(),
+    }
+
+
+def _shortcircuit_record(
+    *,
+    agent_id: str,
+    task_id: str,
+    decision: dict[str, Any],
+    comments: str | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """构造熔断 APPROVED 事件与响应块（不写 ``review_type`` = unified 收口语义）。
+
+    事件字段 ``shortcircuit=true`` + ``shortcircuit_source_event_id``（第 N 轮打回
+    意见锚点）+ 轮次/上限快照，账本完全留痕、可审计回溯。``validate_event`` 只校验
+    required 集合，新增附加字段对旧账本读取方透明。
+    """
+    event = make_event(
+        task_id, agent_id, EVENT_REVIEW_SUBMITTED, verdict="APPROVED",
+    )
+    event["shortcircuit"] = True
+    event["shortcircuit_source_event_id"] = decision["source_event_id"]
+    event["shortcircuit_changes_requested"] = decision["changes_requested_count"]
+    event["shortcircuit_max_attempts"] = decision["max_attempts"]
+    if comments:
+        event["comments"] = comments
+    short = {
+        "changes_requested_count": decision["changes_requested_count"],
+        "max_attempts": decision["max_attempts"],
+        "source_event_id": decision["source_event_id"],
+        "reason": decision["reason"],
+    }
+    result: dict[str, Any] = {
+        "submitted": True,
+        "task_id": task_id,
+        "review_type": None,
+        "verdict": "APPROVED",
+        "shortcircuit": short,
+    }
+    return result, event
+
+
 def review_submit(
     store: Store,
     tasks: list[dict[str, Any]],
@@ -205,12 +312,17 @@ def review_submit(
     project_root: Path | None = None,
     authorize_reviewer_resolve: bool = False,
     rework_scope: str | None = None,
+    shortcircuit: bool = False,
 ) -> dict[str, Any]:
     """提交审查结果（task-session-lock-lifecycle：异常路径也保证释放会话锁）。
 
     review_type 为 None 表示 unified 单阶段审查（review-unify-r2）。
 
-    ``_review_submit_impl`` 的包装：``finally`` 中经 :func:`release_session_lock_if_owned`
+    ``shortcircuit=True``：审查循环熔断通道（task-review-attempt-cap-shortcircuit）——
+    返修轮次已达 ``max_attempts`` 且任务不要求独立审查时，由 done 侧直接以
+    APPROVED 收口（不 mint reviewer、不挂 handoff），merge 仍走下方同一套受管流程。
+
+    由 ``_review_submit_impl`` 的包装：``finally`` 中经 :func:`release_session_lock_if_owned`
     条件释放本 agent 的 session 锁（仅持有者==本 agent 才释放，幂等）。正常路径
     由 ``_review_submit_impl`` 尾部释放并写 ``session_lock_released``；异常/提前
     返回路径由本包装器的 finally 兜底，杜绝漏放锁（此前需 60min 超时 + watchdog 兜底）。
@@ -226,7 +338,7 @@ def review_submit(
         return _review_submit_impl(
             store, tasks, agent_id, task_id, review_type, verdict, comments,
             project_root, authorize_reviewer_resolve=authorize_reviewer_resolve,
-            rework_scope=rework_scope,
+            rework_scope=rework_scope, shortcircuit=shortcircuit,
         )
     finally:
         if project_root:
@@ -245,10 +357,15 @@ def _review_submit_impl(
     *,
     authorize_reviewer_resolve: bool = False,
     rework_scope: str | None = None,
+    shortcircuit: bool = False,
 ) -> dict[str, Any]:
     """提交审查结果（APPROVED 或 CHANGES_REQUESTED）。
 
     review_type 为 None 表示 unified 单阶段审查（review-unify-r2）。
+
+    ``shortcircuit=True`` 走 :func:`_shortcircuit_precheck` / :func:`_shortcircuit_record`：
+    跳过「审查认领 / self_review / lineage」三道独立审查门（本次根本没有审查会话），
+    但保留状态、结论形态与受管 merge 全套；写事件时 review_type 缺省（unified 收口）。
 
     锁内校验：任务必须处于 in_review 状态，审查阶段（spec/code）须匹配，
     且审查者须为当前 agent。
@@ -275,29 +392,59 @@ def _review_submit_impl(
 
         guard_task_root(project_root, resolve_store_dir(store.orchd_dir), task_id, "review")
 
+    # task-materialize-failure-diagnostics：merge 已落地但上次记账失败时，审查认领
+    # 可能已随租约回收（watchdog / retract 清理），此时若仍卡「review not claimed by
+    # this session」，唯一出路是 force-status 力控（审计链断裂）。以祖先关系作为
+    # 准入凭据：分支已并入 trunk ⇒ 本次只能是补记；自审门与 lineage 硬门不变。
+    allow_reclaimed = bool(
+        project_root and branch_already_merged(Path(project_root), task_id)
+    )
     store.acquire_lock()
     try:
-        pre = _review_submit_precheck(
-            store=store,
-            agent_id=agent_id,
-            task_id=task_id,
-            review_type=review_type,
-            verdict=verdict,
-            comments=comments,
-            project_root=project_root,
-            rework_scope=rework_scope,
-        )
-        result, pending_code_event = _review_submit_record(
-            store=store,
-            agent_id=agent_id,
-            task_id=task_id,
-            review_type=review_type,
-            verdict=verdict,
-            comments=comments,
-            project_root=project_root,
-            rework_scope=rework_scope,
-            **pre,
-        )
+        if shortcircuit:
+            task_def = next(
+                (item for item in tasks
+                 if isinstance(item, dict) and item.get("id") == task_id),
+                None,
+            )
+            pre = _shortcircuit_precheck(
+                store=store, task_id=task_id, task_def=task_def, verdict=verdict,
+            )
+            result, pending_code_event = _shortcircuit_record(
+                agent_id=agent_id,
+                task_id=task_id,
+                decision=pre["decision"],
+                comments=comments,
+            )
+            if pre["integrity_warnings"]:
+                result["integrity_warnings"] = pre["integrity_warnings"]
+            # 终态门的阶段参数：熔断不推进 review 阶段（事件按 unified 收口），
+            # 但 gate 比对的仍是 merge 期间未变的任务阶段，故传当前派生阶段。
+            phase_for_gate = pre["review_phase"]
+        else:
+            pre = _review_submit_precheck(
+                store=store,
+                agent_id=agent_id,
+                task_id=task_id,
+                review_type=review_type,
+                verdict=verdict,
+                comments=comments,
+                project_root=project_root,
+                rework_scope=rework_scope,
+                allow_reclaimed=allow_reclaimed,
+            )
+            result, pending_code_event = _review_submit_record(
+                store=store,
+                agent_id=agent_id,
+                task_id=task_id,
+                review_type=review_type,
+                verdict=verdict,
+                comments=comments,
+                project_root=project_root,
+                rework_scope=rework_scope,
+                **pre,
+            )
+            phase_for_gate = review_type
     finally:
         store.release_lock()
     if pending_code_event is not None:
@@ -322,6 +469,14 @@ def _review_submit_impl(
             _merge_audit_fn = _merge_audit_impl
         except Exception:
             _merge_audit_fn = None
+        # task-audit-task-inline：task_integrity_audit 同样必须在 worktree 回收前
+        # 预导入（回收后任务 worktree 的 orchd/ 源码副本已删，延迟导入必败）。
+        _audit_task_fn: Any = None
+        try:
+            from orchd.report import task_integrity_audit as _audit_task_impl
+            _audit_task_fn = _audit_task_impl
+        except Exception:
+            _audit_task_fn = None
         merge_lock: Any | None = None
         # task-audit-hint-show：main_wt 显式初始化为 None——原仅在
         # `if project_root:` 内赋值，无 project 上下文时后文引用即 NameError；
@@ -333,6 +488,12 @@ def _review_submit_impl(
                 merge_lock = Store(main_wt / ".orchd")
                 merge_lock.acquire_lock()
         try:
+            # AC4：把 precheck 的放宽事实透传给 finalize——记账门必须与前置门同源，
+            # 否则会在 merge/materialize 已落后才因「认领记录已回收」拒绝写事件。
+            # 熔断通道同源成立：本次**从未**写 REVIEW_CLAIMED（免审），认领记录缺失
+            # 是事实而非「已被回收」，终态门同样只能按 allow_reclaimed 放宽。
+            if allow_reclaimed or shortcircuit:
+                result["allow_reclaimed"] = True
             merge_result, auto_resolved, _nogit_single_dir = _review_submit_merge_run(
                 project_root=project_root,
                 task_id=task_id,
@@ -350,11 +511,12 @@ def _review_submit_impl(
                 merge_lock=merge_lock,
                 main_wt=main_wt,
                 _merge_audit_fn=_merge_audit_fn,
+                _audit_task_fn=_audit_task_fn,
                 pending_code_event=pending_code_event,
                 merge_result=merge_result,
                 auto_resolved=auto_resolved,
                 _nogit_single_dir=_nogit_single_dir,
-                review_type=review_type,
+                review_type=phase_for_gate,
             )
         finally:
             if merge_lock is not None:
@@ -392,6 +554,7 @@ def _review_submit_impl(
         result["guidance"] = _build_completion_guidance(
             task_id, result.get("worktree_recycled"),
             main_worktree=str(main_wt) if main_wt is not None else None,
+            audit_task=result.get("audit_task"),
         )
 
 

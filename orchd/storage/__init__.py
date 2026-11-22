@@ -44,6 +44,11 @@ SQLITE_DB_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 #: 归档解析缓存的逃生开关：设为 1/true/yes/on 时禁用进程内缓存。
 ARCHIVE_CACHE_ENV = "ORCHD_DISABLE_ARCHIVE_CACHE"
 
+#: 小文件快路径阈值（字节）：≤ 该值仍整读（保留既有 ``splitlines`` 行切分语义
+#: 与 ``Path.read_text`` 的可注入契约）；更大文件逐行流式，避免「文本 + splitlines
+#: + 事件体」三份同时驻留（task-archive-read-streaming，D5-3）。
+SMALL_ARCHIVE_BYTES = 1 << 20
+
 #: 单条进程内缓存（task-ledger-archive-cache）：``(key, events, corrupt)``。
 #: 只缓存「文件存在且解析成功」的结果；缺失/不可读走负结果不缓存路径，
 #: 避免把瞬时故障固化成长期空归档。
@@ -133,64 +138,143 @@ def _store_archive_cache(
         _ARCHIVE_CACHE = (key, events, corrupt)
 
 
+class _ArchiveReadError(Exception):
+    """归档读取失败（OSError / MemoryError 归一为同一处置：archive_unreadable）。"""
+
+
+def _unreadable_entry(path: Path, exc: BaseException) -> dict[str, Any]:
+    """归档不可读的 E030 warning 条目（与 OSError 分支同形，kind 不变）。"""
+    detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+    return {
+        "code": "E030",
+        "severity": "warning",
+        "message": f"归档文件存在但不可读，已按无归档继续：{detail}",
+        "line": None,
+        "path": str(path),
+        "kind": "archive_unreadable",
+    }
+
+
+def _iter_archive_lines(path: Path) -> Any:
+    """逐行产出 ``(物理行号, 原始行)``（task-archive-read-streaming）。
+
+    小文件（≤ :data:`SMALL_ARCHIVE_BYTES`）走既有 ``read_text`` + ``splitlines``，
+    语义逐字保留；大文件走 ``open`` + 迭代，峰值内存只与单行长度相关，不再
+    同时持有整份文本与行列表。读取期 OSError / MemoryError 统一抛
+    :class:`_ArchiveReadError`，由调用方降级为 ``archive_unreadable``。
+    """
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise _ArchiveReadError(exc) from exc
+    if size <= SMALL_ARCHIVE_BYTES:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, MemoryError) as exc:
+            raise _ArchiveReadError(exc) from exc
+        for lineno, line in enumerate(lines, start=1):
+            yield lineno, line
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, start=1):
+                yield lineno, line
+    except (OSError, MemoryError) as exc:
+        raise _ArchiveReadError(exc) from exc
+
+
+def _accumulate_archive_event(
+    events: list[dict[str, Any]],
+    count: int,
+    ev: dict[str, Any],
+    retain: bool,
+) -> int:
+    """累积单条去重后的事件：``retain`` 保留事件体，否则只累加计数。
+
+    独立成函数是**降级线的单一入口**：解析期（``json.loads``）与累积期
+    （``events.append``）的 MemoryError 都落在 ``_scan_archive_file`` 的同一条
+    ``except (OSError, MemoryError)`` 上；同时便于 OOM 注入用例精确打点
+    （task-archive-read-streaming）。
+    """
+    if retain:
+        events.append(ev)
+        return count
+    return count + 1
+
+
+def _scan_archive_file(
+    path: Path, *, retain: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | tuple[int, list[dict[str, Any]]]:
+    """流式扫描归档：``retain=True`` 收集事件体，``retain=False`` 只计数。
+
+    计数口径与 ``read_archive_events`` 一致（event_id 去重后成功解析条目数），
+    但不保留事件体，故 4MB 级归档的 RSS 增量只与去重 id 集合相关。
+    """
+    events: list[dict[str, Any]] = []
+    corrupt: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    count = 0
+    if not path.is_file():
+        return (events, corrupt) if retain else (count, corrupt)
+    try:
+        for lineno, line in _iter_archive_lines(path):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                ev = json.loads(stripped)
+            except json.JSONDecodeError:
+                corrupt.append({
+                    "code": "E030",
+                    "severity": "warning",
+                    "message": (
+                        f"归档第 {lineno} 行 JSON 解析失败，已跳过"
+                    ),
+                    "line": lineno,
+                    "path": str(path),
+                    "kind": "archive_torn_line",
+                    "snippet": stripped[:80],
+                })
+                continue
+            if not isinstance(ev, dict):
+                corrupt.append({
+                    "code": "E030",
+                    "severity": "warning",
+                    "message": f"归档第 {lineno} 行非 JSON 对象，已跳过",
+                    "line": lineno,
+                    "path": str(path),
+                    "kind": "archive_torn_line",
+                    "snippet": stripped[:80],
+                })
+                continue
+            eid = ev.get("event_id", "")
+            if eid and eid in seen:
+                continue
+            if eid:
+                seen.add(eid)
+            count = _accumulate_archive_event(events, count, ev, retain)
+    except _ArchiveReadError as exc:
+        # 不可读 = 无归档 + 留痕（不返回半截结果，避免调用方误判规模）。
+        corrupt.append(_unreadable_entry(path, exc.__cause__ or exc))
+        events.clear()
+        count = 0
+    except (OSError, MemoryError) as exc:
+        # 读取层之外的分配失败（json.loads 解析期 / events.append 累积期）同口径
+        # 降级：done 读到 archive_unreadable 后按 E030 warning 继续，不冒 E999
+        # （task-archive-read-streaming review blocking#1）。
+        corrupt.append(_unreadable_entry(path, exc))
+        events.clear()
+        count = 0
+    return (events, corrupt) if retain else (count, corrupt)
+
+
 def _parse_archive_file(
     path: Path,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """解析归档文件（不做缓存）；错误/损坏条目语义见 read_archive_events。"""
-    events: list[dict[str, Any]] = []
-    corrupt: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    if not path.is_file():
-        return events, corrupt
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        corrupt.append({
-            "code": "E030",
-            "severity": "warning",
-            "message": f"归档文件存在但不可读，已按无归档继续：{exc}",
-            "line": None,
-            "path": str(path),
-            "kind": "archive_unreadable",
-        })
-        return events, corrupt
-    for lineno, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            ev = json.loads(stripped)
-        except json.JSONDecodeError:
-            corrupt.append({
-                "code": "E030",
-                "severity": "warning",
-                "message": (
-                    f"归档第 {lineno} 行 JSON 解析失败，已跳过"
-                ),
-                "line": lineno,
-                "path": str(path),
-                "kind": "archive_torn_line",
-                "snippet": stripped[:80],
-            })
-            continue
-        if not isinstance(ev, dict):
-            corrupt.append({
-                "code": "E030",
-                "severity": "warning",
-                "message": f"归档第 {lineno} 行非 JSON 对象，已跳过",
-                "line": lineno,
-                "path": str(path),
-                "kind": "archive_torn_line",
-                "snippet": stripped[:80],
-            })
-            continue
-        eid = ev.get("event_id", "")
-        if eid and eid in seen:
-            continue
-        if eid:
-            seen.add(eid)
-        events.append(ev)
-    return events, corrupt
+    parsed = _scan_archive_file(path, retain=True)
+    return parsed  # type: ignore[return-value]
+
 
 
 def read_archive_events(
@@ -223,19 +307,40 @@ def read_archive_events(
     if key is not None and not _archive_cache_disabled():
         cached = _cached_archive(key)
         if cached is not None:
-            return _copy_archive_events(cached[0], cached[1])
+            try:
+                return _copy_archive_events(cached[0], cached[1])
+            except MemoryError as exc:
+                # 外传拷贝期 OOM 与解析期同口径降级（不返回半截结果）。
+                return [], [_unreadable_entry(path, exc)]
     events, corrupt = _parse_archive_file(path)
     unreadable = any(entry.get("kind") == "archive_unreadable"
                      for entry in corrupt)
     if key is not None and not unreadable and not _archive_cache_disabled():
         _store_archive_cache(key, events, corrupt)
-    return _copy_archive_events(events, corrupt)
+    # 统一整份浅拷贝外传：缓存与调用方互不污染（拷贝同时是本函数的峰值来源，
+    # 流式解析已把「文本 + splitlines」两份驻留消除，见 SMALL_ARCHIVE_BYTES）。
+    try:
+        return _copy_archive_events(events, corrupt)
+    except MemoryError as exc:
+        return [], [_unreadable_entry(path, exc)]
 
 
 def archive_event_count(store_dir: Path | str) -> int:
-    """归档解析成功事件数（逻辑行号基数；损坏行不计）。"""
-    events, _ = read_archive_events(store_dir)
-    return len(events)
+    """归档解析成功事件数（逻辑行号基数；损坏行不计）。
+
+    流式口径（task-archive-read-streaming）：命中进程内缓存时直接取缓存长度；
+    未命中则**只计数不保留事件体**（``_scan_archive_file(retain=False)``），
+    4MB / 1300+ 事件归档的 RSS 增量与事件体总量解耦。计数真值与
+    ``len(read_archive_events(...)[0])`` 恒等（同去重、同损坏跳过）。
+    """
+    path = archive_path(store_dir)
+    key = _archive_cache_key(path)
+    if key is not None and not _archive_cache_disabled():
+        cached = _cached_archive(key)
+        if cached is not None:
+            return len(cached[0])
+    count, _corrupt = _scan_archive_file(path, retain=False)  # type: ignore[misc]
+    return int(count)
 
 
 def write_archive_events(

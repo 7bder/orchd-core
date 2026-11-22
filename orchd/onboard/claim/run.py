@@ -19,7 +19,7 @@ from orchd.gitops import release_session_lock_if_owned
 from orchd.ledger import Store
 from orchd.line_ctx import resolve_task_branch_for
 from orchd.pool import detect_file_conflict
-from orchd.review import extract_review_comments as _extract_review_comments
+from orchd.review import build_review_comments as _build_review_comments
 
 from .execute import _claim_setup_worktree, _claim_write_event
 from .precheck import (
@@ -33,6 +33,71 @@ from .scope import (
     _is_high_risk,
     build_scope_warning,
 )
+
+
+def _design_refs_warning(
+    task_def: dict[str, Any], orchd_dir: Any = None
+) -> dict[str, Any] | None:
+    """claim 期的 design_refs 缺口预警（task-design-meta-write-window AC3）。
+
+    为什么在 claim 就报：E044 在 ``done`` 才拦「L2/L3 实现卡缺少 design_refs」，
+    而实现者此时已写完全部代码；把缺口前移到开工前是同一问题的另一半解法。
+    只 warning 不阻断——设计关联可能要靠实现过程中才定下来的设计卡。
+
+    Returns:
+        命中缺口时返回结构化条目（含 tier / 字段名 / 修复命令），否则 None。
+    """
+    if task_def.get("kind") == "design" or task_def.get("design_refs"):
+        # 设计卡自身不需要 design_refs；已有 refs 的自然无缺口。
+        return None
+    try:
+        from orchd.design.check import effective_tier_of
+        from orchd.design.policy import load_policy
+
+        # 与 done 的 E044 判据**同源**：同一函数 + **同一 policy**。
+        # done 侧 stages.py 传 load_policy 的结果；claim 侧若不传 policy，
+        # 项目自定义 tiers（如 L1.max_files 调大）算出的分级会与 done 不一致，
+        # 对真正的 L1 卡误报「缺 design_refs」。
+        policy = load_policy(orchd_dir) if orchd_dir is not None else None
+        tier = effective_tier_of(task_def, policy)
+    except Exception:  # noqa: BLE001 - 分级不可算时不制造噪声预警
+        return None
+    if tier == "L1":
+        return None
+    task_id = task_def.get("id")
+    return {
+        "kind": "design_refs_missing",
+        "code": "E044",
+        "task_id": task_id,
+        "tier": tier,
+        "field": "design_refs",
+        # 条件化表述：设计绑定未生效时 done 门不会拦（stages 侧 binding_active
+        # 为假即 return），无条件断言「done 必被 E044 阻断」在可达场景恒为假。
+        "message": (
+            f"{tier} 实现卡缺少 design_refs；若设计绑定已生效，done 期会被 E044 阻断。"
+            "开工前补登可避免「写完代码再撤认领补设计关联」的往返。"
+        ),
+        "fix_command": (
+            f"python .orchd/__main__.py design link --task {task_id} "
+            "--design <design_id> --sections <section_ids>"
+        ),
+    }
+
+
+def attach_design_warning(
+    result: dict[str, Any], task_def: dict[str, Any], orchd_dir: Any = None
+) -> dict[str, Any]:
+    """把 design_refs 缺口预警挂到 claim 响应（**只增键、不阻断**）。
+
+    独立成函数是为了让「接线」本身可测：仅有 `_design_refs_warning` 的单测时，
+    删掉这一行接线不会有任何用例变红（审查实测指出过这一点）。
+    与既有 ``degraded_guards: design_claim`` 的关系：degraded_guards 记录的是
+    守卫降级事实，本键是**可执行的准入预警**（带 fix_command），两者并存不替代。
+    """
+    warning = _design_refs_warning(task_def, orchd_dir)
+    if warning:
+        result["design_warnings"] = [warning]
+    return result
 
 
 def claim(
@@ -96,11 +161,15 @@ def claim(
     # task-engine-defect-fix-unified-u1：声明路径的磁盘事实预警（path_state 单一
     # 来源产出；ghost 带 amend 撤回出路，tracked-deleted 提示删除目标）。
     declaration_warnings = _declaration_path_warnings(task_def, project_root)
+    # task-hook-e039-preflight AC2：共享入口覆盖缺口提前 warning（不阻断 claim；
+    # done 仍 E039 硬阻断，判据同源 shared_entries）。
+    from orchd.onboard.claim.precheck import _e039_preflight_warnings
+
     result = {
         "claimed": True, "task": task_def,
         "files_to_read": files_to_read,
         "files_to_edit": task_def.get("files_to_edit", []),
-        "review_comments": _extract_review_comments(store, task_id, derived),
+        "review_comments": _build_review_comments(store, task_id),
         "previous_changes": previous_changes,
         "branch": resolve_task_branch_for(project_root, task_id),
         "pending_conflicts": pending_conflicts,
@@ -110,6 +179,19 @@ def claim(
         result["scope_warning"] = scope_warning
     if declaration_warnings:
         result["declaration_warnings"] = declaration_warnings
+    try:
+        e039_preflight = _e039_preflight_warnings(task_def, project_root)
+    except Exception:  # noqa: BLE001 - 预检增强项失败不阻断 claim
+        e039_preflight = []
+    if e039_preflight:
+        result["e039_preflight"] = e039_preflight
+    # task-design-meta-write-window AC3：design_refs 缺口前移到 claim 期可见。
+    # 分级必须与 done 侧同源：done 用 Path(store.orchd_dir) → load_policy；
+    # 这里优先同一路径，stub store 无该属性时退回项目根（load_policy 兼容）。
+    # 早期版本写死 getattr(..., None)，虽 Store 确有该属性，但一旦上游传入
+    # 轻量 stub 就静默退化成「不加载策略」——保留回退使接线不依赖具体类型。
+    policy_dir = getattr(store, "orchd_dir", None) or project_root
+    attach_design_warning(result, task_def, policy_dir)
     # task-engine-defect-fix-unified-u7 AC2：claim 响应新增 verify_preview
     # （classification / hint；expected_pending 提示「先创建 verify 目标文件」）。
     result["verify_preview"] = verify_preview

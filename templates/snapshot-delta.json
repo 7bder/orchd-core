@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "task_id": "task-snapshot-delta",
+  "face": "deps",
+  "description": "增量样例（deps 面）。复制为 .orchd/shared/deps.d/<task_id>.json，并把 task_id 改成与文件名一致（校验要求二者相同）。added/removed 只描述本任务相对快照的差异，至少一侧非空；扩展表（wildcards/owner_notes/edge_notes）不进增量，只在 merge 点由人工裁决。census 面样例见 design/shared-surface-snapshot-design.md 设计 §4.3。",
+  "added": {
+    "hard": {
+      "orchd/example.py": ["orchd/base.py"]
+    },
+    "delayed": {},
+    "dynamic_imports": []
+  },
+  "removed": {
+    "hard": {},
+    "delayed": {}
+  },
+  "reason": "新增 orchd/example.py → orchd/base.py 的顶层 import 边"
+}

@@ -25,9 +25,11 @@
   内建 drift closure **同源**（复用 :func:`orchd.drift_closure.host_mapping_gaps`，其内部收敛口径
   即 :func:`orchd.drift_closure.hard_gaps`），宿主侧不另造判定实现。
 - ``shared_entries``：入口键 → 登记测试文件列表；入口改动而 done 期 ``verify_command`` 未覆盖
-  其中任一测试即命中。判据与 E039 **同源**（复用
-  :func:`orchd.shared_entries.shared_entry_coverage_gaps`）。键支持尾 ``/`` 包级前缀通配
-  （与 E039 的 ``shared_entry_key_matches`` 同一语义）。
+  其中任一测试即命中。判据与 E039 **同源**：优先复用
+  :func:`orchd.shared_entries.plan_coverage` 的 collect-only 可执行证据（``-k`` / ``--ignore``
+  等收窄参数下真的会选中登记测试的 node），plan 不可用时回落
+  :func:`orchd.shared_entries.shared_entry_coverage_gaps` 的 legacy 正则。键支持尾 ``/``
+  包级前缀通配（与 E039 的 ``shared_entry_key_matches`` 同一语义）。
 
 **分派由既有 wiring 承担**（``entry_guard._record_host_guards``）：``off`` 不执行；``warn`` 只写
 ``degraded_guards``（E030，不阻断 done）；``hard`` 复用 E039 且 ``details.rule == "drift"``
@@ -45,7 +47,8 @@
 命中 —— 宿主契约：登记的镜像对须同批出现，内容驱动的可选镜像请拆成独立 ``entries`` 或改用
 ``warn`` 档；findings 的 ``context.blocking`` 标明该档位是否阻断、``context.mode`` 带出档位，
 ``hard`` 档下 ``mirror_partial`` 与 ``generated`` 同属阻断；③ 不读被判定路径的文件内容、不遍历
-目录树、不起子进程（只读 ``guards.json``）。
+目录树；仅在 ``shared_entries`` 判定需要可执行证据且命令带收窄参数时执行一次
+``pytest --collect-only``（只收集、不执行用例，失败即回落 legacy 判定）。
 """
 
 from __future__ import annotations
@@ -63,7 +66,7 @@ from orchd.guards import (
     load_guards_config,
     register_guard_evaluator,
 )
-from orchd.shared_entries import shared_entry_coverage_gaps
+from orchd.shared_entries import plan_coverage, shared_entry_coverage_gaps
 
 #: 配置层注册表里的 guard 名（``GUARD_NAMES`` 之一；E039 ``details.rule`` 即此值）。
 GUARD_NAME = "drift"
@@ -249,10 +252,17 @@ def _configured_policy(project_root: Path) -> DriftGuardPolicy:
         raise DriftGuardConfigError(f"guards 配置非法：{exc}") from exc
     entry = next((item for item in config.entries if item.name == GUARD_NAME), None)
     policy = parse_policy(entry.options if entry is not None else None)
+    requested = str(getattr(entry, "mode", None) or "warn")
+    # AC2 接线：entry.mode 经 policy 套用（只降不升）；entry 缺失保持既有 warn 语义。
+    mode = (
+        config.effective_mode(GUARD_NAME, requested)["effective_mode"]
+        if entry is not None
+        else requested
+    )
     return DriftGuardPolicy(
         mappings=policy.mappings,
         shared_entries=policy.shared_entries,
-        mode=str(getattr(entry, "mode", None) or "warn"),
+        mode=mode,
     )
 
 
@@ -320,17 +330,33 @@ def evaluate(context: GuardEvalContext) -> tuple[GuardFinding, ...]:
                     },
                 )
             )
-    for coverage in shared_entry_coverage_gaps(policy.shared_registry, changed, context.verify_cmd):
+    # 判据与 E039 同源（task-e039-plan-coverage）：优先用 VerifyPlan 的 collect-only 证据
+    # （``-k`` / ``--ignore`` 等收窄参数下真的会选中登记测试的 node）；plan 不可用则回落
+    # legacy 正则，行为与改造前一致。
+    coverage = plan_coverage(
+        policy.shared_registry,
+        changed,
+        context.verify_cmd,
+        cwd=str(project_root),
+    )
+    gaps = (
+        list(coverage.gaps)
+        if coverage.usable
+        else shared_entry_coverage_gaps(
+            policy.shared_registry, changed, context.verify_cmd
+        )
+    )
+    for gap in gaps:
         findings.append(
             GuardFinding(
                 guard=GUARD_NAME,
                 message=(
-                    f"共享入口 {coverage['shared_entry']} 已改动，但 verify_command 未覆盖"
-                    f"登记测试 {coverage['required_test']}（宿主 drift 配置）"
+                    f"共享入口 {gap['shared_entry']} 已改动，但 verify_command 未覆盖"
+                    f"登记测试 {gap['required_test']}（宿主 drift 配置）"
                 ),
                 context={
                     "rule": RULE_SHARED_ENTRY,
-                    **coverage,
+                    **gap,
                     "blocking": blocking,
                     "mode": policy.mode,
                 },

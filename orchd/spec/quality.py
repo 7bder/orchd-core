@@ -13,13 +13,15 @@ from typing import Any
 from orchd.contracts.task_schema import (
     ACCEPTANCE_CRITERIA_FIELD,
     BRIEF_FIELD,
+    DESIGN_ID_FIELD,
     ESTIMATED_HOURS_FIELD,
     EXEMPT_FILES_FIELD,
     FILES_TO_EDIT_FIELD,
     ID_FIELD,
+    KIND_FIELD,
     VERIFY_COMMAND_FIELD,
 )
-from orchd.errors import ErrorCode
+from orchd.errors import ErrorCode, OrchdError
 from orchd.spec.declarations import (
     PATH_STATE_EXISTS,
     PATH_STATE_GHOST,
@@ -78,9 +80,9 @@ def validate_quality(
     5. E040 —— AC 声称「零残留 / 全仓」可判定性质但 verify_command 无对应
        grep 覆盖 → warning（全仓声称要求 repo 级 grep，文件级不算；manual 类跳过）。
     6. E024 / E026 / E029 其余项 —— 见各代码块内注释（basetemp / 测试连带 / 粒度锚点）。
-    7. E030 —— jsonschema 缺依赖时结构校验降级提示（warning，不阻断；
-       task-spec-lazy-import-degrade：validate CLI 把本函数输出渲染为
-       warnings，valid 仍为 True，退出码为 0 且降级可检索）。
+    7. D7-4 —— jsonschema 缺依赖时结构校验 fail-closed：本函数入口即抛 E003
+       阻断（不再记 E030 warning 跳过；依赖见 pyproject.toml 的 jsonschema>=4.20，
+       宿主机须 pip install jsonschema 或 pip install -e .）。
 
     Args:
         master: 任务池 master。
@@ -91,26 +93,34 @@ def validate_quality(
             :func:`filter_terminal_quality_warnings` 处理，本函数不扩大口径。
 
     Returns:
-        ValidationError 列表（E022/E023/E024/E026/E027/E029/E030/E037/E038/E040…）；
-        合法时返回空列表（jsonschema 缺依赖时含一条 E030 降级提示，见校验项 6）。
+        ValidationError 列表（E022/E023/E024/E026/E027/E029/E037/E038/E040…）；
+        合法时返回空列表。
+
+    Raises:
+        OrchdError: E003 —— jsonschema 缺依赖（fail-closed，见校验项 7）。
     """
-    errors: list[ValidationError] = []
-    # 缺依赖降级提示（task-spec-lazy-import-degrade，加法式，warning 不阻断）：
-    # jsonschema 缺失时 validate_structure 跳过 schema 校验——此处记一条 E030
-    # 告警（errors.py 口径：模块导入失败至少升级为 E030 告警，绝不静默），使
-    # validate CLI（warnings 档，valid 仍 True）在响应体明确报告
-    # 「缺依赖，校验未执行」，退出码保持 0。依赖齐备时零输出，行为零变化。
+    # D7-4（task-error-envelope-semantics）：结构校验 fail-closed。
+    # jsonschema 是引擎运行依赖（pyproject.toml 声明 jsonschema>=4.20），缺失时
+    # validate_structure 会跳过整段 schema 校验——此前的 E030 warning 降级让
+    # 「校验没在跑」与「校验通过」在响应里长得一样。改为阻断：质量校验一进场即
+    # 抛 E003（schema 校验不可用），validate CLI 因此非零退出、amend 注册门禁
+    # 同样被挡，宿主须先装依赖（pip install jsonschema 或 pip install -e .）。
+    # 检测点仍是 ``jsonschema_available``，单测可 monkeypatch 模拟缺库。
     if not jsonschema_available():
-        errors.append(
-            ValidationError(
-                code=ErrorCode.E030,
-                path="$.schema_version",
-                message=(
-                    "jsonschema 缺依赖，结构校验未执行（已降级跳过）："
-                    "validate_structure 仅执行声明路径控制字符检查；"
-                    "pip install jsonschema 后重跑以启用完整校验"
+        raise OrchdError(
+            ErrorCode.E003,
+            "结构校验不可用：jsonschema 缺依赖（fail-closed 阻断，不再降级跳过）",
+            [{
+                "reason": "structure_check_unavailable",
+                "hint": (
+                    "jsonschema 是引擎运行依赖（pyproject.toml 已声明）："
+                    "pip install jsonschema（或 pip install -e .）后重跑同一命令"
                 ),
-            ))
+                "command": "pip install jsonschema",
+                "path": "$.schema_version",
+            }],
+        )
+    errors: list[ValidationError] = []
     tasks = master.tasks
     # 声明路径存在性的解析基准（校验①用）：与 E026 的 tests/ 推导同源，单一真源。
     project_root = _project_root_from_master(master)
@@ -426,7 +436,78 @@ def validate_quality(
                                 "否则 E020 hook 会拦截）" + _ghost_hint),
                         ))
 
+    # 设计绑定 register 门禁（design §8.1 / §13）：质量面只做全仓告警（E003 + 语义
+    # 标签），不抛 A 通道异常——全仓视图会把尚未开工的后续卡判红；
+    # 硬阻断由 amend_persist 按本批 new/updated scope 承担。
+    errors.extend(design_register_gate(master))
+
     return errors
+
+
+def design_register_gate(master: Master) -> list[ValidationError]:
+    """注册期设计绑定门禁（design §8.1，质量视图）。
+
+    - ``L2/L3`` 缺 ``design_refs`` / ``L1`` 缺 ``design_note`` 只以 ``E003`` 全仓告警
+      呈现（message 带 ``[design]`` 前缀与 §13 语义标签），不抛 A 通道异常；
+      全仓视图会把尚未开工、尚未绑定的后续卡判红，故不在此阻断；
+    - 硬阻断只由 :func:`orchd.split.amend_persist._design_register_gate_blocking`
+      按本批 new/updated scope 承担；
+    - B 通道 E056-E058 仍以 ``ValidationError`` 返回，交由 ``design check`` /
+      ``validate`` 呈现。
+    """
+    from orchd.design import check as design_check
+    from orchd.design import meta as design_meta
+    from orchd.design.policy import DEFAULT_POLICY, DesignPolicy, PolicyError, load_policy
+
+    project_root = _project_root_from_master(master)
+    orchd_dir = project_root / ".orchd"
+    if not orchd_dir.is_dir():
+        orchd_dir = master.source_path.parent
+    issues: list[ValidationError] = []
+    try:
+        policy = load_policy(orchd_dir)
+    except PolicyError as exc:
+        issues.append(ValidationError(
+            code=ErrorCode.E056, path="$.design", message=str(exc)))
+        policy = DesignPolicy(dict(DEFAULT_POLICY))
+
+    tasks = master.tasks
+    for index, task in enumerate(tasks):
+        if task.get(KIND_FIELD) != "design":
+            continue
+        expected = str(policy.doc_path(str(task.get(DESIGN_ID_FIELD) or ""))).replace(
+            "\\", "/")
+        for declared in task.get(FILES_TO_EDIT_FIELD) or []:
+            if not isinstance(declared, str) or not declared.endswith(".md"):
+                continue
+            if declared.replace("\\", "/") != expected:
+                issues.append(ValidationError(
+                    code=ErrorCode.E058,
+                    path=f"$.tasks[{index}].files_to_edit",
+                    message=(f"task '{task.get(ID_FIELD)}' 设计文档路径不符合 "
+                             f"design_dir/naming：{declared} != {expected}"),
+                ))
+
+    documents = design_check.design_documents(project_root, tasks, policy)
+    for design_id, text in documents.items():
+        try:
+            design_meta.parse_meta(text)
+        except design_meta.DesignFormatError as exc:
+            issues.append(ValidationError(
+                code=ErrorCode.E057, path=f"design/{design_id}.md",
+                message=f"设计文档 meta 不合法：{exc.message}"))
+
+    # 门禁档位（design §12.4/§12.5）：质量面只做告警可见（off/warn/hard 同呈现），
+    # 注册硬阻断由 amend_admission → validate_structure 的设计字段校验承担
+    # （validate 是全仓视图，不能因迁移期存量卡把全部 amend 判红）。
+    gate_issues = design_check.gate_register(tasks, policy)
+    level = design_check.gate_level(policy, "register")
+    for issue in gate_issues:
+        issues.append(ValidationError(
+            code=ErrorCode.E003, path=f"$.tasks.design_gate:{issue.path}",
+            message=(f"[design] design_gate_warning({issue.label}, "
+                     f"enforce={level}): {issue.message}")))
+    return issues
 
 
 # 终态任务质量告警豁免口径（task-amend-quality-warning-terminal-filter，单一真源）：

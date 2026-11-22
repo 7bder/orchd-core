@@ -19,6 +19,11 @@
  13. guards    — guards 二级子命令组（宿主 guard 配置只读展示，task-host-guard-config）
  14. deps      — deps 二级子命令组（依赖图 init / check / sync，task-deps-host-init）
  15. docs      — docs 二级子命令组（契约文档 list / check / write，task-docsgen-manifest）
+ 16. surfaces  — 落地面命令组（list / validate / check / assemble，task-shared-surface-engine）
+ 17. draft     — draft（check / compile）；18. package — package（closure）
+ 19. design    — design 二级子命令组（设计绑定 14 子命令，task-design-cli-link）
+ 20. policy    — policy 二级子命令组（策略阈值 show / check，residual-convergence 地基）
+ 21. features  — features 二级子命令组（特性清单 list / check，task-feature-manifest）
 """
 
 from __future__ import annotations
@@ -40,6 +45,11 @@ from orchd.cli.commands import (
     deps as _deps,
     docs as _docs,
     surfaces as _surfaces,
+    draft as _draft,
+    package as _package,
+    design as _design,
+    policy as _policy,
+    features as _features,
 )
 
 _REGISTER_ORDER = [
@@ -59,6 +69,11 @@ _REGISTER_ORDER = [
     _deps,
     _docs,
     _surfaces,
+    _draft,
+    _package,
+    _design,
+    _policy,
+    _features,
 ]
 
 

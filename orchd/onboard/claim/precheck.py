@@ -28,16 +28,19 @@ from orchd.contracts.events import (
     EVENT_CLAIMED,
     EVENT_RETRACT,
     EVENT_REVIEW_CLAIMED,
+    EVENT_REVIEW_SUBMITTED,
     STATUS_IN_REVIEW,
 )
 from orchd.errors import ErrorCode, OrchdError
 from orchd.gitops import guard_claim as _guard_claim
 from orchd.gitops_ops import try_git_branch as _try_git_branch
 from orchd.ledger import Store, resolve_session_identity, resolve_store_dir
+from orchd.policy import value as policy_value
 
-# retract 认领冷却期（秒）：与 control._RETRACT_COOLDOWN_S 保持一致（task-retract-bind-cooloff）。
+# retract 认领冷却期（秒）：真源 = orchd.policy 的 ``retract.cooldown_s``
+# （task-policy-limits-wire；task-retract-bind-cooloff 引入本常量）。
 # 任务被 retract（disposition=abandon）后默认 300s 内拒绝重新认领，--force 可绕过。
-_RETRACT_COOLDOWN_S = 300
+_RETRACT_COOLDOWN_S = int(policy_value("retract.cooldown_s"))
 
 
 def _branch_degraded_guard(task_id: str, branch_state: dict[str, Any]) -> dict[str, Any]:
@@ -281,8 +284,37 @@ def _claim_precheck(
     pre_state = store.replay()
     pre_ts = pre_state.get(task_id)
     status_now = pre_ts.status if pre_ts else "pending"
+    # 已认领（implementer 在手）先于角色门判定：精确语义是 E009
+    # already_claimed，不能被 "claimed 当前不可认领" 的 E007 抢先遮蔽。
+    if pre_ts is not None and status_now == "claimed" and pre_ts.claimed_by:
+        other = (not (pre_ts.claimed_session == session_id
+                      and pre_ts.claimed_by == agent_id)
+                 if pre_ts.claimed_session and session_id
+                 else pre_ts.claimed_by != agent_id)
+        if other:
+            raise OrchdError(
+                ErrorCode.E009, f"already_claimed by {pre_ts.claimed_by}",
+                [{"task_id": task_id,
+                  "claimed_by": pre_ts.claimed_by,
+                  "claimed_session": pre_ts.claimed_session,
+                  "hint": f"任务已被 {pre_ts.claimed_by} 认领，等待其完成或由其 "
+                          "retract 后重试，禁止重复 claim"}],
+            )
     if role is None:
-        role = "reviewer" if status_now == STATUS_IN_REVIEW else "implementer"
+        from orchd.ledger.transitions import resolve_claim_role
+
+        role, role_error = resolve_claim_role(status_now)
+        if role_error:
+            raise OrchdError(
+                ErrorCode.E007,
+                f"claim_role_required: {role_error}",
+                [{
+                    "reason": "claim_role_required",
+                    "task_id": task_id,
+                    "status": status_now,
+                    "hint": role_error,
+                }],
+            )
     # task-debug-claim-type-guard：``--type`` 只在**审查认领**路径有意义。实现认领分支
     # 从不消费该参数（历史行为：静默丢弃），于 agent 而言表现为「带了 --type 却按实现
     # 认领」，只能事后 retract（账本实证：task-gate-evidence-unify 08:55:29 CLAIMED →
@@ -340,10 +372,17 @@ def _claim_precheck(
         from orchd.gitops.guard import _implementer_ensure_trunk
         trunk_restore = _implementer_ensure_trunk(
             store, project_root, agent_id=agent_id, degraded=degraded_guards)
+    from orchd.contracts.task_schema import FILES_TO_EDIT_FIELD
     _guard_claim(
         project_root, role=role, task_id=task_id, orchd_dir=store.orchd_dir,
         agent_id=agent_id, degraded=degraded_guards,
+        # D2 / AC1：脏文件先投影到任务写集，无关脏文件只留 warning（不再 E017 挡 claim）。
+        files_to_edit=list(task_def.get(FILES_TO_EDIT_FIELD, []) or []),
         task_context=_claim_task_context(pre_ts, status_now))
+    # 设计绑定门禁（design §8.2）：实现者认领前校验 refs 的 approved/hash/
+    # section/decision/tier 与 L3 独立审查；先于任何写副作用（claim 事件落盘）。
+    if role == "implementer":
+        _design_claim_gate(store, task_def, tasks, project_root, degraded_guards)
     # task-engine-defect-fix-unified-u7 AC1/AC2：claim 期 verify 可执行性预演
     # （与注册期 dry-run 共用 orchd.spec.verify_preview 单一实现；此处纯静态，
     # 不再把 expected_pending 当放行——目标文件缺失但已声明时提示先创建）。
@@ -455,3 +494,100 @@ def _declaration_path_warnings(
     from orchd.spec.declarations import declaration_path_warnings
     return declaration_path_warnings(
         task_def.get("files_to_edit") or [], project_root)
+
+def _e039_preflight_warnings(
+    task_def: dict[str, Any],
+    project_root: Path | None,
+) -> list[dict[str, Any]]:
+    """claim 预检：共享入口覆盖缺口预告警（task-hook-e039-preflight AC2）。
+
+    与 done E039 同源判据（``guards/e039_preflight.py`` 复用
+    ``shared_entries.missing_shared_entry_tests``）；**不阻断** claim，只把
+    「done 时会被打回」的事实提前成结构化 warning。
+    """
+    from orchd.guards.e039_preflight import (
+        preflight_warning,
+        shared_entry_preflight,
+    )
+
+    result = shared_entry_preflight(
+        project_root,
+        task_def.get("files_to_edit") or [],
+        task_def.get("verify_command") or "",
+    )
+    warning = preflight_warning(result, str(task_def.get("id") or ""))
+    return [warning] if warning else []
+
+
+def _design_reviewed_ids(store: Store, tasks: list[dict[str, Any]]) -> set[str]:
+    """有独立设计审查记录（REVIEW_SUBMITTED APPROVED）的设计 design_id 集合。
+
+    「独立」由 review 侧 E016 自审阻断保证：通过审查的事件不来自作者会话。
+    """
+    design_of = {
+        f"task-{t.get('design_id')}": str(t.get("design_id"))
+        for t in tasks
+        if t.get("kind") == "design" and t.get("design_id")
+    }
+    reviewed: set[str] = set()
+    for ev in store._read_ledger_lines(from_line=1):
+        if ev.get("type") != EVENT_REVIEW_SUBMITTED:
+            continue
+        if ev.get("verdict") != "APPROVED":
+            continue
+        design_id = design_of.get(ev.get("task_id"))
+        if design_id:
+            reviewed.add(design_id)
+    return reviewed
+
+
+def _design_claim_gate(
+    store: Store,
+    task_def: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    project_root: Path | None,
+    degraded_guards: list[dict[str, Any]],
+) -> None:
+    """claim 期设计绑定门禁（design §8.2）：阻断或按 enforce 档位降级告警。
+
+    - 设计卡存在且 approved、正文哈希与 refs 一致、section/decision 存在；
+    - 有效分级与声明一致；
+    - L3 引用的设计卡有独立设计审查记录。
+    """
+    from orchd.design import check as design_check
+    from orchd.design.policy import PolicyError, load_policy
+
+    orchd_dir = Path(store.orchd_dir)
+    try:
+        policy = load_policy(orchd_dir)
+    except PolicyError as exc:
+        # 策略非法属结构错误（E056，通道 B）：claim 不阻断，降级留痕。
+        degraded_guards.append({
+            "guard": "design_policy",
+            "task_id": task_def.get("id"),
+            "error": str(exc),
+            "hint": "宿主 .orchd/shared/design.json 不合法：运行 "
+                    "python .orchd/__main__.py design check --host 修正",
+        })
+        return
+    level = design_check.gate_level(policy, "claim")
+    if level == "off":
+        return
+    documents = design_check.design_documents(orchd_dir.parent, tasks, policy)
+    issues = design_check.gate_claim(
+        task_def, tasks, documents,
+        reviewed_designs=_design_reviewed_ids(store, tasks),
+        policy=policy,
+    )
+    if not issues:
+        return
+    if level == "warn":
+        degraded_guards.append({
+            "guard": "design_claim",
+            "task_id": task_def.get("id"),
+            "issues": [issue.as_dict() for issue in issues],
+            "hint": "设计绑定告警（enforce=warn）：按 rules/design.md 补齐 refs/"
+                    "approved/哈希后再 claim",
+        })
+        return
+    design_check.raise_gate_issues(issues)

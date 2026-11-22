@@ -12,22 +12,144 @@ import shutil
 import time
 
 from orchd.constants import ORCHD_AUTO_CLEAN_ENV
-from orchd.doctor.residue import _AUTO_CLEAN_TYPES, _LEGACY_MOVE_TYPES, detect_residues
+from orchd.doctor.residue import (_AUTO_CLEAN_TYPES, _LEGACY_MOVE_TYPES,
+                                  detect_residues, is_auto_executable)
 from orchd.doctor.runtime import (
     _pre_delete_lock_recheck, _resolve_runtime_dir, _run_git,
 )
 from .delete import _delete_file
-from .dispose import _dispose_residual_dir
+from .dispose import _dispose_residual_dir, reserve_unique_dest
 from .prune import _prune_stale_backups
 
 # §6.3 触发点上限唯一真源：触发名 → (最大项数, 时间预算秒)；超限转 deferred_items。
-AUTO_CLEAN_TRIGGER_LIMITS: dict[str, tuple[int, float]] = {
-    "status": (20, 2.0),
+# task-design-card-flow-cost：status 的项数上限置 None——读路径单轮按类型清空可清项，
+# 不再出现「20 项清完、剩余数百项全部 deferred」的稳态；时间预算仍是唯一止损点。
+AUTO_CLEAN_TRIGGER_LIMITS: dict[str, tuple[int | None, float]] = {
+    "status": (None, 2.0),
     "watchdog": (100, 10.0),
     "session": (10, 2.0),
     "done": (10, 2.0),
     "merge": (10, 2.0),
 }
+
+
+# task-design-card-flow-cost：残留明细折叠阈值与落盘位置（读路径 stdout 体积预算）。
+AUTO_CLEAN_REPORT_FOLD_THRESHOLD = 10
+AUTO_CLEAN_REPORT_DIR = (".orchd-runtime", "reports")
+
+
+def _collapse_report_items(items: list[dict[str, Any]],
+                           *,
+                           project_root: Path | None,
+                           label: str,
+                           threshold: int = AUTO_CLEAN_REPORT_FOLD_THRESHOLD,
+                           ) -> Any:
+    """把残留明细折叠成计数视图，全量明细落盘（读路径 stdout 体积预算）。
+
+    Args:
+        items: 逐条残留记录（``manual_notice`` / ``deferred_items``）。
+        project_root: 报告落点根（``<root>/.orchd-runtime/reports/``）；
+            None 时只折叠不落盘（无根的纯计算调用）。
+        label: 文件名标签（``notice`` / ``deferred``）。
+        threshold: 超过该条数才折叠；小规模明细原样返回 list，保持旧契约。
+
+    Returns:
+        ``<=threshold`` 时原样 list；否则 ``{count, by_type, top, detail_path}``。
+        落盘失败只补 ``detail_error``，绝不退回内联全量（否则又灌满 stdout）。
+    """
+    if len(items) <= threshold:
+        return items
+    by_type: dict[str, int] = {}
+    for item in items:
+        key = str(item.get("type") or "unknown")
+        by_type[key] = by_type.get(key, 0) + 1
+    collapsed: dict[str, Any] = {
+        "count": len(items),
+        "by_type": dict(sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "top": [{
+            "path": item.get("path"),
+            "type": item.get("type"),
+            "disposition": item.get("disposition"),
+        } for item in items[:3]],
+    }
+    if project_root is None:
+        return collapsed
+    detail_path, detail_error = _write_report_detail(
+        project_root, f"auto-clean-{label}", items)
+    if detail_path:
+        collapsed["detail_path"] = detail_path
+    if detail_error:
+        collapsed["detail_error"] = detail_error
+    return collapsed
+
+
+def _write_report_detail(project_root: Path | None, name: str,
+                         payload: Any) -> tuple[str | None, str | None]:
+    """把全量明细写入 ``<root>/.orchd-runtime/reports/``，返回 ``(path, error)``。
+
+    文件名带 pid 与纳秒后缀：同一秒内多次 status 不会互相覆盖。
+    """
+    if project_root is None:
+        return None, None
+    from orchd.errors import OrchdError
+    from orchd.ledger import _write_text_atomic
+    try:
+        report_dir = Path(project_root).joinpath(*AUTO_CLEAN_REPORT_DIR)
+        report_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        unique = f"{os.getpid()}-{time.time_ns() % 1_000_000_000:09d}"
+        detail = report_dir / f"{name}-{stamp}-{unique}.json"
+        _write_text_atomic(detail, json.dumps(payload, ensure_ascii=False, indent=1))
+        return str(detail), None
+    except (OSError, OrchdError) as exc:  # best-effort：落盘失败不影响调用方结论
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+# task-reports-retention：读路径落盘报告（auto-clean-* / surface-materialize-*）的保留期。
+REPORTS_KEEP_DAYS = 7.0
+REPORTS_KEEP_FILES = 20
+REPORTS_DETAIL_PREFIXES = ("auto-clean-", "surface-materialize-")
+# 报告保留期只在全局触发点执行：session/done/merge 是局部作用域（本会话/本任务），
+# 在那里全局清报告会越过 _auto_clean_scope_matcher 的语义。
+REPORTS_RETENTION_TRIGGERS = ("status", "watchdog")
+
+
+def _safe_mtime(path: Path) -> float:
+    """文件 mtime，读不到时返回 0（视作最旧，宁可多清可再生物）。"""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _reports_retention_candidates(project_root: Path | None,
+                                  *,
+                                  keep_days: float = REPORTS_KEEP_DAYS,
+                                  keep_files: int = REPORTS_KEEP_FILES,
+                                  now: float | None = None,
+                                  ) -> list[Path]:
+    """过期报告文件：mtime 超 ``keep_days`` 或排名超出 ``keep_files``。
+
+    只命中本引擎产出的前缀（其余文件名零命中）；按 mtime 新→旧排序，
+    最旧的先过期。目录不存在/不可读时返回空（读路径不因保留期而失败）。
+    """
+    if project_root is None:
+        return []
+    report_dir = Path(project_root).joinpath(*AUTO_CLEAN_REPORT_DIR)
+    try:
+        entries = [p for p in report_dir.iterdir()
+                   if p.is_file() and p.name.startswith(REPORTS_DETAIL_PREFIXES)]
+    except OSError:
+        return []
+    stamp_now = time.time() if now is None else now
+    entries.sort(key=_safe_mtime, reverse=True)
+    stale: list[Path] = []
+    for index, path in enumerate(entries):
+        over_rank = index >= keep_files
+        over_age = (stamp_now - _safe_mtime(path)) > keep_days * 86400
+        if over_rank or over_age:
+            stale.append(path)
+    return stale
 
 
 def _normalize_path(value: str | Path) -> str:
@@ -82,16 +204,55 @@ def _auto_clean_scope_matcher(
     return _match
 
 
+def _record_error(record: dict[str, Any]) -> str:
+    """失败记录的可读 error：绝不返回空串（D5）。
+
+    优先用显式 ``error``；缺失时用 errno/winerror/blockers/reason/hint 拼出
+    可定位原因，保证 ``auto_clean_failed`` 日志不再是空 error。
+    """
+    explicit = str(record.get("error") or "").strip()
+    if explicit:
+        return explicit
+    bits: list[str] = []
+    for key in ("errno", "winerror"):
+        if record.get(key) not in (None, ""):
+            bits.append(f"{key}={record[key]}")
+    blockers = record.get("blockers") or []
+    if blockers:
+        bits.append("blockers=" + ",".join(str(b) for b in blockers))
+    for key in ("reason", "hint", "skipped", "disposition"):
+        value = record.get(key)
+        if value:
+            bits.append(f"{key}={value}")
+    return "; ".join(bits) or f"status={record.get('status', 'failed')}（无更多诊断字段）"
+
+
 def _auto_clean_item(project_root: Path,
-                     item: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+                     item: dict[str, Any],
+                     residual_backup_root: Path | None = None
+                     ) -> tuple[bool, dict[str, Any]]:
     """执行单个 Auto-Clean 残留的清理（best-effort，失败返回 (False, 带 error)）。
 
+    处置资格单一判据（task-doctor-residue-safety AC1/AC2/AC3）：执行任何动作前先过
+    :func:`orchd.doctor.residue.is_auto_executable`——manual 档（含
+    ``residual_dir_manual`` / ``preserved_worktree_manual`` 等全部
+    ``_MANUAL_ACTIONS``）与未知 action 一律拒绝执行并归档 ``manual_notice``
+    （旧缺陷：未知 action 落默认删除分支，把含真实内容的目录搬进系统 temp）。
     删除动作与 ``doctor --fix`` 同源：文件删除走 :func:`_delete_file`
     （``_safe_delete``，DR-10）；残留目录走 :func:`_dispose_residual_dir`
     （先移入 ``.doctor-backup/residual/<ts>/``，含真实内容则拒绝处置，DR-3）；
     野账本（``move_to_backup``）走 :func:`_recycle_stray_ledger` 回收桶。
     """
     path = Path(item["path"])
+    executable, refusal = is_auto_executable(item)
+    if not executable:
+        category = refusal.split(":", 1)[0]
+        return False, {
+            **item,
+            "skipped": category,
+            "disposition": "manual",
+            "reason": refusal,
+        }
     action = item.get("action", "delete")
     try:
         if action == "git_worktree_prune":
@@ -104,8 +265,10 @@ def _auto_clean_item(project_root: Path,
             # 搬移失败显式标记失败并保留源（不强删）；含真实内容返回
             # (False, 带 error) → 调用方归入 manual_notice（不删、不发 stderr，
             # 避免读路径噪声）。
-            backup_root = (Path(project_root) / ".orchd" / ".doctor-backup" /
-                           "residual" / f"{int(time.time())}")
+            backup_root = residual_backup_root or (
+                Path(project_root) / ".orchd" / ".doctor-backup" /
+                "residual" / f"{int(time.time())}"
+            )
             return _dispose_residual_dir(path, backup_root)
         if action == "move_to_backup":
             # 空壳/野账本：移入 <store_root>/.recycle-journal/stray-ledger/<ts>/
@@ -191,27 +354,10 @@ def _recycle_stray_ledger(project_root: Path,
             rel = Path(path.name)
         bucket.mkdir(parents=True, exist_ok=True)
 
-        def _reserve_dest() -> Path:
-            """桶内原子占位（``O_CREAT|O_EXCL``），返回唯一可写落点。
-
-            同名冲突时递增 ``-1`` / ``-2`` 后缀；占位成功即锁住该名字，随后的
-            ``shutil.move`` 只会覆盖**本函数刚创建的空占位文件**——不会覆盖桶内
-            既有回收文件（多根同名野账本的 10B/20B/30B 逐份保真，见 S1 回归）。
-            """
-            base = bucket / rel
-            base.parent.mkdir(parents=True, exist_ok=True)
-            for index in range(1000):
-                candidate = (base if index == 0
-                             else base.with_name(f"{base.name}-{index}"))
-                try:
-                    os.close(os.open(candidate, os.O_CREAT | os.O_EXCL |
-                                     os.O_WRONLY))
-                except FileExistsError:
-                    continue
-                return candidate
-            raise RuntimeError(f"回收桶内无法为 {rel} 分配唯一落点")
-
-        dest = _reserve_dest()
+        # 与 _dispose_file_to_backup 共用桶内唯一落点分配（命名去重单一真源）：
+        # O_CREAT|O_EXCL 原子占位 + -1/-2 递增后缀，多根同名野账本逐份保真
+        # （见 tests/test_doctor_stray_ledger.py 的 S1 回归）。
+        dest = reserve_unique_dest(bucket, rel, reserve_file=True)
         try:
             shutil.move(str(path), str(dest))
         except Exception:
@@ -389,6 +535,11 @@ def _auto_clean_impl(project_root: Path,
         if _prune.returncode != 0:
             prune_failed = _prune.stderr.strip()
 
+    # 每轮一个 residual 桶：同轮所有 delete_dir 共享落点。旧实现逐项按秒生成
+    # 桶名——同秒多项共用一个桶却用秒级时间戳做同名后缀（必撞），跨秒又多建桶。
+    # 桶路径仅在真正搬移时由 _dispose_residual_dir 创建，0 项不产生空桶。
+    residual_backup_root = (project_root / ".orchd" / ".doctor-backup" /
+                            "residual" / f"{int(time.time())}")
     started = time.monotonic()
     attempted = 0
     for item in scanned:
@@ -431,26 +582,30 @@ def _auto_clean_impl(project_root: Path,
                         f"git worktree prune 失败: {prune_failed}",
                     })
                 continue
-            ok, record = _auto_clean_item(project_root, item)
+            ok, record = _auto_clean_item(
+                project_root, item, residual_backup_root)
+            record.setdefault("status", "cleaned" if ok else (
+                "skipped" if record.get("skipped") else "failed"))
             if ok:
                 if emit_stderr:
                     _log_recycle([{
+                        **record,
                         "action": "auto_clean",
                         "type": rtype,
-                        "target": target,
-                        "disposition": record.get("disposition"),
-                        "reason": item.get("reason", ""),
-                        "actor": actor,
                     }])
                 auto_cleaned.append(record)
             else:
                 if emit_stderr:
+                    action = ("auto_clean_skipped"
+                              if record.get("status") == "skipped"
+                              else "auto_clean_failed")
                     _log_recycle([{
-                        "action": "auto_clean_failed",
+                        **record,
+                        "action": action,
                         "type": rtype,
-                        "target": target,
-                        "error": record.get("error", ""),
-                        "actor": actor,
+                        "error": _record_error(record),
+                        "blockers": record.get("blockers", []),
+                        "hint": record.get("hint", ""),
                     }])
                 manual_notice.append(record)
         elif rtype in _LEGACY_MOVE_TYPES:
@@ -481,6 +636,31 @@ def _auto_clean_impl(project_root: Path,
             # ghost_task / git_tracked_lock / intake_lock 等高风险项：仅报告、
             # 零 stderr（未执行任何清理动作，读写路径均不发噪声）
             manual_notice.append({**item, "disposition": "manual"})
+
+    # task-reports-retention：读路径落盘报告的保留期（可再生诊断物，auto 档）。
+    # 关闭 / 只报告模式只计数（reported_only），不动作；动作受同一时间预算约束，
+    # 超预算的剩余项留到下一轮（不产生 deferred_items，避免再现旧噪声）。
+    report_stale = (_reports_retention_candidates(project_root)
+                    if trigger in REPORTS_RETENTION_TRIGGERS else [])
+    for path in report_stale:
+        record = {
+            "path": str(path),
+            "type": "reports_retention",
+            "reason": "报告目录保留期（mtime 超期或超出 keep-N）",
+        }
+        if disabled:
+            manual_notice.append({**record, "disposition": "reported_only"})
+            continue
+        over_time = (budget is not None
+                     and (time.monotonic() - started) >= budget)
+        if over_time:
+            break
+        try:
+            _delete_file(path, project_root)
+            auto_cleaned.append({**record, "disposition": "deleted"})
+        except Exception as exc:  # best-effort：单文件失败不阻断其余
+            manual_notice.append({**record,
+                                  "error": f"{type(exc).__name__}: {exc}"})
 
     # A1（task-hostfix-pack-b）：收尾顺带收敛备份保留期（best-effort；有删除才补字段）。
     _pruned = _prune_stale_backups(Path(project_root) / ".orchd" / ".doctor-backup")

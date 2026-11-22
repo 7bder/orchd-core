@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -72,14 +73,31 @@ RESOURCE_ROOT = _SELF_DIR if (_SELF_DIR / "orchd").is_dir() else _SELF_DIR.paren
 # 组装进 .orchd/ 的内容清单
 # （与 scripts/sync_orchd_core.sh / scripts/verify_release_self_contained.py 对齐）
 ENGINE_DIR = RESOURCE_ROOT / "orchd"
+
+# ── planned 集合单一真源（task-distribution-plan-truth，设计 §4.1）──────────────
+# 唯一真源 = ``.orchd/shared/package-plan.json``：安装器只按该计划组装，宿主实际
+# 收到的文件面 = 计划面。下面常量 **DEPRECATED（fallback-only）**：仅当计划文件缺失/
+# 损坏/缺键时兜底，**勿再手工维护**——新增分发文件一律改 package-plan.json（一致性由
+# ``tests/contract/test_release_self_contained.py`` 锁定，改一处即红）。
+PACKAGE_PLAN_RELPATH = Path(".orchd") / "shared" / "package-plan.json"
+#: planned 真源在宿主 ``.orchd/`` 下的相对路径（随包分发，供宿主闭包检查）。
+PACKAGE_PLAN_SHARED_RELPATH = "shared/package-plan.json"
+#: orchd-core 发布布局：同步脚本把**同一真源**归置到 core 根（core 根不重建
+#: ``.orchd/``——v3 源码布局约束），安装器按此回落读取，不产生第二份维护面。
+PACKAGE_PLAN_RELEASE_FILENAME = "package-plan.json"
+# DEPRECATED（fallback-only）：真源见 PACKAGE_PLAN_RELPATH。
 RESOURCE_DIRS = [("schema", "schema"), ("templates", "templates"), ("skill/rules", "rules")]
+# DEPRECATED（fallback-only）：真源见 PACKAGE_PLAN_RELPATH。
 RESOURCE_FILES = [
     ("docs", "decomposition-guide.md"),
     ("docs", "user-manual.md"),
     ("docs", "runtime-spec.md"),
+    # task-host-inheritance-closeout-20261114：宿主继承矩阵文档随分发计划下发
+    # （plan resource_files 与 deprecated 常量同批对齐，锁在 test_release_self_contained）。
+    ("docs", "host-inheritance.md"),
 ]
-# 预生成契约文档快照（task-docsgen-gate）：安装器把六份产物放进
-# <host>/.orchd/docs/_generated/，宿主 docs check 只读校验，不依赖运行时生成。
+# DEPRECATED（fallback-only）：预生成契约文档快照（task-docsgen-gate）——安装器把六份
+# 产物放进 <host>/.orchd/docs/_generated/，宿主 docs check 只读校验，不依赖运行时生成。
 GENERATED_DOC_FILES = (
     "error-codes.md",
     "commands.md",
@@ -88,7 +106,15 @@ GENERATED_DOC_FILES = (
     "statemachine.md",
     "dependency-graph.md",
 )
+# DEPRECATED（fallback-only）：真源见 PACKAGE_PLAN_RELPATH。
 PACKAGING_FILES = ["pyproject.toml", "MANIFEST.in", "LICENSE", ".gitignore"]
+# 外置 SKILL 文档（task-distribution-plan-truth）：shipped ``SKILL.md`` 第 15/91 行
+# 相对链接指向它们，必须随 SKILL.md 落 ``.orchd/`` 同级，否则宿主首步引导即死链。
+# DEPRECATED（fallback-only）：真源见 PACKAGE_PLAN_RELPATH。
+SKILL_FILES = ["skill-bootstrap.md", "skill-lesson.md"]
+# 安装器生成的工作区文档（宿主用户数据，--update 保留；不计入 shipped 所有权清单）。
+# DEPRECATED（fallback-only）：真源见 PACKAGE_PLAN_RELPATH。
+WORKSPACE_DOC_FILES = ["IDEAS.md"]
 # SKILL / 零根入口归置 .orchd/（task-12-workspace-docs）；兼容 orchd-core skill/ 与旧根布局
 SKILL_CANDIDATES = [
     RESOURCE_ROOT / "skill" / "SKILL.md",   # orchd-core 发布版 skill/ 子目录
@@ -96,6 +122,115 @@ SKILL_CANDIDATES = [
     RESOURCE_ROOT / "SKILL.md",             # 旧扁平布局
 ]
 LAUNCHER_CANDIDATES = [RESOURCE_ROOT / ".orchd" / "__main__.py", RESOURCE_ROOT / "__main__.py"]
+
+#: 默认设计分级策略（design §5.7 / 宿主继承 §11.2）。
+#: 安装时**仅在宿主缺失** ``.orchd/shared/design.json`` 时落盘；``--update`` 保留宿主
+#: 已有策略（宿主可改 design_dir / legacy_roots / naming / enforce）；``--force`` 属
+#: 显式销毁语义，会重建 ``.orchd/`` 并把策略重置为默认值。
+#: 安装器刻意保持纯标准库（不反向 import 引擎包），故此处内嵌副本；与
+#: ``orchd.design.policy.DEFAULT_POLICY`` 的等价性由
+#: ``tests/contract/test_design_host_inheritance.py`` 锁定（改一处必须同步另一处）。
+DESIGN_POLICY_RELPATH = "shared/design.json"
+DEFAULT_DESIGN_POLICY: dict = {
+    "schema": "orchd.design-policy/1",
+    "design_dir": "design",
+    "legacy_roots": ["docs"],
+    "naming": "{design_id}.md",
+    "allow_legacy_adopt": True,
+    "enforce": "hard",
+    "tiers": {
+        "L1": {"max_files": 2, "max_modules": 1, "forbid_high_risk": True},
+        "L2": {"max_files": 8, "max_modules": 2, "forbid_high_risk": True},
+        "L3": {"min_files": 9, "min_modules": 3, "any_high_risk": True,
+               "cross_package": True},
+    },
+    "high_risk_flags": [
+        "state_machine",
+        "cli_contract",
+        "lock_protocol",
+        "migration",
+        "data_loss",
+        "security",
+        "host_contract",
+        "public_api",
+        "generated_surface",
+    ],
+    "review": {
+        "L1": ["code_review"],
+        "L2": ["design_check", "owner_confirm"],
+        "L3": ["design_check", "independent_design_review"],
+    },
+    "gates": {"register": "hard", "claim": "hard", "review": "hard",
+              "done": "hard", "release": "hard"},
+}
+
+
+def _warn(message: str) -> None:
+    """安装器非阻断告警（走 stderr；stdout 只留 ``--agent`` 的 JSON）。"""
+    try:
+        print(f"orchd ▸ [plan] {message}", file=sys.stderr)
+    except OSError:
+        pass
+
+
+def _fallback_plan() -> dict:
+    """由 deprecated 常量构造兜底计划（与 package-plan.json 同形，缺键时逐键兜底）。"""
+    return {
+        "schema_version": 1,
+        "resource_dirs": [{"src": src, "dst": dst} for src, dst in RESOURCE_DIRS],
+        "resource_files": [
+            {"src": f"{sub}/{name}", "dst": f"docs/{name}"}
+            for sub, name in RESOURCE_FILES
+        ],
+        "generated_doc_files": list(GENERATED_DOC_FILES),
+        "packaging_files": list(PACKAGING_FILES),
+        "skill_files": list(SKILL_FILES),
+        "workspace_docs": list(WORKSPACE_DOC_FILES),
+    }
+
+
+def load_package_plan(root: Path | None = None) -> dict:
+    """读 planned 单一真源；缺失/不可读/缺键时该部分回退 deprecated 常量（显式告警）。
+
+    源布局候选：主项目 ``.orchd/shared/package-plan.json``（唯一真源）→ orchd-core
+    发布布局根内 ``package-plan.json``（同步脚本归置的同一份，core 根不建 ``.orchd/``）。
+    """
+    base = RESOURCE_ROOT if root is None else Path(root)
+    candidates = [base / PACKAGE_PLAN_RELPATH, base / PACKAGE_PLAN_RELEASE_FILENAME]
+    path = next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
+    plan = _fallback_plan()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        _warn(f"package-plan 不可读，回退 deprecated 常量：{path}（{exc}）")
+        return plan
+    if not isinstance(data, dict):
+        _warn(f"package-plan 非 JSON 对象，回退 deprecated 常量：{path}")
+        return plan
+    missing = [key for key in plan if not data.get(key)]
+    if missing:
+        _warn(f"package-plan 缺键 {missing}，这些键回退 deprecated 常量：{path}")
+    plan.update({key: data[key] for key in plan if data.get(key)})
+    return plan
+
+
+def _plan_entries(plan: dict, key: str) -> list[tuple[str, str]]:
+    """``[{src, dst}]`` → ``[(src, dst)]``（资源目录与单文件共用一种登记形态）。"""
+    return [(str(entry["src"]), str(entry["dst"])) for entry in plan.get(key) or []]
+
+
+def _plan_names(plan: dict, key: str) -> list[str]:
+    """``[name]`` 形态的计划段（打包配置 / 生成物 / 外置 SKILL / 工作区文档）。"""
+    return [str(name) for name in plan.get(key) or []]
+
+
+def _find_first_skill(name: str) -> Path:
+    """外置 SKILL 文档源：orchd-core(``skill/``) / 主项目(``.orchd/``) / 旧扁平(根)。"""
+    return _find_first([
+        RESOURCE_ROOT / "skill" / name,
+        RESOURCE_ROOT / ".orchd" / name,
+        RESOURCE_ROOT / name,
+    ])
 
 # 宿主用户数据（--update 时 .orchd/ 内保留，不覆盖）
 # 注：ROADMAP.md 已落宿主项目根（不在 .orchd/），故 .orchd/ 用户数据集合不再含它。
@@ -125,13 +260,16 @@ INSTALL_MANIFEST = ".install-manifest.json"
 _ORCHD_GITIGNORE = """\
 # orchd 安装器生成（task-installer-layout-placement）：模式一律相对 .orchd/ 解析，
 # 与宿主布局（flat / container）无关——勿按「位于 git 根」的写法改写。
-# 契约：IDEAS / SKILL / shared / _master.json / rules 入库；ROADMAP 与运行时不入库。
+# 契约：IDEAS / SKILL（含外置 skill-*.md） / shared / _master.json / rules 入库；
+# ROADMAP 与运行时不入库。
 /*
 !/_master.json
 !/shared/
 !/IDEAS.md
 !/IDEAS-archive.md
 !/SKILL.md
+!/skill-bootstrap.md
+!/skill-lesson.md
 !/__main__.py
 !/rules/
 !/VERSION
@@ -375,49 +513,75 @@ def _check_engine_inventory(host: Path, orchd: Path) -> dict:
             "hint": hint}
 
 
-def _copy_generated_docs(orchd: Path) -> list[str]:
-    """把六份预生成快照放进 ``<host>/.orchd/docs/_generated/``。"""
+def _copy_generated_docs(orchd: Path, plan: dict) -> list[str]:
+    """把预生成契约文档快照放进 ``<host>/.orchd/docs/_generated/``（名单见计划）。"""
     src = RESOURCE_ROOT / "docs" / "_generated"
     dst = orchd / "docs" / "_generated"
     dst.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
-    for name in GENERATED_DOC_FILES:
+    for name in _plan_names(plan, "generated_doc_files"):
         shutil.copy2(src / name, dst / name)
         copied.append(name)
     return copied
 
 
-def _assemble_assets(orchd: Path) -> None:
-    """组装分发资产（首次安装 / --update / --force 共用）。"""
+def _assemble_assets(orchd: Path, plan: dict | None = None) -> None:
+    """组装分发资产（首次安装 / --update / --force 共用；内容面 = package-plan）。"""
+    plan = load_package_plan() if plan is None else plan
     (orchd / "docs").mkdir(parents=True, exist_ok=True)
 
     # vendored 只读引擎
     _copy_tree(ENGINE_DIR, orchd / "orchd")
-    # schema / templates 资源
-    for src_name, dst_name in RESOURCE_DIRS:
+    # schema / templates / rules 资源
+    for src_name, dst_name in _plan_entries(plan, "resource_dirs"):
         _copy_tree(_resolve(src_name), orchd / dst_name)
-    # docs/ 单文档
-    for sub, name in RESOURCE_FILES:
-        shutil.copy2(RESOURCE_ROOT / sub / name, orchd / "docs" / name)
+    # docs/ 单文档（计划里的 dst 即安装后相对路径）
+    for src_name, dst_name in _plan_entries(plan, "resource_files"):
+        target = orchd / dst_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(RESOURCE_ROOT / src_name, target)
     # 契约文档预生成快照（宿主 docs check 只读校验）
-    _copy_generated_docs(orchd)
+    _copy_generated_docs(orchd, plan)
     # 打包配置（.gitignore 为源码根形态，随后由 _write_orchd_gitignore 规范为
     # .orchd/ 相对规则——拷贝保持包一致性，覆写修正布局错位）
-    for name in PACKAGING_FILES:
+    for name in _plan_names(plan, "packaging_files"):
         shutil.copy2(RESOURCE_ROOT / name, orchd / name)
-    # SKILL + 零根入口
+    # SKILL + 外置 SKILL 文档 + 零根入口。外置文档缺失只告警不中断：安装器要兼容
+    # 部分源码布局/测试桩；「必须随包」由发布门（同步脚本 required 校验 + 宿主实跑
+    # 闭包门）阻断，不在安装期把旧宿主升级一并打死。
     shutil.copy2(_find_first(SKILL_CANDIDATES), orchd / "SKILL.md")
+    for name in _plan_names(plan, "skill_files"):
+        try:
+            source = _find_first_skill(name)
+        except FileNotFoundError:
+            _warn(f"外置 SKILL 文档缺失，本次跳过（发布门会拦截）：{name}")
+            continue
+        shutil.copy2(source, orchd / name)
     shutil.copy2(_find_first(LAUNCHER_CANDIDATES), orchd / "__main__.py")
+    # planned 真源随包落宿主 shared/（缺失时降级为不拷贝：老源树无 .orchd/shared 布局）
+    plan_source = RESOURCE_ROOT / PACKAGE_PLAN_RELPATH
+    if not plan_source.is_file():
+        plan_source = RESOURCE_ROOT / PACKAGE_PLAN_RELEASE_FILENAME
+    if plan_source.is_file():
+        target = orchd / PACKAGE_PLAN_SHARED_RELPATH
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(plan_source, target)
 
     _clean_pycache(orchd)
 
 
-def _planned_relpaths() -> list[str]:
-    """安装器将写入 ``.orchd/`` 的相对路径全集（与 :func:`_assemble_assets` 同源）。
+def _planned_relpaths(plan: dict | None = None) -> list[str]:
+    """安装器将写入 ``.orchd/`` 的相对路径全集（内容面来自 package-plan）。
 
     用于两件事：``--update`` 覆盖前判断哪些 shipped 文件被宿主改过；安装完成后
     写清单记录 sha256。``__pycache__`` 不计入（组装后会被清理）。
+
+    与 ``orchd.package_closure.planned_relpaths`` 是**同口径两份实现**（安装器刻意保持
+    仅依赖 stdlib 以便独立分发，不反向 import 引擎包），逐路径等价性由
+    ``tests/contract/test_host_parity.py`` 锁定；``extract_md_references`` /
+    ``_strip_code_fences`` 同为该契约的发布侧副本，输出等价由同一用例矩阵锁定。
     """
+    plan = load_package_plan() if plan is None else plan
     rels: list[str] = []
 
     def collect(src: Path, prefix: str) -> None:
@@ -428,13 +592,404 @@ def _planned_relpaths() -> list[str]:
                 rels.append(f"{prefix}/{path.relative_to(src).as_posix()}")
 
     collect(ENGINE_DIR, "orchd")
-    for src_name, dst_name in RESOURCE_DIRS:
+    for src_name, dst_name in _plan_entries(plan, "resource_dirs"):
         collect(_resolve(src_name), dst_name)
-    rels.extend(f"docs/{name}" for _sub, name in RESOURCE_FILES)
-    rels.extend(f"docs/_generated/{name}" for name in GENERATED_DOC_FILES)
-    rels.extend(PACKAGING_FILES)
-    rels.extend(["SKILL.md", "__main__.py", "VERSION"])
+    rels.extend(dst for _src, dst in _plan_entries(plan, "resource_files"))
+    rels.extend(f"docs/_generated/{name}" for name in _plan_names(plan, "generated_doc_files"))
+    rels.extend(_plan_names(plan, "packaging_files"))
+    rels.extend(_plan_names(plan, "skill_files"))
+    # planned 真源随包落 ``shared/``（宿主 ``package closure`` 依赖它做三档判定；
+    # ``shared/`` 是宿主数据区，``--update`` 只覆盖本文件、保留其余宿主数据）。
+    rels.extend(["SKILL.md", "__main__.py", "VERSION", PACKAGE_PLAN_SHARED_RELPATH])
     return sorted(set(rels))
+
+
+def _closure_baseline_relpaths(plan: dict | None = None) -> list[str]:
+    """I5 闭包基线 = planned ∪ 安装器生成的工作区文档（设计 §4.1/§4.2）。
+
+    ``_planned_relpaths`` 是 shipped 所有权清单（``--update`` 按它判定宿主改动）；
+    工作区文档（``IDEAS.md`` 等）由骨架生成且 ``--update`` 保留，故不入该清单，
+    但 shipped 文档对它们的引用（如 SKILL.md 的 ``IDEAS.md``）仍属分发计划面。
+    """
+    plan = load_package_plan() if plan is None else plan
+    return sorted(
+        set(_planned_relpaths(plan)) | set(_plan_names(plan, "workspace_docs"))
+    )
+
+
+# ── 特性清单维度（task-installer-manifest-driven）────────────────────────────
+# 安装器按特性清单（orchd/features/manifest.py）汇总宿主产物安装面：full 特性
+# 产物必须齐全（缺件报 feature id + 期望路径并整体失败），degraded/unsupported
+# 仅汇总透出。清单读取走 **ast 字面量提取**（与 ``_planned_relpaths`` 同策略：
+# 安装器不 import 引擎包，等价性由 tests/contract/test_installer_manifest.py
+# 与导入形态锁定），宿主行为三档与宿主产物路径以清单声明为唯一真源。
+
+FEATURES_MODULE_RELPATH = Path("orchd") / "features" / "manifest.py"
+
+#: 宿主运行时供给的产物（首次安装后由引擎命令按需生成，不算安装缺件）：
+#: guards 配置 / deps 配置由 ``guards init`` / ``deps init`` 生成，
+#: proposals 由 draft compile / init 建立。
+FEATURE_RUNTIME_PROVIDED: tuple[str, ...] = (
+    "shared/guards.json",
+    "shared/deps.json",
+    "proposals/",
+)
+
+
+def _is_runtime_provided(artifact: str) -> bool:
+    """特性产物是否由宿主运行时供给（安装期不要求存在）。"""
+    key = artifact.strip().replace("\\", "/")
+    for item in FEATURE_RUNTIME_PROVIDED:
+        base = item.rstrip("/")
+        if key == base or (item.endswith("/") and key.startswith(base + "/")):
+            return True
+    return False
+
+
+def _load_feature_manifest(source_root: Path | None = None) -> dict:
+    """ast 提取特性清单（不执行模块代码、不 import 引擎包）。
+
+    ``orchd/features/manifest.py`` 的 ``FEATURES`` 元组全部由
+    ``Feature(<字面量 kwargs>)`` 调用构成，``FEATURE_MANIFEST_VERSION`` 与
+    ``ENGINE_ONLY_MODULES`` 为字面量赋值——ast 定位模块级 Assign 后逐节点
+    ``ast.literal_eval``。与 ``orchd.features`` 导入形态的等价性由
+    ``tests/contract/test_installer_manifest.py`` 锁定。
+
+    Returns:
+        ``{"version": int, "features": [dict...], "engine_only_modules": dict}``；
+        源文件缺失或解析失败时 ``features`` 为空列表（安装摘要随之降级为
+        ``manifest_available=false``，不静默伪装成「无特性」）。
+    """
+    root = Path(source_root) if source_root is not None else RESOURCE_ROOT
+    module_path = root / FEATURES_MODULE_RELPATH
+    empty = {"version": 0, "features": [], "engine_only_modules": {},
+             "manifest_available": False, "manifest_path": str(module_path)}
+    try:
+        tree = ast.parse(module_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return empty
+    version = 0
+    engine_only: dict = {}
+    features: list[dict] = []
+    fields = {"id", "title", "engine_modules", "cli_commands", "host_artifacts",
+              "host_behavior", "host_reason", "host_alternative", "acceptance"}
+    try:
+        for node in tree.body:
+            # 兼容两种形态：FEATURE_MANIFEST_VERSION = 1（Assign）与
+            # FEATURES: tuple[Feature, ...] = (...)（AnnAssign 带注解赋值）。
+            if isinstance(node, ast.Assign):
+                names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                names = {node.target.id}
+            else:
+                continue
+            if "FEATURE_MANIFEST_VERSION" in names:
+                version = int(ast.literal_eval(node.value))
+            elif "ENGINE_ONLY_MODULES" in names:
+                engine_only = ast.literal_eval(node.value)
+            elif "FEATURES" in names and isinstance(node.value, (ast.Tuple, ast.List)):
+                for elt in node.value.elts:
+                    if not isinstance(elt, ast.Call):
+                        continue
+                    record = {}
+                    for kw in elt.keywords:
+                        if kw.arg in fields:
+                            record[kw.arg] = ast.literal_eval(kw.value)
+                    if record.get("id"):
+                        # 与 Feature 数据类缺省值对齐（源码省略的 kwargs 取默认）。
+                        record.setdefault("title", "")
+                        for tuple_field in ("engine_modules", "cli_commands",
+                                            "host_artifacts", "acceptance"):
+                            record.setdefault(tuple_field, ())
+                        record.setdefault("host_behavior", "full")
+                        record.setdefault("host_reason", "")
+                        record.setdefault("host_alternative", "")
+                        features.append(record)
+    except (ValueError, TypeError):
+        return empty
+    return {"version": version, "features": features,
+            "engine_only_modules": engine_only,
+            "manifest_available": True, "manifest_path": str(module_path)}
+
+
+def _artifact_installed(orchd: Path, artifact: str) -> bool:
+    """宿主 ``.orchd/`` 内产物是否就位（文件精确存在；目录以非空判定）。"""
+    target = orchd / artifact
+    if target.is_file():
+        return True
+    if artifact.endswith("/") and target.is_dir():
+        return any(target.iterdir())
+    return False
+
+
+def _feature_install_summary(orchd: Path, source_root: Path | None = None) -> dict:
+    """按特性清单汇总宿主产物安装面（安装摘要与 ``.install-manifest.json`` 共源）。
+
+    full 特性的静态产物缺失即 ``ok=false`` 并逐条给出 ``feature id + 期望路径``；
+    运行时供给产物（:data:`FEATURE_RUNTIME_PROVIDED`）标记 ``runtime``，不算缺件；
+    degraded/unsupported 仅透出声明（其产物本就缺省或有替代命令）。
+    """
+    manifest = _load_feature_manifest(source_root)
+    features: list[dict] = []
+    missing: list[dict] = []
+    counts = {"full": 0, "degraded": 0, "unsupported": 0}
+    for feature in manifest["features"]:
+        behavior = str(feature.get("host_behavior") or "full")
+        counts[behavior] = counts.get(behavior, 0) + 1
+        artifacts: list[dict] = []
+        feature_missing: list[str] = []
+        for artifact in feature.get("host_artifacts") or []:
+            key = str(artifact).strip().replace("\\", "/")
+            if _is_runtime_provided(key):
+                status = "runtime"
+            elif _artifact_installed(orchd, key):
+                status = "installed"
+            else:
+                status = "missing"
+                feature_missing.append(key)
+                missing.append({"feature": feature["id"], "path": key,
+                                "behavior": behavior})
+            artifacts.append({"path": key, "status": status})
+        features.append({
+            "id": feature["id"],
+            "title": feature.get("title", ""),
+            "host_behavior": behavior,
+            "host_reason": feature.get("host_reason", ""),
+            "host_alternative": feature.get("host_alternative", ""),
+            "artifacts": artifacts,
+            "missing": feature_missing,
+        })
+    return {
+        "manifest_available": manifest["manifest_available"],
+        "manifest_version": manifest["version"],
+        "counts": counts,
+        "ok": manifest["manifest_available"] and not missing,
+        "missing": missing,
+        "features": features,
+        "engine_only_modules": manifest["engine_only_modules"],
+    }
+
+
+# ── sync 装配清单不漂移校验（task-installer-manifest-driven）─────────────────
+# scripts/sync_orchd_core.sh 的 CORE_FILES / CORE_DIRS / CORE_DOCS 是发行版组装
+# 清单；特性清单里每个「随包分发」的宿主产物都必须被它覆盖（运行时供给产物除外，
+# 它们由安装器骨架或宿主引擎命令生成）。校验入口 = ``install.py --check-manifest``
+# （只读），sync 脚本以 ``--check-manifest`` 转调本实现，测试对两侧同时锁定。
+
+#: 宿主 ``.orchd/`` 相对路径 → orchd-core 源码根相对路径的映射规则
+#: （与 sync_orchd_core.sh 的 CORE_* 装配目标一一对应）。
+_CORE_REMAP_DIRS = {"rules": "skill/rules"}
+_CORE_REMAP_FILES = {
+    "skill-bootstrap.md": "skill/skill-bootstrap.md",
+    "skill-lesson.md": "skill/skill-lesson.md",
+    "SKILL.md": "skill/SKILL.md",
+    "shared/package-plan.json": "package-plan.json",
+}
+
+
+def _artifact_to_core_rel(artifact: str) -> str | None:
+    """特性产物 → orchd-core 根内期望路径；``None`` = 非随包产物（运行时供给）。"""
+    key = artifact.strip().replace("\\", "/")
+    if _is_runtime_provided(key) or key == "IDEAS.md":
+        # IDEAS.md 由安装器骨架模板生成（--update 保留宿主内容），不随包装配。
+        return None
+    for prefix, dst in _CORE_REMAP_DIRS.items():
+        if key == prefix or key.startswith(prefix + "/"):
+            return dst + key[len(prefix):]
+    if key in _CORE_REMAP_FILES:
+        return _CORE_REMAP_FILES[key]
+    if key.startswith(("templates/", "schema/", "docs/")):
+        return key
+    if "/" not in key:
+        # 顶层单文件（如 VERSION）：发行版根同名下发。
+        return key
+    return None
+
+
+_ARRAY_RES = {
+    "CORE_FILES": re.compile(r"declare -a CORE_FILES=\((.*?)\n\)", re.S),
+    "CORE_DIRS": re.compile(r"declare -a CORE_DIRS=\((.*?)\n\)", re.S),
+    "CORE_DOCS": re.compile(r"declare -a CORE_DOCS=\((.*?)\n\)", re.S),
+}
+_ARRAY_ITEM_RE = re.compile(r'"([^"\n]+)"')
+
+
+def _parse_core_arrays(script_text: str) -> dict[str, list[str]]:
+    """从 sync 脚本文本提取三个装配清单（引号项；行内 # 注释天然被引号匹配排除）。"""
+    out: dict[str, list[str]] = {}
+    for name, pattern in _ARRAY_RES.items():
+        match = pattern.search(script_text)
+        out[name] = _ARRAY_ITEM_RE.findall(match.group(1)) if match else []
+    return out
+
+
+def _engine_version_for_report() -> str:
+    """引擎版本（清单报告追溯用；脚本形态优先读发行版 VERSION 收据）。
+
+    安装器以脚本执行时 ``sys.path[0]`` 为 release/，``import orchd`` 不可用——
+    依次尝试 pip 元数据 → 源码根/``.orchd`` 的 VERSION 收据 → dev 标记，不抛异常。
+    """
+    try:
+        from orchd import __version__
+
+        if __version__ and __version__ != "0.0.0.dev0":
+            return str(__version__)
+    except Exception:  # noqa: BLE001 - 脚本形态不可 import，继续读收据
+        pass
+    for candidate in (RESOURCE_ROOT / "VERSION", RESOURCE_ROOT / ".orchd" / "VERSION"):
+        try:
+            text = candidate.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if text:
+            return text
+    return "0.0.0.dev0"
+
+
+def _check_core_manifest(script_path: Path | None = None) -> dict:
+    """装配清单 vs 特性清单不漂移校验（只读，``--check-manifest``）。
+
+    Returns:
+        ``{"ok", "script", "arrays": {...}, "covered": [...], "uncovered": [
+        {"feature", "artifact", "expected_core_path"}...], "manifest_version"}``；
+        uncovered 非空即 ``ok=false``（新增特性产物未进装配清单）。
+    """
+    path = Path(script_path) if script_path is not None \
+        else RESOURCE_ROOT / "scripts" / "sync_orchd_core.sh"
+    manifest = _load_feature_manifest()
+    arrays = _parse_core_arrays(path.read_text(encoding="utf-8", errors="replace"))
+    covered_files: set[str] = set()
+    covered_dirs: list[str] = []
+    for item in arrays["CORE_FILES"]:
+        dst = item.split(":")[-1] if ":" in item else item
+        covered_files.add(dst.strip())
+    for item in arrays["CORE_DIRS"]:
+        dst = item.split(":")[-1] if ":" in item else item
+        covered_dirs.append(dst.strip().rstrip("/"))
+    for item in arrays["CORE_DOCS"]:
+        covered_files.add(item.strip())
+    uncovered: list[dict] = []
+    covered: list[dict] = []
+    for feature in manifest["features"]:
+        for artifact in feature.get("host_artifacts") or []:
+            key = str(artifact).strip().replace("\\", "/")
+            core_rel = _artifact_to_core_rel(key)
+            if core_rel is None:
+                continue
+            if core_rel.endswith("/") or key.endswith("/"):
+                base = core_rel.rstrip("/")
+                is_covered = any(prefix == base or base.startswith(prefix + "/")
+                                 for prefix in covered_dirs)
+            else:
+                is_covered = core_rel in covered_files or any(
+                    core_rel.startswith(prefix + "/") for prefix in covered_dirs)
+            entry = {"feature": feature["id"], "artifact": key,
+                     "expected_core_path": core_rel}
+            (covered if is_covered else uncovered).append(entry)
+    return {
+        "ok": manifest["manifest_available"] and not uncovered,
+        "script": str(path),
+        "engine_version": _engine_version_for_report(),
+        "manifest_available": manifest["manifest_available"],
+        "manifest_version": manifest["version"],
+        "arrays": {name: len(items) for name, items in arrays.items()},
+        "covered": covered,
+        "uncovered": uncovered,
+    }
+
+
+#: ``.md`` 引用提取契约（设计 §4.2）：markdown 链接 + 正文裸提及两形态。
+_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(\s*([^)\s]+?)\s*\)")
+_MD_BARE_RE = re.compile(r"(?<![\w/])([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.md)\b")
+_MD_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+#: §4.2 排除形态：外链与纯锚点不计引用。
+_MD_EXTERNAL_PREFIXES = ("http://", "https://", "mailto:", "//", "#")
+
+
+def _strip_code_fences(text: str) -> str:
+    """去掉代码围栏内区段（§4.2 排除项：围栏里的示例路径不计引用）。"""
+    kept: list[str] = []
+    fence: str | None = None
+    for line in text.splitlines():
+        match = _MD_FENCE_RE.match(line)
+        if match:
+            marker = match.group(1)[0]
+            if fence is None:
+                fence = marker
+                continue
+            if fence == marker:
+                fence = None
+                continue
+        if fence is None:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def extract_md_references(text: str) -> list[tuple[str, str]]:
+    """按 §4.2 提取 ``.md`` 引用：``[(形态, 原始引用)]``，形态 ∈ {``link``, ``bare``}。
+
+    裸提及在**摘掉链接语法与外链残片后**的正文上提取：同一 token 既是链接目标又被
+    正文提到时不重复计入，外链 URL 的尾段（``example.com/a.md``）也不会被误计。
+    """
+    body = _strip_code_fences(text)
+    refs = [("link", m.group(1)) for m in _MD_LINK_RE.finditer(body)]
+    bare_body = re.sub(r"!?\[[^\]]*\]\([^)]*\)", " ", body)
+    bare_body = re.sub(r"(?:https?|ftp)://\S+", " ", bare_body)
+    refs += [("bare", m.group(1)) for m in _MD_BARE_RE.finditer(bare_body)]
+    return [
+        (form, ref)
+        for form, ref in refs
+        if not ref.startswith(_MD_EXTERNAL_PREFIXES)
+    ]
+
+
+def md_reference_closure(
+    tree_root: Path, files: list[str], baseline: set[str],
+) -> dict:
+    """shipped ``.md`` 相对引用闭包 ⊆ planned（设计 §4.2 / I5）。
+
+    - 基址 = **文件自身所在目录**（§4.2 基址规则；如 ``SKILL.md`` 的
+      ``skill-bootstrap.md`` → 同目录 ``skill-bootstrap.md``）；
+    - ``link`` 形态：目标必须存在，缺失即死链（无豁免）；
+    - ``bare`` 形态：仅当 token 解析为树内**已存在**文件时才计为引用（§4.2 条件形态），
+      未命中只计数不判红（prose 噪声）；
+    - 目标逃出 ``tree_root``（``../`` 越界到宿主/仓库根）→ ``external``，不计入闭包；
+    - 命中树内的目标必须在 ``baseline``（planned）内，否则 ``unplanned``。
+    """
+    root = Path(tree_root).resolve()
+    allowed = {str(p).replace("\\", "/").removeprefix("./") for p in baseline}
+    dead: list[dict] = []
+    unplanned: list[dict] = []
+    external: list[dict] = []
+    unresolved_bare = 0
+    resolved = 0
+    for rel in files:
+        path = root / rel
+        for form, ref in extract_md_references(path.read_text(encoding="utf-8")):
+            target = path.parent / ref.split("#", 1)[0]
+            try:
+                target_rel = target.resolve().relative_to(root).as_posix()
+            except (ValueError, OSError):
+                external.append({"file": rel, "form": form, "ref": ref})
+                continue
+            if not target.is_file():
+                if form == "link":
+                    dead.append({"file": rel, "ref": ref, "target": target_rel})
+                else:
+                    unresolved_bare += 1
+                continue
+            resolved += 1
+            if target_rel not in allowed:
+                unplanned.append({"file": rel, "ref": ref, "target": target_rel})
+    return {
+        "ok": not dead and not unplanned,
+        "files": len(files),
+        "resolved": resolved,
+        "dead": dead,
+        "unplanned": unplanned,
+        "external": external,
+        "unresolved_bare": unresolved_bare,
+    }
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -481,11 +1036,13 @@ def _read_host_files(orchd: Path) -> dict[str, str]:
 
 def _write_manifest(
     orchd: Path, relpaths: list[str], host_files: dict[str, str] | None = None,
+    features: dict | None = None,
 ) -> None:
     """写安装清单：``files``（.orchd/ 内 shipped）+ ``host_files``（宿主根自有）。
 
     ``host_files`` 为**本轮结束时的最终指纹**（只含安装器自有文件），供下一轮
-    ``--update`` 判定宿主是否改动过客户端指针。
+    ``--update`` 判定宿主是否改动过客户端指针；``features`` 为特性维度安装摘要
+    （task-installer-manifest-driven，与安装输出共源，宿主状态可读）。
     """
     files = {
         rel: _sha256_file(orchd / rel)
@@ -498,6 +1055,8 @@ def _write_manifest(
         "files": files,
         "host_files": dict(sorted((host_files or {}).items())),
     }
+    if features is not None:
+        payload["features"] = features
     (orchd / INSTALL_MANIFEST).write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -554,6 +1113,54 @@ def _next_step_text(orchd: Path, mode: str) -> str:
     )
 
 
+def _upgrade_host_schema(orchd: Path) -> dict:
+    """把宿主 ``.orchd/_master.json`` 前移到最新 schema（安装收口，幂等）。
+
+    release/install.py 在宿主侧独立运行（**不得 import orchd 包**），故此处按
+    ``orchd.migrate`` 的迁移契约就地执行最小子集：版本号前移到 v3 并恒建
+    ``definition_archive`` 空骨架（与 ``migrate_master_data`` 同语义）。返回
+    ``{status, path, from, to, latest, changed}``，status ∈
+    ``{"absent", "up_to_date", "upgraded", "ahead", "failed"}``——失败显式透出
+    （``error`` 字段），绝不静默让宿主停留在旧版本。
+    """
+    master = orchd / "_master.json"
+    latest = 3
+    base = {"path": str(master), "latest": latest, "changed": False}
+    if not master.is_file():
+        return {**base, "status": "absent", "from": None, "to": None}
+    try:
+        text = master.read_text(encoding="utf-8")
+        data = json.loads(text)
+    except (OSError, ValueError) as exc:
+        return {**base, "status": "failed", "from": None, "to": None,
+                "error": f"master 不可读：{exc}"}
+    if not isinstance(data, dict):
+        return {**base, "status": "failed", "from": None, "to": None,
+                "error": "master 顶层不是 JSON 对象"}
+    current = data.get("schema_version", 1)
+    if not isinstance(current, int) or isinstance(current, bool):
+        return {**base, "status": "failed", "from": current, "to": None,
+                "error": f"schema_version 非整数：{current!r}"}
+    if current > latest:
+        return {**base, "status": "ahead", "from": current, "to": latest}
+    if current == latest:
+        return {**base, "status": "up_to_date", "from": current, "to": current}
+
+    data["schema_version"] = latest
+    data.setdefault("definition_archive", {})
+    indent = _json_indent_unit(text)
+    try:
+        master.write_text(
+            json.dumps(data, ensure_ascii=False, indent=indent) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        return {**base, "status": "failed", "from": current, "to": latest,
+                "error": f"master 写回失败：{exc}"}
+    return {**base, "status": "upgraded", "from": current, "to": latest,
+            "changed": True}
+
+
 def _install(
     host: Path, update: bool, force: bool, client_pointers: bool = False,
 ) -> dict:
@@ -592,6 +1199,8 @@ def _install(
     # 注意：ROADMAP.md 落到宿主项目根（host/），IDEAS.md 仍在 .orchd/
     # roadmap 为 ROADMAP 处置记录（旧布局迁移 / 保留 / 模板）——结构化透出，无静默分支
     skeleton, roadmap = _mk_skeleton(orchd, host)
+    schema_upgrade = _upgrade_host_schema(orchd)
+    surfaces_policy = _ensure_snapshot_surface_policy(orchd)
     gitignore = _write_orchd_gitignore(orchd)
     version = _write_engine_version(orchd)
     # AGENTS.md 契约卡与客户端指针先落盘，清单最后写（host_files 记最终指纹）。
@@ -605,7 +1214,10 @@ def _install(
         # 关闭不丢基线：下次开启 --client-pointers 仍能判定契约升级/宿主改动。
         host_files = dict(previous_host_files)
     # 清单必须最后写：.gitignore / VERSION 在此前刚被覆写，哈希以最终形态为准。
-    _write_manifest(orchd, _planned_relpaths(), host_files)
+    # 特性维度摘要在骨架/资源全部就位后计算（IDEAS.md 等骨架产物已存在），
+    # 与安装输出同源落进 .install-manifest.json（宿主 status 可读）。
+    features_summary = _feature_install_summary(orchd)
+    _write_manifest(orchd, _planned_relpaths(), host_files, features_summary)
     hooks_path = _ensure_repo_hooks(host)
     # 入库完整性断言（task-vendored-engine-integrity）：三种模式统一执行——
     # 新装即有差集同样是未来的 worktree 断点，不限于 --update。
@@ -621,13 +1233,187 @@ def _install(
         "hooks_path": hooks_path,
         "skeleton": skeleton,
         "roadmap": roadmap,
+        "schema": schema_upgrade,
+        "surfaces_policy": surfaces_policy,
         "gitignore": gitignore,
         "version": version,
         "inventory": inventory,
+        "features": features_summary,
         "modified_shipped_files": modified,
         "backup_dir": backup_dir,
         "next": _next_step_text(orchd, mode),
     }
+
+
+SNAPSHOT_POLICY_SHIPPED = Path("templates") / "snapshot-surface-policy.json"
+SNAPSHOT_POLICY_HOST = Path("shared") / "surfaces.json"
+_SNAPSHOT_REQUIRED_FACE = "deps"
+
+
+def _json_indent_unit(text: str) -> str:
+    """尽量沿用宿主 surfaces.json 的缩进单位；无法判定时退回两空格。"""
+    for line in text.splitlines():
+        match = re.match(r'^([ \t]+)"', line)
+        if match:
+            return match.group(1)
+    return "  "
+
+
+def _object_span(text: str, key: str) -> tuple[int, int] | None:
+    """返回 ``"key": { ... }`` 中花括号的开闭下标（跳过字符串内花括号）。"""
+    match = re.search(r'"%s"\s*:\s*\{' % re.escape(key), text)
+    if match is None:
+        return None
+    start = match.end() - 1
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return start, index
+    return None
+
+
+def _insert_deps_surface_text(text: str, deps: dict) -> str | None:
+    """在 ``surfaces`` 对象内文本级插入 deps；不重排宿主既有键与缩进。"""
+    indent_unit = _json_indent_unit(text)
+    span = _object_span(text, "surfaces")
+    if span is not None:
+        opening, closing = span
+        line_start = text.rfind("\n", 0, opening) + 1
+        parent_indent = text[line_start:opening]
+        parent_indent = parent_indent[: len(parent_indent) - len(parent_indent.lstrip())]
+        body = text[opening + 1 : closing]
+        member_indent = ""
+        for line in body.splitlines():
+            match = re.match(r'^([ \t]+)"', line)
+            if match:
+                member_indent = match.group(1)
+                break
+        if not member_indent:
+            member_indent = parent_indent + indent_unit
+        value_text = json.dumps(deps, ensure_ascii=False, indent=indent_unit)
+        value_text = value_text.replace("\n", "\n" + member_indent)
+        has_members = bool(body.strip())
+        insertion = (
+            ("," if has_members else "")
+            + "\n"
+            + member_indent
+            + '"deps": '
+            + value_text
+            + "\n"
+            + parent_indent
+        )
+        return text[:closing] + insertion + text[closing:]
+    # 没有 surfaces 对象：在根对象收尾前补一个顶层键。
+    root_open = text.find("{")
+    if root_open < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(root_open, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                body = text[root_open + 1 : index]
+                member_indent = ""
+                for line in body.splitlines():
+                    match = re.match(r'^([ \t]+)"', line)
+                    if match:
+                        member_indent = match.group(1)
+                        break
+                value_text = json.dumps(
+                    {"deps": deps}, ensure_ascii=False, indent=indent_unit
+                )
+                value_text = value_text.replace("\n", "\n" + member_indent)
+                has_members = bool(body.strip())
+                insertion = (
+                    ("," if has_members else "")
+                    + "\n"
+                    + member_indent
+                    + '"surfaces": '
+                    + value_text
+                    + "\n"
+                )
+                return text[:index] + insertion + text[index:]
+    return None
+
+
+def _ensure_snapshot_surface_policy(orchd: Path) -> dict:
+    """按分发模板补齐宿主 surfaces.json 的 deps 快照面。
+
+    已有宿主策略只补**缺失的 deps 面**，其余键值与顺序保持原文件语义；
+    已存在 deps（含宿主自定义覆盖）时一个字节都不重写，因此 ``--update`` 幂等。
+    """
+    shipped = orchd / SNAPSHOT_POLICY_SHIPPED
+    target = orchd / SNAPSHOT_POLICY_HOST
+    if not shipped.is_file():
+        return {"status": "template_missing", "path": SNAPSHOT_POLICY_HOST.as_posix()}
+    try:
+        template = json.loads(shipped.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"status": "template_invalid", "error": str(exc)}
+    template_surfaces = template.get("surfaces") or {}
+    deps = template_surfaces.get(_SNAPSHOT_REQUIRED_FACE)
+    if not isinstance(deps, dict):
+        return {"status": "template_without_deps"}
+    if not target.is_file():
+        target.write_text(
+            json.dumps(template, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8", newline="\n",
+        )
+        return {"status": "created", "path": SNAPSHOT_POLICY_HOST.as_posix()}
+    try:
+        host_policy = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"status": "host_invalid", "error": str(exc)}
+    if not isinstance(host_policy, dict):
+        return {"status": "host_invalid", "error": "not a JSON object"}
+    surfaces = host_policy.get("surfaces")
+    if not isinstance(surfaces, dict):
+        surfaces = {}
+        host_policy["surfaces"] = surfaces
+    if _SNAPSHOT_REQUIRED_FACE in surfaces:
+        return {"status": "exists", "path": SNAPSHOT_POLICY_HOST.as_posix()}
+    raw = target.read_bytes()
+    crlf = b"\r\n" in raw
+    original = raw.decode("utf-8").replace("\r\n", "\n")
+    updated = _insert_deps_surface_text(original, deps)
+    if updated is None:
+        return {"status": "host_invalid", "error": "cannot locate surfaces object"}
+    if crlf:
+        updated = updated.replace("\n", "\r\n")
+    target.write_bytes(updated.encode("utf-8"))
+    return {"status": "deps_added", "path": SNAPSHOT_POLICY_HOST.as_posix()}
 
 
 def _mk_skeleton(orchd: Path, host: Path) -> tuple[dict, dict]:
@@ -655,6 +1441,17 @@ def _mk_skeleton(orchd: Path, host: Path) -> tuple[dict, dict]:
     (orchd / "shared").mkdir(exist_ok=True)
     (orchd / "proposals").mkdir(exist_ok=True)
     docs = {}
+    # 默认设计分级策略（task-design-host / design §11.2）：宿主数据面文件，
+    # 仅在缺失时写入；--update 保留宿主自定义策略，绝不覆盖。
+    target = orchd / "shared" / "design.json"
+    if target.exists():
+        docs[DESIGN_POLICY_RELPATH] = "exists"
+    else:
+        target.write_text(
+            json.dumps(DEFAULT_DESIGN_POLICY, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        docs[DESIGN_POLICY_RELPATH] = "created"
     # IDEAS.md：工作区文档根（.orchd/，引擎判定不变）
     target = orchd / "IDEAS.md"
     if target.exists():
@@ -1087,7 +1884,11 @@ def main(argv: list[str] | None = None) -> int:
         prog="release/install.py",
         description="把 orchd-core 源码安装进宿主项目 .orchd/（纯标准库，v3 发布模型）",
     )
-    parser.add_argument("host", help="宿主项目目录（安装目标）")
+    parser.add_argument("host", nargs="?", default=None,
+                        help="宿主项目目录（安装目标；--check-manifest 模式不需要）")
+    parser.add_argument("--check-manifest", action="store_true",
+                        help="只读校验 sync_orchd_core.sh 装配清单与特性清单不漂移"
+                             "（新增特性产物未进装配清单即非零退出；输出 JSON 报告）")
     parser.add_argument("--update", action="store_true",
                         help="已存在时就地升级（保留宿主 shared/、_master.json、台账与运行时文件）")
     parser.add_argument("--force", action="store_true",
@@ -1101,6 +1902,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cleanup", action="store_true",
                         help="安装成功后删除克隆源目录（orchd-core/），实现无痕安装")
     args = parser.parse_args(argv)
+
+    if args.check_manifest:
+        report = _check_core_manifest()
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
+    if not args.host:
+        parser.error("缺少宿主项目目录（或改用 --check-manifest 只读校验）")
 
     try:
         result = _install(
@@ -1130,6 +1938,24 @@ def main(argv: list[str] | None = None) -> int:
         if result.get("agents_entry") == "malformed_marker":
             print("    提示：AGENTS.md 的 orchd 标记区段不完整（缺 <!-- /orchd -->），"
                   "未改写文件；请人工修复后重跑")
+        features_summary = result.get("features") or {}
+        for item in features_summary.get("missing") or []:
+            print(f"    缺件：feature={item['feature']} 期望路径="
+                  f"{item['path']}（behavior={item['behavior']}）")
+        degraded = [f["id"] for f in features_summary.get("features", [])
+                    if f["host_behavior"] != "full"]
+        if degraded:
+            print(f"    特性行为汇总：degraded/unsupported = {_shorten_list(degraded)}")
+        schema = result.get("schema") or {}
+        schema_status = schema.get("status")
+        if schema_status == "upgraded":
+            print(f"    宿主 master schema：v{schema.get('from')} → v{schema.get('to')}")
+        elif schema_status == "failed":
+            print(f"    警告：宿主 master schema 未升级（{schema.get('error')}）；"
+                  "请运行 `python .orchd/__main__.py upgrade`")
+        elif schema_status == "ahead":
+            print(f"    警告：宿主 master schema v{schema.get('from')} 高于安装包支持的 "
+                  f"v{schema.get('to')}；请升级 orchd 发布包")
         pointers = result.get("client_pointers") or {}
         if pointers.get("enabled"):
             kept = [rel for rel, status in pointers.get("files", {}).items()
@@ -1137,6 +1963,10 @@ def main(argv: list[str] | None = None) -> int:
             if kept:
                 print(f"    提示：客户端指针保持宿主原样（未覆盖）：{_shorten_list(kept)}")
         print(f"    下一步：{result['next']}")
+    # 特性维度缺件 = 安装不完整（full 特性产物缺失）：安装本体已完成（清单/骨架
+    # 均已落盘，可 --update 重试），但以非零退出向调用方暴露清单漂移。
+    if not (result.get("features") or {}).get("ok", True):
+        return 1
     return 0
 
 

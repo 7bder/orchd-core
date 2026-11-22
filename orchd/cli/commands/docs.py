@@ -5,11 +5,14 @@
   - ``docs check``：逐产物比对生成器输出与磁盘内容（``file`` 整文件 / ``block`` 生成块）；
     退出码 0 干净 / 1 漂移 / 2 配置错。宿主布局读 ``<host>/.orchd/docs/_generated``，
     无 deps.json 时跳过 dependency-graph（不误报空图漂移）。
-  - ``docs write``：按 manifest 写回产物；``--changed`` 只写受影响产物。
+  - ``docs write``：按 manifest 写回 **done 同步点**产物；``--changed`` 只写受影响产物；
+    merge-only 产物（如 dependency-graph）结构化拒绝，只在合并点由 ``docs sync`` 写。
   - ``docs sync --point {done,merge}``：按同步点单写（done = 稳定产物与正文生成块；
-    merge = dependency-graph，避免 done 抢写波动数据）。
+    merge = dependency-graph，避免 done 抢写波动数据）。``--point merge`` 带分支守卫：
+    非默认分支（含 ``task/*``）硬拒绝，``--dry-run`` 同样拒绝。
 
-只读边界：``list`` / ``check`` 不写盘；``write`` / ``sync`` 只写 manifest 登记的产物。
+只读边界：``list`` / ``check`` 不写盘；``write`` / ``sync`` 只写 manifest 登记的产物，
+且写盘统一走 ``orchd.ledger._write_text_atomic``（tmp + fsync + 原子替换，显式 LF）。
 """
 
 from __future__ import annotations
@@ -22,6 +25,9 @@ from orchd import docs_manifest
 from orchd.cli._util import _find_orchd_dir
 from orchd.cli.manifest import command_payload
 from orchd.docsgen import blocks
+from orchd.drift_closure import DOCS_DRIFT_CONFIG, classify_docs_drift
+from orchd.gitops.query import get_current_branch, get_default_branch
+from orchd.ledger import _write_text_atomic
 from orchd.repo_role import is_engine_repo
 
 __all__ = ("register",)
@@ -30,13 +36,39 @@ __all__ = ("register",)
 _DEPS_DEPENDENT = frozenset({"dependency-graph"})
 #: 宿主安装器快照清单（相对 ``.orchd/`` 的 path → sha256）。
 _INSTALL_MANIFEST = ".install-manifest.json"
-#: 生成块协议非法类 reason（配置错，退出码 2）。
-_BLOCK_CONFIG_REASONS = frozenset({"block_invalid", "block_markers_missing"})
+
+
+def _with_drift_class(item: dict) -> dict:
+    """给 docs check 记录补 ``class``（分类唯一真源：``drift_closure.classify_docs_drift``）。
+
+    task-contract-format-single AC5：``drift`` / ``pending_materialize`` / ``skipped``
+    三类记录都带同一套 ``class``——命令层**不得**再按 reason 字面量自行分支
+    （退出码判定同样读 ``class``，见 :func:`_is_config_error`）。
+    """
+    return {**item, "class": classify_docs_drift(item.get("reason"))}
+
+
+def _is_config_error(item: dict) -> bool:
+    """该记录是否属配置错（生成块协议非法）；判定只认分类函数的结论。"""
+    return (
+        item.get("class")
+        or classify_docs_drift(item.get("reason"))
+    ) == DOCS_DRIFT_CONFIG
 
 
 def _project_root_from_cwd() -> Path:
-    """与其它 CLI 命令同口径：先找 ``.orchd``，项目根为其父目录。"""
-    return Path(_find_orchd_dir()).parent
+    """与其它 CLI 命令同口径：先找 ``.orchd``，项目根为其父目录。
+
+    container 布局归一（task-host-inheritance-closeout）：主工作树内的 ``.orchd``
+    只是 master 目录（无 ``orchd/`` 引擎载体），引擎与分发资源在同级父目录的
+    ``.orchd``——以「承载 orchd/ 的 .orchd」的父目录为准，否则 docs 产物寻址双重嵌套。
+    """
+    found = Path(_find_orchd_dir())
+    if not (found / "orchd").is_dir():
+        outer = found.parent.parent / ".orchd"
+        if (outer / "orchd").is_dir():
+            return outer.parent
+    return found.parent
 
 
 def _host_layout(project_root: Path) -> bool:
@@ -50,8 +82,17 @@ def _artifact_root(project_root: Path) -> Path:
 
 
 def _artifact_path(project_root: Path, entry: docs_manifest.DocArtifact) -> Path:
-    """单产物落盘路径（宿主布局自动落到 ``.orchd/docs/_generated``）。"""
-    return _artifact_root(project_root) / entry.artifact
+    """单产物落盘路径（宿主布局自动落到 ``.orchd/docs/_generated``）。
+
+    宿主布局归一（task-host-inheritance-closeout）：注册表里引擎仓形态的产物路径
+    （``.orchd/rules/*.md`` 等）在宿主落在 ``<host>/.orchd/rules/*.md``——已处于
+    宿主产物根内，须去掉前导 ``.orchd/`` 再拼接，否则双重嵌套寻址必然 artifact_missing。
+    """
+    artifact_root = _artifact_root(project_root)
+    artifact = entry.artifact
+    if artifact_root != project_root and artifact.startswith(".orchd/"):
+        artifact = artifact[len(".orchd/"):]
+    return artifact_root / artifact
 
 
 def _deps_json_path(project_root: Path) -> Path:
@@ -98,9 +139,22 @@ def _check_host_entry(entry: docs_manifest.DocArtifact, root: Path) -> dict | No
     清单核对先于磁盘读取：缺安装清单 / 清单无该路径 → ``docs_snapshot_missing``
     （调用方按 skip 处理）。正文生成块不进安装器快照清单（随安装文档分发），
     无键一律 skip，不因宿主文档缺失误报漂移。
+
+    清单键在、但磁盘缺失时按 package-plan 分档：``host-required`` 记
+    ``artifact_missing``（drift）；其余档记 ``host_optional_missing``（调用方
+    计入 skipped、不计 checked），合法缺省在输出可见且不虚增比对计数。
     """
     files = _install_manifest_files(root)
-    expected = (files or {}).get(entry.artifact)
+    # 宿主清单键为 .orchd/ 相对路径（rules/*.md 等），注册表产物路径为引擎仓形态
+    # （.orchd/rules/*.md）：两形态归一后再查表（task-host-inheritance-closeout）。
+    expected = None
+    manifest_key = None
+    for candidate in (entry.artifact,
+                      entry.artifact.removeprefix(".orchd/")):
+        if candidate and (files or {}).get(candidate):
+            expected = files[candidate]
+            manifest_key = candidate
+            break
     if not expected:
         return {
             "id": entry.id, "artifact": entry.artifact,
@@ -113,9 +167,26 @@ def _check_host_entry(entry: docs_manifest.DocArtifact, root: Path) -> dict | No
     path = _artifact_path(root, entry)
     actual = _file_sha256(path)
     if actual is None:
+        # 分档判定（task-host-inheritance-closeout）：宿主只分发 host-required 档；
+        # 非 host-required 产物缺失属合法缺省（skip，不误报 artifact_missing）。
+        # 返回结构化 skip 项（非 None）：调用方据此计入 skipped 而非 checked，
+        # 使「清单键在、磁盘缺失」的合法缺省在输出可见且不虚增比对计数。
+        plan, _problems = docs_manifest.read_package_plan(root)
+        tier = docs_manifest.tier_for_path(
+            manifest_key or entry.artifact, plan or {})
+        if tier is not None and tier != "host-required":
+            return {
+                "id": entry.id, "artifact": entry.artifact,
+                "reason": "host_optional_missing",
+                "tier": tier,
+                "hint": (
+                    "host-optional 产物未随安装分发：合法缺省，不计入 drift 与 checked"
+                ),
+            }
         return {
             "id": entry.id, "artifact": entry.artifact,
             "reason": "artifact_missing",
+            "hint": "host-required 产物缺失：重新运行安装器（或 --update）补齐",
         }
     if actual == expected:
         return None
@@ -149,6 +220,11 @@ def _extract_block(text: str, artifact_id: str) -> str | None:
 def _replace_block(text: str, artifact_id: str, body: str) -> str:
     """替换生成块内容（保留标记；协议非法时抛 :class:`blocks.BlockError`）。"""
     return blocks.replace_block(text, artifact_id, body)
+
+
+def _unique(items: list[str]) -> list[str]:
+    """保序去重：同一路径可承载多个生成块（如 runtime-spec 的命令表 + 阈值表）。"""
+    return list(dict.fromkeys(items))
 
 
 def _artifact_payload(entry: docs_manifest.DocArtifact, root: Path) -> dict:
@@ -237,13 +313,16 @@ def _cmd_docs_check(args: argparse.Namespace) -> tuple[dict, int]:
     不执行任何生成器；缺快照的产物按 skip 处理并给 ``docs_snapshot_missing`` 提示。
     生成块协议非法（``block_invalid`` / ``block_markers_missing``）属配置错，退出码 2。
     """
-    del args
     root = _project_root_from_cwd()
+    strict = bool(getattr(args, "strict", False))
+    branch = get_current_branch(root)
+    on_task_branch = str(branch or "").startswith("task/")
     entries, problems = docs_manifest.resolve_manifest()
     if problems:
         return {"ok": False, "command": "docs check", "errors": problems}, 2
     host = _host_layout(root)
     drift: list[dict] = []
+    pending: list[dict] = []
     skipped: list[str] = []
     snapshot_warnings: list[dict] = []
     checked = 0
@@ -265,22 +344,39 @@ def _cmd_docs_check(args: argparse.Namespace) -> tuple[dict, int]:
             }, 2
         if item is not None and item.get("reason") == "docs_snapshot_missing":
             skipped.append(entry.artifact)
-            snapshot_warnings.append(item)
+            snapshot_warnings.append(_with_drift_class(item))
+            continue
+        # task-host-inheritance-closeout：host-optional 清单键在而磁盘缺失属合法
+        # 缺省 —— 计入 skipped 与 warnings（可见），**不进 checked**，绝不入 drift。
+        if item is not None and item.get("reason") == "host_optional_missing":
+            skipped.append(entry.artifact)
+            snapshot_warnings.append(_with_drift_class(item))
             continue
         # 只统计真正完成比对的产物：快照缺失按 skip 计，不进 checked。
         checked += 1
         if item is not None:
-            drift.append(item)
-    block_config_error = any(
-        item.get("reason") in _BLOCK_CONFIG_REASONS for item in drift
-    )
+            if (on_task_branch and not strict
+                    and docs_manifest.sync_point(entry) == "merge"):
+                pending.append(_with_drift_class({
+                    **item,
+                    "status": "pending_materialize",
+                    "reason": "pending_materialize",
+                    "sync": "merge",
+                    "branch": branch,
+                }))
+            else:
+                drift.append(_with_drift_class(item))
+    block_config_error = any(_is_config_error(item) for item in drift)
     payload: dict = {
         "ok": not drift,
         "command": "docs check",
         "mode": "host-snapshot" if host else "engine-generated",
         "checked": checked,
-        "skipped": skipped,
+        "skipped": _unique(skipped),
         "drift": drift,
+        "pending_materialize": pending,
+        "branch": branch,
+        "strict": strict,
     }
     if snapshot_warnings:
         payload["warnings"] = snapshot_warnings
@@ -288,7 +384,7 @@ def _cmd_docs_check(args: argparse.Namespace) -> tuple[dict, int]:
         payload["errors"] = [
             f"{item['id']}: {item.get('reason')} {item.get('message', '')}".strip()
             for item in drift
-            if item.get("reason") in _BLOCK_CONFIG_REASONS
+            if _is_config_error(item)
         ]
     code = 0
     if block_config_error:
@@ -316,29 +412,97 @@ def _write_entry(entry: docs_manifest.DocArtifact, root: Path) -> str:
     else:
         text = expected
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    # 原子写：tmp + flush + fsync + os.replace（Windows 句柄争用有界重试），
+    # 且以 newline="\n" 打开——生成物行尾恒为 LF，不随平台翻译成 CRLF。
+    _write_text_atomic(path, text)
     return entry.artifact
 
 
+def _merge_point_guard(project_root: Path) -> dict | None:
+    """``docs sync --point merge`` 的分支守卫（设计 D12 / §5.1 docs 阶段守卫）。
+
+    每份产物只允许一个同步点：merge-only 产物（现为 dependency-graph）只能由
+    合并点（默认分支）单写，避免任务分支并行抢写同一共享面。判定口径：
+
+    - 非 git / git 不可用（``get_current_branch`` 返回 ``None``）→ 放行：宿主
+      快照没有任务分支概念，纯文件写入仍安全；
+    - 默认分支不可判定（``get_default_branch`` 返回 ``None``）→ 拒绝（无证据
+      表明当前处于合并点）；
+    - 当前分支 ≠ 默认分支（含 ``task/*``）→ 拒绝；``--dry-run`` 也拒绝。
+    """
+    branch = get_current_branch(project_root)
+    if branch is None:
+        return None
+    default = get_default_branch(project_root)
+    if default is None:
+        return {
+            "reason": "merge_branch_unresolved",
+            "branch": branch,
+            "message": "无法判定默认分支：docs sync --point merge 仅在默认分支（合并点）可写",
+            "hint": "在 main/master 工作树执行，或改用 docs sync --point done",
+        }
+    if branch != default:
+        return {
+            "reason": "merge_point_requires_default_branch",
+            "branch": branch,
+            "default": default,
+            "message": (
+                "docs sync --point merge 仅允许在默认分支执行"
+                f"（当前 {branch}，默认 {default}）；任务分支只能写 done 同步点产物"
+            ),
+            "hint": "merge-only 产物在合并点由默认分支 materialize；任务分支勿写",
+        }
+    return None
+
+
 def _cmd_docs_write(args: argparse.Namespace) -> tuple[dict, int]:
-    """``docs write``：按 manifest 写回；``--changed`` 只写受影响产物。"""
+    """``docs write``：按 manifest 写回 done 同步点产物；``--changed`` 只写受影响产物。
+
+    ``sync`` 过滤：merge-only 产物不在此阶段写（单写点原则，D12），以
+    ``rejected`` 结构化列出；``--dry-run`` 只输出计划、零落盘。
+    """
     root = _project_root_from_cwd()
     entries, problems = docs_manifest.resolve_manifest()
     if problems:
         return {"ok": False, "command": "docs write", "errors": problems}, 2
     selected = _entries_for_changed(args, entries)
+    writeable = [
+        entry for entry in selected if docs_manifest.sync_point(entry) == "done"
+    ]
+    rejected = [
+        {
+            "id": entry.id,
+            "artifact": entry.artifact,
+            "sync": docs_manifest.sync_point(entry),
+            "reason": "sync_point_not_done",
+        }
+        for entry in selected
+        if docs_manifest.sync_point(entry) != "done"
+    ]
+    dry_run = bool(getattr(args, "dry_run", False))
     written: list[str] = []
     errors: list[str] = []
-    for entry in selected:
-        try:
-            written.append(_write_entry(entry, root))
-        except Exception as exc:  # noqa: BLE001 - 单产物写失败结构化返回
-            errors.append(f"{entry.id}: {type(exc).__name__}: {exc}")
+    if not dry_run:
+        for entry in writeable:
+            try:
+                written.append(_write_entry(entry, root))
+            except Exception as exc:  # noqa: BLE001 - 单产物写失败结构化返回
+                errors.append(f"{entry.id}: {type(exc).__name__}: {exc}")
+    planned = _unique([entry.artifact for entry in writeable])
+    written = _unique(written) if not dry_run else []
     payload = {
         "ok": not errors,
         "command": "docs write",
+        "dry_run": dry_run,
         "written": written,
-        "skipped": [entry.artifact for entry in entries if entry not in selected],
+        "planned": planned,
+        # 同一路径可承载多个生成块（runtime-spec = 命令表 + 阈值表）：未命中的
+        # 条目不再重复记 skipped（该路径已被 plan 写入时跳过它是块级差异，不是整条跳过）。
+        "skipped": _unique([
+            entry.artifact for entry in entries
+            if entry not in selected and entry.artifact not in set(planned)
+        ]),
+        "rejected": rejected,
     }
     if errors:
         payload["errors"] = errors
@@ -350,13 +514,30 @@ def _cmd_docs_sync(args: argparse.Namespace) -> tuple[dict, int]:
     """``docs sync --point <done|merge>``：按同步点单写产物。
 
     ``done`` 写稳定 file 产物与正文生成块；``merge`` 只写 dependency-graph
-    （波动数据不在 done 抢写）。无 deps.json 时 dependency-graph 跳过（宿主快照保持只读）。
+    （波动数据不在 done 抢写）。``--point merge`` 先过分支守卫（设计 §5.1），
+    非默认分支硬拒绝（``--dry-run`` 也拒绝）；``--dry-run`` 只输出计划。
+    无 deps.json 时 dependency-graph 跳过（宿主快照保持只读）。
     """
     root = _project_root_from_cwd()
     entries, problems = docs_manifest.resolve_manifest()
     if problems:
         return {"ok": False, "command": "docs sync", "errors": problems}, 2
     point = args.point
+    dry_run = bool(getattr(args, "dry_run", False))
+    if point == "merge":
+        guard = _merge_point_guard(root)
+        if guard is not None:
+            return {
+                "ok": False,
+                "command": "docs sync",
+                "point": point,
+                "dry_run": dry_run,
+                "written": [],
+                "planned": [],
+                "skipped": [],
+                "errors": [guard["message"]],
+                **guard,
+            }, 2
     selected = [
         entry for entry in entries if docs_manifest.sync_point(entry) == point
     ]
@@ -367,16 +548,28 @@ def _cmd_docs_sync(args: argparse.Namespace) -> tuple[dict, int]:
         if _skip_without_deps(root, entry):
             skipped.append(entry.artifact)
             continue
+        if dry_run:
+            continue
         try:
             written.append(_write_entry(entry, root))
         except Exception as exc:  # noqa: BLE001 - 单产物写失败结构化返回
             errors.append(f"{entry.id}: {type(exc).__name__}: {exc}")
+    planned = _unique([
+        entry.artifact
+        for entry in selected
+        if not _skip_without_deps(root, entry)
+    ])
     payload = {
         "ok": not errors,
         "command": "docs sync",
         "point": point,
-        "written": written,
-        "skipped": skipped,
+        "dry_run": dry_run,
+        "written": _unique(written) if not dry_run else [],
+        "planned": planned,
+        # 已写入 / 已计划的路径不重复记 skipped（同一路径可承载多个生成块）。
+        "skipped": _unique([
+            item for item in skipped if item not in set(planned)
+        ]),
     }
     if errors:
         payload["errors"] = errors
@@ -398,12 +591,19 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     check_parser = sub.add_parser(
         "check", help="逐产物比对（0 干净 / 1 漂移 / 2 配置错）"
     )
+    check_parser.add_argument(
+        "--strict", action="store_true",
+        help="任何分支都把 merge-sync 漂移硬判为失败（默认任务分支降为 pending_materialize）",
+    )
     check_parser.set_defaults(func=_cmd_docs_check)
 
     write_parser = sub.add_parser("write", help="按 manifest 写回产物")
     write_parser.add_argument(
         "--changed", nargs="*", default=[],
         help="只写受影响产物（产物自身或真源命中改动集）",
+    )
+    write_parser.add_argument(
+        "--dry-run", action="store_true", help="只输出计划，零落盘"
     )
     write_parser.set_defaults(func=_cmd_docs_write)
 
@@ -415,5 +615,9 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         choices=sorted(docs_manifest.SYNC_POINTS - {"manual"}),
         required=True,
         help="同步点（done / merge）",
+    )
+    sync_parser.add_argument(
+        "--dry-run", action="store_true",
+        help="只输出计划，零落盘（分支守卫照常生效并先于 dry-run）",
     )
     sync_parser.set_defaults(func=_cmd_docs_sync)

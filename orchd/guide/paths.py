@@ -143,6 +143,8 @@ GUIDANCE_SITUATIONS = frozenset({
     "wait_review", "optional_cancel", "done_all", "audit_merge",
     "claimed_impl", "done_submitted", "approved_completed", "cancelled",
     "changes_requested", "warning_unmapped",
+    # task-design-cli-link：设计绑定三类场景（design §7.3），与 GUIDE 词表同名。
+    "design_check", "design_review", "design_stale",
 }) | _SESSION_CONTINUITY_SITUATIONS
 
 #: 路由缓存：init_routing 填充；read_for/template_for 只读。
@@ -250,8 +252,8 @@ def init_routing(
     扫描面（输出路径写法与既有字面量逐字一致）：``<orchd>/rules/*.md`` →
     ``"rules/<name>"``；``<orchd>/shared/*.md`` → ``"shared/<name>"``；
     ``<orchd>/skill-lesson.md`` → ``"skill-lesson.md"``；
-    ``<project>templates/*.md``（project_root 缺省为 orchd 之父）→
-    ``"templates/<name>"``。
+    ``<project>/templates/*.md``（开发态）与 ``<orchd>/templates/*.md``
+    （发布态；project_root 缺省为 orchd 之父，按文件名去重）→ ``"templates/<name>"``。
 
     - ``orchd_dir`` 为 None → 空降级缓存（bootstrap 无 .orchd 形态；read_for
       全返 []，与既有空列表输出一致）。
@@ -279,7 +281,6 @@ def init_routing(
     if not rules_dir.is_dir():
         return {"situations": 0, "templates": 0}
     situations: dict[str, list[tuple[int, str]]] = {}
-    templates: list[dict[str, Any]] = []
     for base, prefix in [(rules_dir, "rules"), (orchd / "shared", "shared")]:
         if not base.is_dir():
             continue
@@ -296,14 +297,15 @@ def init_routing(
         if meta is not None:
             for situation, order in meta["guide"].items():
                 situations.setdefault(situation, []).append((order, "skill-lesson.md"))
-    tpl_dir = proj / "templates"
-    if tpl_dir.is_dir():
-        for fp in sorted(tpl_dir.glob("*.md")):
-            meta = _parse_front_matter(fp)
-            if meta is None or meta["guide_template"] is None:
-                continue
-            templates.append({"rel": f"templates/{fp.name}",
-                              **meta["guide_template"]})
+    tpl_by_name: dict[str, dict[str, Any]] = {}
+    for tpl_dir in (orchd / "templates", proj / "templates"):
+        if tpl_dir.is_dir():
+            for fp in sorted(tpl_dir.glob("*.md")):
+                meta = _parse_front_matter(fp)
+                if meta is not None and meta["guide_template"] is not None:
+                    tpl_by_name.setdefault(fp.name, meta["guide_template"])
+    templates = [{"rel": f"templates/{name}", **meta}
+                 for name, meta in tpl_by_name.items()]
     resolved = {s: [rel for _, rel in sorted(items)]
                 for s, items in situations.items()}
     _ROUTING_CACHE = {"empty": False, "dirs": key, "situations": resolved,

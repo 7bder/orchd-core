@@ -354,6 +354,41 @@ def _resolve_default_branch(project_root: Path) -> str:
     return _FALLBACK_DEFAULT_BRANCH
 
 
+def _layout_master_path(orchd_dir: Path) -> Path | None:
+    """按 ``.orchd/.layout.json`` 的 ``main_worktree`` 解析主工作树 master。
+
+    本模块按文件路径独立加载、禁止 import ``orchd.*``，故这里只做布局契约
+    的最小复刻；与 ``orchd.worktree.layout.paths.resolve_master_path_from_dir``
+    的同源性由 ``tests/test_layout_single_source.py`` 对拍。旧实现硬编码
+    ``project_root/"main"``，主工作树改名（或 ``main_worktree`` 指向别处）即失效。
+    """
+    try:
+        import json
+
+        raw = json.loads((orchd_dir / ".layout.json").read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict) or raw.get("layout") != "container":
+            return None
+        main_worktree = raw.get("main_worktree")
+        if not isinstance(main_worktree, str) or not main_worktree.strip():
+            return None
+        return Path(main_worktree.strip()) / ".orchd" / "_master.json"
+    except Exception:  # noqa: BLE001 - 观测通道永不抛错
+        return None
+
+
+def _master_candidates(project_root: Path) -> list[Path]:
+    """master 候选：canonical 主工作树（布局声明）优先，其次本地副本。"""
+    out: list[Path] = []
+    for orchd_dir in (project_root / ".orchd", project_root.parent / ".orchd"):
+        canonical = _layout_master_path(orchd_dir)
+        if canonical is not None and canonical not in out:
+            out.append(canonical)
+        local = orchd_dir / "_master.json"
+        if local not in out:
+            out.append(local)
+    return out
+
+
 def _maybe_warn_unbaked_multiline(project_root: Path) -> None:
     """多线已启用但 hook env 未烘焙时 stderr 留痕（可观测，不阻断）。
 
@@ -366,12 +401,7 @@ def _maybe_warn_unbaked_multiline(project_root: Path) -> None:
     try:
         import json
 
-        candidates = [
-            project_root / ".orchd" / "_master.json",
-            project_root / "main" / ".orchd" / "_master.json",
-            project_root.parent / ".orchd" / "_master.json",
-            project_root.parent / "main" / ".orchd" / "_master.json",
-        ]
+        candidates = _master_candidates(project_root)
         # task-pass9-ref-tx-sync-hardening（pass9 F19）：return 原在循环体内，
         # 只检查首个可解析候选；改为扫描全部候选、命中即告警一次。
         warned = False

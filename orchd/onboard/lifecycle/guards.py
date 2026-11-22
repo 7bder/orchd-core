@@ -31,15 +31,17 @@ from orchd.gitops import (
 )
 from orchd.contracts.responses import (
     COMMAND_KEY,
+    ERROR_KEY,
     HINT_KEY,
+    STATUS_KEY,
     TASK_ID_KEY,
 )
 from orchd.contracts.task_schema import (
     EXEMPT_FILES_FIELD,
     FILES_TO_EDIT_FIELD,
+    KIND_FIELD,
     SURFACE_REFRESH_FIELD,
 )
-
 
 def _guard_cross_worktree_dirty(
     project_root: Path | None,
@@ -90,7 +92,6 @@ def _guard_cross_worktree_dirty(
             }],
         )
 
-
 def _guard_declared_diff(
     project_root: Path | None,
     task_id: str,
@@ -109,21 +110,14 @@ def _guard_declared_diff(
         from orchd.nogit import git_available as _git_avail
 
         if not _git_avail(Path(project_root)):
-            # 单目录无 git（task-nogit-single-dir-pivot）：done 期不做声明完整性
-            # 校验，与 flat / 非任务 worktree 同口径（NotApplicable 降级留痕）。
-            # 理由：单目录没有隔离工作区，done 期无法区分“尚未实现”与辅助流程
-            # （如 --changes-file / --comments-file 这类声明文件未落盘的合法调用，
-            # AC4 要求按原写法通过）；声明完整性仅由 review 期诊断兜底。done 期
-            # 的无 git 有效门禁是 out-of-scope 与 residual（主目录快照口径，AC3）。
+            # 单目录无 git：done 期不做声明完整性校验（与 flat 同口径降级留痕）；
+            # 无 git 的有效门禁是 out-of-scope 与 residual。
             raise NotApplicableError(
                 "单目录无 git：声明文件分支 diff 门禁不适用（本次未生效，声明完整性"
                 "仅由 review 期诊断兜底，与 flat 口径一致）"
             )
-        # task-flat-guard-parity：独立任务 worktree 走既有口径；flat / 降级下
-        # 当前即任务分支时走等价口径（与独立任务 worktree 同语义，见
-        # worktree.is_current_task_branch）；其余（main 上等）保持跳过留痕。
-        # 判定顺序保留 is_task_worktree 在先：既有测试打该缝线，且容器语义不变
-        # （is_task_worktree 为本模块顶层导入，与 diagnose 内同源）。
+        # task-flat-guard-parity：独立任务 worktree 走既有口径；flat / 降级下当前
+        # 即任务分支时走等价口径；其余（main 上等）保持跳过留痕。
         from orchd.worktree import (
             diagnose_missing_branch_files,
             is_current_task_branch,
@@ -229,7 +223,6 @@ def _guard_declared_diff(
         }],
     )
 
-
 def _guard_zero_residual(
     project_root: Path | None,
     task_id: str,
@@ -307,6 +300,83 @@ def _guard_zero_residual(
         }],
     )
 
+def _landed_paths(project_root: Path | str, task_id: str) -> set[str] | None:
+    """本任务分支相对基线已落地的改动路径（反斜杠归一 + casefold）。
+
+    不可判定（无 git、探测故障）→ ``None``，调用方保持原判（fail-closed）。
+    """
+    try:
+        from orchd.gitops.repo import for_project
+
+        return {
+            str(p).replace("\\", "/").casefold()
+            for p in for_project(project_root).changed_paths(task_id)
+        }
+    except Exception:  # noqa: BLE001 - 落地事实不可判定
+        return None
+
+
+def snapshot_blocked_declared(
+    project_root: Path | None,
+    task_def: dict[str, Any],
+    task_id: str,
+    declared: list[str],
+    *,
+    include_exempt: bool = True,
+) -> list[str]:
+    """声明中命中快照/serial 面禁写路径、且尚未由本任务受管 commit 落地的路径。
+
+    task-snapshot-write-guard 判据收敛：E020 提交层对允许面放行，受管 commit 落地后
+    done 层若无条件拒，serial 面就永远无法完成「提交 → done」闭环（例如
+    ``.orchd/shared/conventions.md``：commit 成功而 done 必 E010）。故此处只在路径
+    **未落地**时报 E010；写权限不放松——真正越界仍由 E020 与 merge 点单写
+    （``deps sync`` / ``docs write``）把关。
+
+    允许面 = files_to_edit ∪ surface_refresh；exempt_files 不免面（快照/serial 面
+    照拦），其语义只是「测试等连带文件不受 E020 越界限制」——exempt_files 命中
+    快照面无条件阻断，历史落地不例外。
+
+    docs done 产物豁免（task-docs-engine-managed-landing）：``docs_manifest.
+    done_sync_document_paths`` 的路径由 done 链内 ``docs write --changed``（引擎
+    自生成）落盘，受管身份等同 fragments/generated——不再按快照/serial 面拒绝
+    声明（消除「E039 要求声明 → E010 拒绝声明」死锁）；写内容仍由 docs 门禁
+    （E039 重生成比对）与 E020 声明域把关，非 docs manifest 的 serial 面
+    （如 ``.orchd/SKILL.md``）照拦不变。
+    """
+    if not project_root:
+        return []
+    from orchd.surfaces import is_snapshot_blocked, snapshot_blocked_paths
+
+    blocked = snapshot_blocked_paths(project_root)
+    managed = _docs_done_managed_paths()
+    hits = sorted({
+        str(p) for p in declared
+        if is_snapshot_blocked(p, blocked)
+        and p.replace("\\", "/").casefold() not in managed
+    })
+    if not hits:
+        return []
+    exempt_hits = {
+        str(p) for p in (task_def.get(EXEMPT_FILES_FIELD) or [])
+        if is_snapshot_blocked(str(p), blocked)
+        and p.replace("\\", "/").casefold() not in managed
+    } if include_exempt else set()
+    landed = _landed_paths(project_root, task_id)
+    if landed is None:  # 无法判定落地事实 → 保持原判（fail-closed）
+        return hits
+    unlanded = [p for p in hits if p.replace("\\", "/").casefold() not in landed]
+    return sorted(set(unlanded) | exempt_hits)
+
+
+def _docs_done_managed_paths() -> frozenset[str]:
+    """docs done 产物受管路径（小写归一）；真源不可用时空集（fail-closed 旧判据）。"""
+    try:
+        from orchd.docs_manifest import done_sync_document_paths
+    except Exception:  # noqa: BLE001 - 降级留痕由调用方既有 degraded 通道承载
+        return frozenset()
+    return frozenset(p.replace("\\", "/").casefold()
+                     for p in done_sync_document_paths())
+
 
 def _guard_out_of_scope(
     project_root: Path | None,
@@ -314,8 +384,13 @@ def _guard_out_of_scope(
     task_id: str,
     degraded_guards: list[dict[str, Any]],
     extra_changed: set[str] | list[str] | None = None,
+    window_unknown: bool = False,
 ) -> None:
     """越界改动检测（红线 #3 引擎兜底，task-concurrency-hardening）。
+
+    ``window_unknown=True`` 表示本次 done 提交窗口不可判定（git 探测失败）：此时
+    不做「历史落地面放行」，snapshot/serial 面越界一律照拦——多拦不少拦、
+    fail-closed；调用方须同时写 degraded 留痕。
 
     对任务分支相对 main 的「实际改动文件」与 files_to_edit ∪ exempt_files 显式
     比照；detected 越界 → 抛 E010。仅"环境不适用"允许降级且必须留痕，校验故障
@@ -329,17 +404,60 @@ def _guard_out_of_scope(
     """
     if not project_root:
         return
+    # task-snapshot-write-guard：声明命中快照/serial/证据面禁写路径且未落地 →
+    # 结构化拒绝（done 层沿用 E010 + 语义标签）；名单与 pre-commit、
+    # done 自动提交同源，落地判据见 ``snapshot_blocked_declared``。
+    declared = [str(p) for p in (*task_def.get(FILES_TO_EDIT_FIELD, []),
+                                 *task_def.get(EXEMPT_FILES_FIELD, []))
+                if isinstance(p, str)]
+    blocked = snapshot_blocked_declared(project_root, task_def, task_id, declared)
+    if blocked:
+        raise OrchdError(ErrorCode.E010, "file_conflict: 任务写集声明了任务分支禁写路径",
+                         [{TASK_ID_KEY: task_id, "semantic_label": "snapshot_path_blocked",
+                           "blocked_paths": blocked,
+                           HINT_KEY: "快照面只在 merge 点 materialize 单写：改写为增量 "
+                           f"（.orchd/shared/deps.d/{task_id}.json / .orchd/shared/"
+                           f"census.d/{task_id}.json）；serial 面用 depends_on 串行；"
+                           "快照刷新走 surface_refresh 声明；证据文件只允许 release 点写"}])
     allowed: set[str] = set(task_def.get(FILES_TO_EDIT_FIELD, []))
-    allowed |= set(task_def.get(EXEMPT_FILES_FIELD, []))
+    # 允许面 = files_to_edit ∪ surface_refresh；exempt_files 不免面（快照/serial
+    # 面照拦），其语义只是「测试等连带文件不受 E020 越界限制」。
+    from orchd.surfaces import (
+        filter_engine_managed_artifacts,
+        is_snapshot_blocked,
+        snapshot_blocked_paths,
+        task_engine_writes,
+    )
+
+    _blocked_names = snapshot_blocked_paths(project_root)
+    _docs_done = _docs_done_managed_paths()
+    allowed |= {
+        str(p) for p in (task_def.get(EXEMPT_FILES_FIELD, []) or [])
+        if isinstance(p, str)
+        and (not is_snapshot_blocked(p, _blocked_names)
+             or p.replace("\\", "/").casefold() in _docs_done)
+    }
     # task-surface-refresh-channel：generated 面受控刷新路径不属于写集声明，
     # 但 done 会代任务提交它，故越界守卫须允许（申报矩阵已在 amend 期校验）。
-    allowed |= {
+    refresh_paths = {
         str(item.get("path"))
         for item in (task_def.get(SURFACE_REFRESH_FIELD) or [])
         if isinstance(item, dict) and item.get("path")
     }
+    allowed |= refresh_paths
     # 固定资产豁免（对齐 L3 hook 的 amend 自动提交豁免）
     allowed |= {".orchd/_master.json", ".orchd/IDEAS.md"}
+    # 引擎物化主产物只允许 merge 点 materialize 写；agent 主体即使声明也不放行
+    # （增量目录仍可写）。写集单一真源 = engine_managed_writes。
+    # surface_refresh 是**受控**例外（amend 期已校验申报矩阵）：刷新目标本就是
+    # 物化主产物，一旦被剔除，放行就只能靠 snapshot 面历史豁免（D8 后 blocked
+    # 不再含 generator 路径，豁免链断裂）——故按申报原值保留。
+    allowed = set(filter_engine_managed_artifacts(
+        allowed - refresh_paths, project_root)) | refresh_paths
+    # task-gate-delta-selfconsistent：本任务精确增量（deps.d/<task>.json、
+    # census.d/<task>.json）与 docs done 产物由 done 自动提交，越界守卫须同源放行；
+    # 不放行 delta 目录前缀，他任务增量仍在 out_of_scope 内。
+    allowed |= {str(p) for p in task_engine_writes(project_root, task_id)}
     # task-feedback-session-runtime-gate：引擎自己的 session runtime 不是任务
     # 内容。flat / no-git 布局下它落在 <store>/sessions/，若项目的 .gitignore
     # 未覆盖 .orchd/*（测试临时工程常见），会被越界守卫误判；按 store 相对
@@ -360,12 +478,8 @@ def _guard_out_of_scope(
             raise RuntimeError(
                 f"git 探测故障（{state.get('reason')}）：越界改动检测无法执行"
             )
-        # 变更检测**单一真源**（task-nogit-changedet-core / A0a + task-repo-backend-port / b1）：
-        # 经 RepositoryBackend 端口分发（git→GitBackend≡_git_diff_names，
-        # 无 git→SnapshotBackend≡快照差分），D/R 口径一致（kernel-contract INV-1）；
-        # 无 git 模式不再整体降级为 NotApplicable（红线 #3 不因环境退化，INV-2）。
-        # 基线缺失判定与单目录可见性策略保留在调用方（端口只算差分，不管策略）：
-        # 前者是降级留痕依据，后者是 git“未提交不可见”的等价口径。
+        # 变更检测单一真源：经 RepositoryBackend 端口分发（git / 快照差分），D/R
+        # 口径一致；无 git 不整体降级（红线 #3 不因环境退化），基线策略留在调用方。
         if state_name == "unavailable":
             from orchd.gitops.repo import SnapshotBackend
             from orchd.nogit import read_manifest, snapshot_dir
@@ -413,10 +527,44 @@ def _guard_out_of_scope(
         allowed_list = list(allowed)
         # task-engine-defect-fix-unified-u4：preflight 的「待提交改动」并入实际改动
         # 视图（提交前分支 diff 不含它们），空则保持既有口径零回归。
+        window: set[str] = set()
         if extra_changed:
+            window = {
+                str(p).replace("\\", "/").casefold() for p in extra_changed if p
+            }
             extra = {str(p).replace("\\", "/") for p in extra_changed if p}
             actual_modified = sorted(set(actual_modified) | extra)
-        return [f for f in actual_modified if not any(_is_path_covered(a, f) for a in allowed_list)]
+        out = [
+            f for f in actual_modified
+            if not any(_is_path_covered(a, f) for a in allowed_list)
+        ]
+        # task-snapshot-write-guard 收敛（与 snapshot_blocked_declared 同源）：
+        # 越界守卫只拦「本次 done 提交窗口新增的越界」，不追溯历史落地面——历史快照/
+        # serial 面改动已由受管 commit（E020 声明内放行）与 merge 点 materialize 双重
+        # 把关；窗口内（extra_changed）路径仍照拦，写权限不放松。
+        from orchd.surfaces import (
+            engine_managed_writes,
+            is_engine_managed_artifact,
+            is_snapshot_blocked,
+            snapshot_blocked_paths,
+        )
+
+        if window_unknown:
+            # 窗口不可判定：不做历史落地面放行，全部 snapshot/serial 越界照拦。
+            return out
+        face = snapshot_blocked_paths(project_root)
+        writes = engine_managed_writes(project_root)
+        # 只豁免**引擎自己物化**的历史落地面改动（deps/census 主产物、docs done
+        # 产物）；serial 约定面（``.orchd/SKILL.md`` 等）不在引擎写集内，历史提交
+        # 同样 E010——done 是红线 #3 的兜底，不能因“提交早于本次窗口”就放过。
+        return [
+            f for f in out
+            if not (
+                is_snapshot_blocked(f, face)
+                and is_engine_managed_artifact(f, writes)
+                and f.replace("\\", "/").casefold() not in window
+            )
+        ]
 
     out_of_scope = run_guard(
         _out_of_scope_guard,
@@ -507,7 +655,6 @@ def _guard_out_of_scope(
         }],
     )
 
-
 def _auto_register_concession(
     project_root: Path | None,
     task_id: str,
@@ -576,7 +723,6 @@ def _auto_register_concession(
     except Exception:
         # best-effort：登记失败不影响 done（护栏已由高风险 E010 独立保证）
         return
-
 
 def _surface_landing_hint(
     project_root: Path,
@@ -657,6 +803,27 @@ def _surface_landing_hint(
     )
     return hint, path
 
+def _prevalidate_task_fragments(project_root: Path, task_id: str) -> tuple[str, ...]:
+    """done 前置：本任务已存在的片段先跑 ``validate_fragment``（D5-1 片段单入口）。
+
+    引擎渲染通道本来就在 ``write_fragment`` 里校验，但 agent **手写**的
+    ``changelog.d/<task>.<category>.md`` 此前没有任何校验：超长/缺前缀/多行会被
+    扫描器记为 invalid → ``recorded=False`` → done 只抛 E039「将不在册」，真实原因
+    被吞。这里在任何「是否在册」判定之前先逐行校验本任务片段，失败按既有 E007
+    抛出并带 ``path`` / ``line`` / ``reason``（E039 判据本身不改）。
+    """
+    from orchd import surfaces
+
+    try:
+        specs = surfaces.load_surfaces(project_root)
+    except (OrchdError, OSError):
+        # 注册表不可读本身由其它门禁报错；此处只做片段预校验，不吞真实编程错误。
+        return ()
+    checked: list[str] = []
+    for spec in specs.values():
+        checked.extend(surfaces.validate_task_fragments(project_root, spec, task_id))
+    return tuple(checked)
+
 
 def _guard_landing_precheck(
     project_root: Path | None,
@@ -675,9 +842,13 @@ def _guard_landing_precheck(
 
     走 E039 通道 + ``details.rule="landing_precheck"`` 分流（drift_closure /
     subpackage_entry 的既有先例：不新增错误码）。
+
+    D5-1：在判「是否在册」之前先校验本任务片段（``_prevalidate_task_fragments``），
+    手写片段的超长/缺前缀/多行因此报 E007 + 行号与真实原因，而不是退化成 E039。
     """
     if project_root is None:
         return
+    _prevalidate_task_fragments(Path(project_root), task_id)
     from orchd.report.audit import _changelog_landing_gaps
 
     gaps = _changelog_landing_gaps(project_root, incoming_task_id=task_id)
@@ -697,7 +868,6 @@ def _guard_landing_precheck(
             HINT_KEY: hint,
         }],
     )
-
 
 def _git_baseline_measurable(project_root: Path, task_id: str) -> bool:
     """git 后端改动集前提：两 ref 可解析且 diff 基线可计算（三态探测，fail-closed）。
@@ -727,7 +897,6 @@ def _git_baseline_measurable(project_root: Path, task_id: str) -> bool:
     except Exception:  # noqa: BLE001 - 探测故障/超时 ⇒ 不可测
         return False
     return merge_base.returncode == 0
-
 
 def _docs_changed_paths(project_root: Path, task_id: str) -> tuple[list[str], bool]:
     """本任务改动集（分支 diff ∪ 工作树未提交/暂存改动），返回 ``(paths, measurable)``。
@@ -760,7 +929,6 @@ def _docs_changed_paths(project_root: Path, task_id: str) -> tuple[list[str], bo
             pass
     normalized = [str(path).replace("\\", "/").strip().removeprefix("./") for path in changed]
     return list(dict.fromkeys(path for path in normalized if path)), measurable
-
 
 def _guard_docs_declarations(
     project_root: Path | None,
@@ -918,3 +1086,72 @@ def _guard_docs_declarations(
                 },
                 hint="该产物无内容变化；移除 files_to_edit 中的幽灵声明可减少无谓 diff",
             )
+
+
+# 发布前扫描面（design-binding-design §8.5）：触达发布面的收口卡在 done 前对全仓
+# active L2/L3 实现卡做设计绑定体检——approved / 无 stale / 无未关闭 exception /
+# 无 superseded 引用。判据集中在 ``orchd.design.check.gate_release``，本处只做
+# 档位分派与留痕（与 _guard_landing_precheck 同形态）。
+_RELEASE_SURFACE_FILES = frozenset({"CHANGELOG.md", "VERSION"})
+_RELEASE_SURFACE_PREFIXES = ("release/", "changelog.d/")
+
+
+def _is_release_surface(files_to_edit: list[str]) -> bool:
+    """任务是否触达发布面（release/、changelog.d/、CHANGELOG.md、VERSION）。"""
+    for path in files_to_edit or []:
+        normalized = str(path).replace("\\", "/")
+        if normalized in _RELEASE_SURFACE_FILES:
+            return True
+        if normalized.startswith(_RELEASE_SURFACE_PREFIXES):
+            return True
+    return False
+
+
+def _guard_design_release_scan(
+    project_root: Path,
+    task_def: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    degraded_guards: list[dict[str, Any]],
+) -> None:
+    """done 收口前的设计绑定体检（design §8.5）：只体检本卡；未开工卡的 register/
+    claim 责任由 amend 注册硬门与 claim 门禁承担，不阻断当前卡收口。"""
+    from orchd.design import check as design_check
+    from orchd.design.policy import PolicyError, load_policy
+
+    orchd_dir = Path(project_root) / ".orchd"
+    try:
+        policy = load_policy(orchd_dir)
+    except PolicyError as exc:
+        degraded_guards.append({
+            "guard": "design_release",
+            "code": ErrorCode.E030.name,
+            "severity": "warning",
+            STATUS_KEY: "not_applicable",
+            "reason": str(exc)[:300],
+            ERROR_KEY: str(exc),
+            HINT_KEY: "宿主 .orchd/shared/design.json 不合法：运行 "
+                    "python .orchd/__main__.py design check --host 修正",
+        })
+        return
+    level = design_check.gate_level(policy, "release")
+    if level == "off":
+        return
+    scope = [task_def] + [t for t in tasks if t.get(KIND_FIELD) == "design"]
+    issues = design_check.gate_release(
+        scope,
+        design_check.design_documents(project_root, [task_def], policy),
+        policy)
+    if not issues:
+        return
+    if level == "warn":
+        degraded_guards.append({
+            "guard": "design_release",
+            "code": ErrorCode.E030.name,
+            "severity": "warning",
+            STATUS_KEY: "not_applicable",
+            "reason": "发布前设计绑定告警（enforce=warn）",
+            "issues": [issue.as_dict() for issue in issues],
+            HINT_KEY: "发布前设计绑定告警（enforce=warn）：按 rules/design.md 补齐后发布",
+        })
+        return
+    design_check.raise_gate_issues(issues)

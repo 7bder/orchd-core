@@ -1,13 +1,7 @@
 """E007 原因分档恢复文案（task-engine-defect-fix-unified-u8）。
 
-E007 是状态/参数族大码：注册缺字段、stale_base、状态不合法三类共用「任务状态不合法」
-模板会把 agent 导向错误动作（例如注册缺字段时去查状态机）。本域只放数据与纯文案构造
-（无 IO、无 raise）；``errors.attach_error_guidance`` 在渲染处按 ``details.reason`` 消费。
-
-独立成域的预算理由：errors.py 的棘轮（tests/test_guide_pkg.py）只紧不松，分流文案若就地
-增行会越界；本域上限后登记为 120 行。read 以**元组**形态登记在分档数据里，由 errors.py
-的渲染处消费后重算 rules 摘要（手写 ``{"read": [...]}`` 字面量会被
-test_guide_routing_meta 门禁拒绝，故此处不出现 dict 字面量）。
+本域只放数据与纯文案构造（无 IO、无 raise），由 ``errors.attach_error_guidance`` 按
+``details.reason`` 消费；上限 120 行；read 以元组登记（手写 dict 会被门禁拒绝）。
 """
 
 from __future__ import annotations
@@ -22,25 +16,44 @@ E007_REASON_GUIDANCE: dict[str, dict[str, Any]] = {
     "register_proposal_missing_fields": {
         "recovery": (
             "注册提案缺 schema 必填字段（details.missing）：按 schema/_master.schema.json "
-            "的 tasks[].required 补齐后重试 amend --register——带 default 的字段由注册"
-            "自动补齐，无需手填"
+            "的 tasks[].required 补齐后重试——新任务默认走 amend --from-intent "
+            "<intent.json>，遗留完整提案才走 --register；带 default 的字段由注册自动补齐"
         ),
-        "command": f"{_ENTRY_CMD} amend --register <proposal.json>",
-        "exit_type": "exec-command",
-        "read": ("rules/intake.md",),
+        "command": f"{_ENTRY_CMD} amend --from-intent <intent.json>",
+        "exit_type": "exec-command", "read": ("rules/intake.md",),
+    },
+    "register_proposal_dup_id": {
+        "recovery": (
+            "同 id 任务已存在（draft check 场景先换 name/显式 id）；确需改既有卡时用 "
+            "amend --task <task-id> 并携带至少一个补丁字段（如 --files-to-edit <file>），"
+            "否则让同 id 定义与既有任务一致后重放"
+        ),
+        "command": f"{_ENTRY_CMD} status <task-id>",
+        "exit_type": "manual-action", "read": ("rules/intake.md",),
+    },
+    "apply_requires_from_intent": {
+        "recovery": (
+            "注册默认路径是 amend --from-intent <intent.json> --apply（--register 为遗留"
+            "兜底通道）；--apply 只与该路径同用，--register 与 --task 补丁路径均恒写盘——"
+            "补 --from-intent 即保留 --apply，否则去掉 --apply 后重试（--task <task-id> "
+            "时保留 --task 及其补丁字段）"
+        ),
+        "command": f"{_ENTRY_CMD} amend --from-intent <intent.json> --apply",
+        "exit_type": "exec-command", "read": ("rules/intake.md",),
+    },
+    "from_intent_blocked": {
+        "recovery": (
+            "intent 编译诊断含 block 项（details.codes）：按 diagnostics 修复后重跑同一"
+            "命令，保留 --apply 才会写盘；去掉 --apply 仅预览（零写入）"
+        ),
+        "command": f"{_ENTRY_CMD} amend --from-intent <intent.json> --apply",
+        "exit_type": "exec-command", "read": ("rules/intake.md",),
     },
 }
 
 
 def stale_base_recovery(detail: dict[str, Any]) -> str:
-    """stale_base 按站点分流：CAS 冲突可直接重试；head-drift 须先同步 main 再重试。
-
-    两个 raise 站点语义不同（task-concurrent-amend-lost-update）：
-    ``orchd/split/amend_admission.py``（CAS，details 带 expected_head/head_now）拒绝时
-    未写任何内容，重试即重新读 base 重放；``orchd/split/amend.py``（head-drift，
-    details 带 base_sha/head_sha）说明本地 main 落后于并行推进，直接重试会再次撞同一
-    漂移。故按 detail 字段分流两种动作，而不是一句「状态不合法」。
-    """
+    """stale_base 按站点分流：CAS 冲突直接重试；head-drift 须先同步 main。"""
     if detail.get("expected_head") is not None or detail.get("head_now") is not None:
         return (
             "stale_base(CAS)：主工作树已被并行推进，本次未写入任何内容——直接重试原命令"
@@ -74,32 +87,27 @@ def e007_guidance_override(detail: Any) -> dict[str, Any] | None:
     if not isinstance(detail, dict):
         return None
     reason = detail.get("reason")
-    if isinstance(reason, str) and reason in E007_REASON_GUIDANCE:
-        entry = E007_REASON_GUIDANCE[reason]
-        return {
-            "recovery": entry["recovery"],
-            "hint": entry["recovery"],
-            "command": entry["command"],
-            "exit_type": entry["exit_type"],
-            "read": entry["read"],
-        }
+    entry = E007_REASON_GUIDANCE.get(reason) if isinstance(reason, str) else None
+    if entry is not None:
+        return {**entry, "hint": entry["recovery"]}
     if reason == "stale_base":
-        text: str | None = stale_base_recovery(detail)
-        return {
-            "recovery": text,
-            "hint": text,
-            "command": f"{_ENTRY_CMD} status",
-            "exit_type": "manual-action",
-            "read": ("rules/git.md",),
-        }
-    if reason in (None, "invalid_usage"):
+        text, read = stale_base_recovery(detail), ("rules/git.md",)
+    elif reason == "invalid_state" or reason in (None, "invalid_usage"):
         text = state_invalid_recovery(detail)
         if text is None:
-            return None
-        return {
-            "recovery": text,
-            "hint": text,
-            "command": f"{_ENTRY_CMD} status",
-            "exit_type": "manual-action",
-        }
-    return None
+            if reason != "invalid_state":
+                return None
+            # 状态机外的非法态（如 init 遇到非空账本）：detail 只有 message 时也要把
+            # 具体原因带进 stderr，否则通用文案「按 details 的 reason 定位」外泄成空话。
+            text = (
+                f"任务状态不合法（invalid_state）：{detail.get('message') or '状态不合法'}；"
+                "用 status 查当前状态后重试"
+            )
+        read = ("rules/session.md",) if reason == "invalid_state" else ()
+    else:
+        return None
+    out: dict[str, Any] = {
+        "recovery": text, "hint": text, "command": f"{_ENTRY_CMD} status",
+        "exit_type": "manual-action",
+    }
+    return {**out, "read": read} if read else out

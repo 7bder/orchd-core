@@ -22,8 +22,39 @@ EVENT_REVIEW_READY = "REVIEW_READY"
 EVENT_REVIEW_CLAIMED = "REVIEW_CLAIMED"
 EVENT_REVIEW_SUBMITTED = "REVIEW_SUBMITTED"
 EVENT_FORCE_STATUS = "FORCE_STATUS"
+# task-control-plane-compensate：力控纠正事件——把某条 FORCE_STATUS 的状态改写
+# 纠正回其前一状态（留痕但不删除力控事件，审计可追溯）。RETRACT 仍不能直接撤回
+# FORCE_STATUS（见 control.retract），纠正只能走本事件。
+EVENT_FORCE_STATUS_CORRECTION = "FORCE_STATUS_CORRECTION"
 EVENT_RETRACT = "RETRACT"
 EVENT_AMEND = "AMEND"
+# task-rework-transaction：审查驳回后的返工事务。与 REVIEW_SUBMITTED 的
+# CHANGES_REQUESTED 不同，本事件同时开放「声明修改窗口」并记录审查锚点；
+# 它不会重置 attempt_count（返工不是人工复活）。
+EVENT_DECLARATION_REWORK = "DECLARATION_REWORK"
+#: retract --task 可定位的任务级事件类型（task-design-amend-single-source AC3
+#: 单一真源：argparse choices 与错误 details 的 allowed_event_types 同源）。
+RETRACTABLE_TASK_EVENT_TYPES = (
+    EVENT_CLAIMED,
+    EVENT_DONE,
+    EVENT_REVIEW_CLAIMED,
+    EVENT_REVIEW_SUBMITTED,
+    EVENT_REVIEW_READY,
+    EVENT_AMEND,
+)
+
+# task-waiver-ledger：放宽动作审批账（force-raise / verify 预算扩展等）。
+# WAIVER_GRANTED / WAIVER_REVOKED 为系统级事件（task_id 留空，replay 跳过），
+# 只留痕于账本、不驱动任何任务状态机，由 orchd/policy/waivers.py 派生出有效账。
+
+
+EVENT_WAIVER_GRANTED = "WAIVER_GRANTED"
+EVENT_WAIVER_REVOKED = "WAIVER_REVOKED"
+
+# task-scope-failure-taxonomy AC5（D2）：``done --allow-degraded=<guard>`` 越过
+# failed 门禁的审计事件。**非状态事件**：不驱动任何任务状态机（replay 不据此
+# 改状态），只留痕「哪一次 done、越过了哪个门禁、原失败原因是什么」。
+EVENT_DEGRADED_OVERRIDE = "DEGRADED_OVERRIDE"
 
 # T1：任务状态名（六态）的**唯一字面量来源**。生产消费方一律引用这些常量；
 # 下方 TASK_STATUSES / TERMINAL_STATUSES / FORCE_TARGET_STATUSES 均由此派生，
@@ -48,6 +79,12 @@ BASE_OPTIONAL = frozenset({
     # session_id：会话身份引入后的事件才携带；史前事件缺失属合法 v1 形态
     #（2026-09 全账本扫描实证：除 session_id 外无其他缺口）。
     "session_id",
+    # 复合身份 provenance（task-identity-composite-derive，design §3.2）：
+    # 只在 CLAIMED / DONE / REVIEW_* 事件追加；缺失即旧事件，读取侧按
+    # workspace 解释、legacy_token_fingerprint 缺失回退 agent_id。
+    "identity_source",
+    "identity_scope",
+    "legacy_token_fingerprint",
 })
 
 CONTRACTS: dict[str, dict[str, Any]] = {
@@ -80,7 +117,7 @@ CONTRACTS: dict[str, dict[str, Any]] = {
         "required": frozenset({"verdict"}),
         "optional": frozenset({
             "review_type", "is_self_review", "merge_warning",
-            "comments", "rework_scope", "merge_pending",
+            "comments", "rework_scope", "merge_pending", "review_points",
         }),
     },
     EVENT_FORCE_STATUS: {
@@ -88,8 +125,17 @@ CONTRACTS: dict[str, dict[str, Any]] = {
         "required": frozenset(),
         "optional": frozenset({
             "target_status", "reason", "assignee", "evidence_sha",
-            "test_data",
+            "test_data", "superseded_by",
+            # task-control-plane-compensate：控制面事务化——previous_state 供
+            # FORCE_STATUS_CORRECTION 精确还原；cascade_event_ids 记录同锁内级联
+            # 撤回的 open CLAIMED / REVIEW_CLAIMED 事件（审计可断言）。
+            "previous_state", "cascade_event_ids",
         }),
+    },
+    EVENT_FORCE_STATUS_CORRECTION: {
+        "version": 1,
+        "required": frozenset({"correction_of", "reason"}),
+        "optional": frozenset({"previous_status", "restored_state"}),
     },
     EVENT_RETRACT: {
         "version": 1,
@@ -100,6 +146,41 @@ CONTRACTS: dict[str, dict[str, Any]] = {
         "version": 1,
         "required": frozenset(),
         "optional": frozenset({"reason", "fields", "rationale", "hint"}),
+    },
+    EVENT_DECLARATION_REWORK: {
+        "version": 1,
+        "required": frozenset({"target_status"}),
+        "optional": frozenset({
+            "previous_status", "reason", "review_anchor", "review_points",
+            "declarations", "operator_fingerprint", "implementer_agent_id",
+            "implementer_session_id", "attempt_count", "review_type",
+            "verdict", "comments",
+        }),
+    },
+    # task-waiver-ledger：放宽审批账。所有字段放 optional 以兼容未来新增 kind，
+    # 但 grant 的语义必需项（kind/target/old/new/reason/approver）由
+    # orchd/policy/waivers.py 的 grant() 在事件构造前校验。
+    EVENT_WAIVER_GRANTED: {
+        "version": 1,
+        "required": frozenset({"waiver_id", "kind"}),
+        "optional": frozenset({
+            "target", "old", "new", "reason", "approver",
+            "expires_at", "evidence",
+        }),
+    },
+    EVENT_WAIVER_REVOKED: {
+        "version": 1,
+        "required": frozenset({"waiver_id"}),
+        "optional": frozenset({"reason"}),
+    },
+    # D2 / AC5：越权放行审计（非状态事件；task_id 有值但不驱动状态跃迁）。
+    EVENT_DEGRADED_OVERRIDE: {
+        "version": 1,
+        "required": frozenset({"guard"}),
+        "optional": frozenset({
+            "guard_status", "reason", "error", "context", "command",
+            "allowed_by", "evidence",
+        }),
     },
 }
 
@@ -162,12 +243,40 @@ TRANSITION_TABLE: dict[str, dict[str, Any]] = {
         "target": None,
         "gated": False,
     },
+    EVENT_FORCE_STATUS_CORRECTION: {
+        "allowed_from": frozenset(),
+        "target": None,
+        "gated": False,
+    },
     EVENT_RETRACT: {
         "allowed_from": frozenset(),
         "target": None,
         "gated": False,
     },
     EVENT_AMEND: {
+        "allowed_from": frozenset(),
+        "target": None,
+        "gated": False,
+    },
+    EVENT_DECLARATION_REWORK: {
+        # 同一事务内可先落 REVIEW_SUBMITTED(CHANGES_REQUESTED)（已回 pending），
+        # 再落本事件；rework_transaction 仍只接受事务起点为 in_review。
+        "allowed_from": frozenset({STATUS_IN_REVIEW, STATUS_PENDING}),
+        "target": STATUS_PENDING,
+        "gated": True,
+    },
+    EVENT_WAIVER_GRANTED: {
+        "allowed_from": frozenset(),
+        "target": None,
+        "gated": False,
+    },
+    EVENT_WAIVER_REVOKED: {
+        "allowed_from": frozenset(),
+        "target": None,
+        "gated": False,
+    },
+    # D2 / AC5：越权放行只是审计留痕（不推进状态），故 ungated / target=None。
+    EVENT_DEGRADED_OVERRIDE: {
         "allowed_from": frozenset(),
         "target": None,
         "gated": False,
@@ -203,6 +312,11 @@ TASK_STATUSES = frozenset({
 # （amend 对终态拒绝；``--revise-terminal`` 仅放行纯文本字段）。
 TERMINAL_STATUSES = frozenset({STATUS_COMPLETED, STATUS_CANCELLED})
 
+# ``status --wait`` 单次调用的默认等待上限（秒）。取值覆盖一次常态审查轮次
+# （2–4 分钟），同时低于宿主默认工具超时；显式 ``--timeout`` 可覆盖。
+# CLI 默认值与引导文案共用本常量，避免「文档说 180、代码等 120」的双口径。
+STATUS_WAIT_TIMEOUT_S = 180.0
+
 # 人工 force-status 的合法目标（``onboard.control._FORCE_TARGETS`` 白名单）——
 # TASK_STATUSES 的真子集：done / in_review 由正常事件流（DONE / REVIEW_READY）
 # 驱动，不开放给人工强制跳转。
@@ -221,8 +335,17 @@ FORCE_TARGET_STATUSES = frozenset({
 
 
 def validate_event(event: dict[str, Any]) -> list[str]:
-    """fail-closed 契约校验：返回违规描述列表，空即通过。"""
+    """fail-closed 契约校验：返回违规描述列表，空即通过。
+
+    字段类型判据委托 :mod:`orchd.contracts.event_schema`（D2 单表真源）；
+    本函数只额外补事件类型契约的 required 字段检查。
+    """
+    from orchd.contracts.event_schema import field_problem
+
     errors: list[str] = []
+    schema_problem = field_problem(event)
+    if schema_problem is not None:
+        errors.append(schema_problem)
     etype = event.get("type")
     contract = CONTRACTS.get(etype) if isinstance(etype, str) else None
     if contract is None:

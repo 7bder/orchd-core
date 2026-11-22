@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "description": "orchd 分发 planned 集合唯一真源（设计 agent-efficiency-redesign-20261110 §4.1 单一真源落点）。release/install.py 只按本文件组装；其 RESOURCE_DIRS/RESOURCE_FILES/GENERATED_DOC_FILES 等常量已降级为 deprecated fallback，由 tests/contract/test_release_self_contained.py 锁定与本文件一致。新增分发文件一律改本文件，勿改常量。",
+  "resource_dirs": [
+    {
+      "src": "schema",
+      "dst": "schema"
+    },
+    {
+      "src": "templates",
+      "dst": "templates"
+    },
+    {
+      "src": "skill/rules",
+      "dst": "rules"
+    }
+  ],
+  "resource_files": [
+    {
+      "src": "docs/decomposition-guide.md",
+      "dst": "docs/decomposition-guide.md"
+    },
+    {
+      "src": "docs/user-manual.md",
+      "dst": "docs/user-manual.md"
+    },
+    {
+      "src": "docs/runtime-spec.md",
+      "dst": "docs/runtime-spec.md"
+    },
+    {
+      "src": "docs/host-inheritance.md",
+      "dst": "docs/host-inheritance.md"
+    }
+  ],
+  "generated_doc_files": [
+    "error-codes.md",
+    "commands.md",
+    "fields.md",
+    "events.md",
+    "statemachine.md",
+    "dependency-graph.md"
+  ],
+  "skill_files": [
+    "skill-bootstrap.md",
+    "skill-lesson.md"
+  ],
+  "packaging_files": [
+    "pyproject.toml",
+    "MANIFEST.in",
+    "LICENSE",
+    ".gitignore"
+  ],
+  "workspace_docs": [
+    "IDEAS.md"
+  ],
+  "tiers": {
+    "host-required": [
+      "SKILL.md",
+      "skill-bootstrap.md",
+      "skill-lesson.md",
+      "__main__.py",
+      "IDEAS.md",
+      "rules/**",
+      "templates/**",
+      "schema/**",
+      "orchd/**"
+    ],
+    "host-optional": [
+      "docs/**",
+      "README.md"
+    ],
+    "engine-only": [
+      "scripts/**",
+      "tests/**",
+      "design/**",
+      "release/**",
+      "changelog.d/**",
+      ".orchd/**",
+      ".githooks/**",
+      ".github/**"
+    ]
+  },
+  "tier_overrides": {
+    "docs/_generated/dependency-graph.md": "engine-only",
+    ".orchd/shared/conventions.md": "engine-only",
+    ".orchd/rules/surfaces.md": "host-required",
+    ".orchd/rules/git.md": "host-required",
+    ".orchd/rules/review.md": "host-required",
+    ".orchd/rules/intake.md": "host-required",
+    ".orchd/rules/session.md": "host-required"
+  }
+}

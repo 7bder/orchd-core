@@ -48,6 +48,21 @@ from .detect import (
 
 
 
+ORCHD_DIR_NAME = ".orchd"
+MASTER_FILENAME = "_master.json"
+# CLI 默认参数用的仓库相对形态（POSIX 分隔符；argparse 接收字符串）。
+MASTER_REL_PATH = f"{ORCHD_DIR_NAME}/{MASTER_FILENAME}"
+
+
+def master_path_for(project_root: Path | str) -> Path:
+    """按项目根解析 master 路径（container 下归位主工作树，flat 就地）。
+
+    统一入口：调用方只持有项目根时不再自己拼 ``.orchd/_master.json``，
+    规则与 :func:`resolve_master_path_from_dir` 逐字同源。
+    """
+    return resolve_master_path_from_dir(Path(project_root) / ORCHD_DIR_NAME)
+
+
 def resolve_canonical_project_root(project_root: Path) -> Path:
     """解析 canonical 项目根（统一共享读入口：主工作树根，task-canonical-project-root）。
 
@@ -130,11 +145,11 @@ def resolve_master_path(store: Store) -> Path:
     Returns:
         解析出的 ``_master.json`` 路径（不一定存在，由调用方判定）。
     """
-    local = Path(store.orchd_dir) / "_master.json"
+    local = Path(store.orchd_dir) / MASTER_FILENAME
     if local.exists():
         return local
     canonical = resolve_canonical_project_root(Path(store.orchd_dir).parent)
-    return Path(canonical) / ".orchd" / "_master.json"
+    return Path(canonical) / ORCHD_DIR_NAME / MASTER_FILENAME
 
 
 
@@ -159,11 +174,11 @@ def resolve_master_path_from_dir(orchd_dir: Path | str) -> Path:
     Returns:
         解析出的 ``_master.json`` 路径（不一定存在，由调用方判定）。
     """
-    local = Path(orchd_dir) / "_master.json"
+    local = Path(orchd_dir) / MASTER_FILENAME
     if local.exists():
         return local
     canonical = resolve_canonical_project_root(Path(orchd_dir).parent)
-    return Path(canonical) / ".orchd" / "_master.json"
+    return Path(canonical) / ORCHD_DIR_NAME / MASTER_FILENAME
 
 
 

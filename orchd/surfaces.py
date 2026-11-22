@@ -9,10 +9,11 @@
 本模块是引擎侧唯一真源：
 
 - **注册表**：内置默认面 + 宿主 ``.orchd/shared/surfaces.json`` 覆盖 + 兼容旧
-  ``guards.docs.changelog``（宿主带旧配置升级不失效）；三档模式
-  ``fragments`` / ``generated`` / ``serial``；
+  ``guards.docs.changelog``（宿主带旧配置升级不失效）；四档模式
+  ``fragments`` / ``generated`` / ``serial`` / ``snapshot``；
 - **片段协议**：``<dir>/<task_id>.<category>.md``，内容为单条
-  ``- <task_id>：<summary>``（一行一变更点、≤150 字符、禁全角分号），由引擎渲染/校验/
+  ``- <task_id>：<summary>``（一行一变更点、≤150 字符；全角分号与 ASCII 冒号等价，
+  不再列入禁用字符），由引擎渲染/校验/
   写盘，LLM 不手写片段；
 - **扫描判据**：:func:`recorded` / :func:`count_rows` / :func:`scan_surface`，供 done 期
   E039 预检（``orchd.onboard.lifecycle.guards._guard_landing_precheck``）、merge 后审计
@@ -29,13 +30,14 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from orchd.errors import ErrorCode, OrchdError
 
 #: 三档落地面模式（顺序即文档顺序）。
-SURFACE_MODES: tuple[str, ...] = ("fragments", "generated", "serial")
+SURFACE_MODES: tuple[str, ...] = ("fragments", "generated", "serial", "snapshot")
 
 #: 生成器逻辑 id → 引擎内置生成命令。注册表只写逻辑 id，宿主不能执行任意命令。
 GENERATOR_COMMANDS: dict[str, str] = {
@@ -43,12 +45,51 @@ GENERATOR_COMMANDS: dict[str, str] = {
     "docsgen": "python -m orchd docs",
 }
 
-
 def generator_command(generator: str | None) -> str | None:
     """把注册表里的生成器逻辑 id 映射为引擎内置命令（未知 id 返回 None）。"""
     if not generator:
         return None
     return GENERATOR_COMMANDS.get(generator.strip())
+
+
+def declaration_fix_command(task_id: str, *, mode: str, path: str,
+                            delta_dir: str | None = None,
+                            generator: str | None = None,
+                            reason: str | None = None) -> str:
+    """表面声明违规的**修复命令单一真源**（task-design-amend-single-source AC2）。
+
+    gate/rules.py、declarations.py 准入详情、surfaces 错误响应共用本 helper——
+    四种 mode 各自的修复形态与 ``_surface_admission_gate`` 的准入规则一一对应
+    （生成的命令喂回闸门不再被同类 reason 拒绝）：
+
+    - ``fragments``：``--exempt-files`` + ``--allow-shared-write`` + ``--reason``
+      成对（整文件声明仅串行例外放行）；
+    - ``serial``：同 fragments 成对形态（serial 例外 + 非空理由）；
+    - ``snapshot``：改写增量通道 ``<delta_dir>/<task>.json``（不声明整文件）；
+    - ``generated``：指向生成器命令（产物由生成器重生成）。
+    """
+    parts = [f"orchd amend --task {task_id}"]
+    if mode == "snapshot":
+        target = f"{delta_dir.rstrip('/')}/{task_id}.json" if delta_dir else \
+            f".orchd/shared/deps.d/{task_id}.json"
+        parts.append(f"--files-to-edit {target}")
+        parts.append(f'--reason "snapshot 面改写增量（原误声明 {path}）"')
+        return " ".join(parts)
+    if mode == "generated":
+        # 纯可执行命令（生成器入口）；「生成后补登 files_to_edit」属流程提示，
+        # 由调用方 hint 字段承载（AC2 返工：usage 必须是可直接执行的命令）。
+        return generator_command(generator) or (
+            "python -m orchd docs write --changed <真源路径>")
+    # fragments / serial：成对声明（exempt + allow-shared-write + reason）
+    parts.append(f"--exempt-files {path}")
+    parts.append(f"--allow-shared-write {path}")
+    if reason:
+        quoted = reason if not any(ch in reason for ch in ' \t"\'') \
+            else '"' + reason.replace('"', '\\"') + '"'
+        parts.append(f"--reason {quoted}")
+    else:
+        parts.append('--reason "共享面串行例外（成对声明）"')
+    return " ".join(parts)
 
 #: 默认落地面名（CHANGELOG）。
 DEFAULT_SURFACE_NAME = "changelog"
@@ -61,6 +102,19 @@ SCHEMA_VERSION = 1
 
 #: 片段单行最大字符数（含 ``- task-xxx：`` 前缀）。
 MAX_ENTRY_CHARS = 150
+
+#: 同任务片段已存在时的处理策略（done ``--changelog-collision``）。
+COLLISION_ERROR = "error"
+COLLISION_REPLACE = "replace"
+COLLISION_APPEND = "append"
+COLLISION_POLICIES: tuple[str, ...] = (
+    COLLISION_ERROR,
+    COLLISION_REPLACE,
+    COLLISION_APPEND,
+)
+
+#: collision 处理动作的审计流（相对运行时根；JSONL 追加写）。
+COLLISION_AUDIT_FILENAME = "surface-collisions.jsonl"
 
 #: 片段文件编码（UTF-8，无 BOM）。
 FRAGMENT_ENCODING = "utf-8"
@@ -104,6 +158,21 @@ DEFAULT_SURFACES_RAW: Mapping[str, Mapping[str, Any]] = {
         "mode": "generated",
         "path": "file-census-baseline.json",
         "generator": "file_census",
+        # 增量面：任务分支只写 census.d/<task>.json，merge 点由生成器重写基线后删除。
+        "delta_dir": ".orchd/shared/census.d",
+        "materialize": "file_census:write",
+    },
+    # 共享面 snapshot 正式面：任务分支只写 deps.d/<task>.json，merge 点由引擎
+    # 物化写 deps.json（写集经 ``engine_managed_writes`` 三处同源判定）。
+    "deps": {
+        "mode": "snapshot",
+        "path": ".orchd/shared/deps.json",
+        "delta_dir": ".orchd/shared/deps.d",
+        "generator": "deps",
+        "materialize": "deps:write",
+        # deps-conventions 块随 deps.json 漂移：merge 点与主产物同事务刷新，
+        # 不再要求任务分支声明 serial 面（E010 不变）。
+        "companions": [".orchd/shared/conventions.md"],
     },
     "dependency_graph": {
         "mode": "generated",
@@ -128,6 +197,9 @@ _SPEC_KEYS = frozenset(
         "sections",
         "generator",
         "required",
+        "companions",
+        "delta_dir",
+        "materialize",
     }
 )
 
@@ -136,7 +208,6 @@ _ENTRY_KEYS = frozenset({"surface", "category", "summary"})
 
 #: 任务号允许形态（做文件名前先校验，防路径穿越）。
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-
 
 @dataclass(frozen=True)
 class SurfaceSpec:
@@ -154,6 +225,12 @@ class SurfaceSpec:
         sections: 分类 → section 标题映射（S2a 使用）。
         generator: 生成器的逻辑 id（``generated`` 模式必填，由引擎映射到内置命令）。
         required: 面是否强制存在（False 表示宿主可缺省）。
+        delta_dir: 增量目录（仓库相对；任务分支只写 ``<delta_dir>/<task_id>.json``，
+            merge 点由生成器吸收后删除）。
+        materialize: 物化入口 ``<generator>:<action>``（如 ``file_census:write``），
+            声明该面的增量如何并入主文件。
+        companions: 引擎物化时与主产物同事务刷新的伴随产物（项目内相对路径；
+            merge 点与主产物同 commit 提交，E020 受管写集一并放行）。
     """
 
     name: str
@@ -167,7 +244,9 @@ class SurfaceSpec:
     sections: Mapping[str, str] = field(default_factory=dict)
     generator: str | None = None
     required: bool = True
-
+    delta_dir: str | None = None
+    materialize: str | None = None
+    companions: tuple[str, ...] = ()
 
 @dataclass(frozen=True)
 class Fragment:
@@ -179,7 +258,6 @@ class Fragment:
     line: str
     text: str
 
-
 @dataclass(frozen=True)
 class FragmentScan:
     """片段目录扫描结果（``invalid`` 为文件名可识别但内容非法的相对路径）。"""
@@ -188,7 +266,6 @@ class FragmentScan:
     dir_rel: str
     fragments: Mapping[str, Fragment] = field(default_factory=dict)
     invalid: tuple[str, ...] = ()
-
 
 @dataclass(frozen=True)
 class SurfaceScan:
@@ -208,7 +285,6 @@ class SurfaceScan:
     missing: tuple[str, ...] = ()
     degraded: bool = False
 
-
 @dataclass(frozen=True)
 class SurfaceEntry:
     """done 期一条待写片段（已校验：面/任务/分类/摘要/路径/行）。"""
@@ -220,16 +296,13 @@ class SurfaceEntry:
     rel_path: str
     line: str
 
-
 # ---------------------------------------------------------------------------
 # 注册表读取与校验
 # ---------------------------------------------------------------------------
 
-
 def _error(message: str, **details: Any) -> OrchdError:
     """构造注册表/片段域的 ``E007``（details 恒带 ``rule`` 便于分流）。"""
     return OrchdError(ErrorCode.E007, message, [{"rule": "surface_config", **details}])
-
 
 def _normalize_rel(value: Any, *, field_name: str, which: str) -> str:
     """规范化仓库相对路径（POSIX、禁绝对路径/盘符/``..``/空段）。"""
@@ -242,7 +315,6 @@ def _normalize_rel(value: Any, *, field_name: str, which: str) -> str:
     if not parts or ".." in parts:
         raise _error(f"落地面 '{which}' 的 {field_name} 非法（空或含 '..'）：{value!r}")
     return "/".join(parts)
-
 
 def _coerce_categories(value: Any, *, which: str) -> tuple[str, ...]:
     if isinstance(value, str):
@@ -265,7 +337,6 @@ def _coerce_categories(value: Any, *, which: str) -> tuple[str, ...]:
         raise _error(f"落地面 '{which}' 的 categories 不能为空（fragments 模式必填）")
     return tuple(out)
 
-
 def _coerce_sections(value: Any, *, which: str) -> Mapping[str, str]:
     if value is None:
         return {}
@@ -277,7 +348,6 @@ def _coerce_sections(value: Any, *, which: str) -> Mapping[str, str]:
             raise _error(f"落地面 '{which}' 的 sections 含非法项：{key!r}")
         out[key] = item.strip()
     return out
-
 
 def _spec_from_raw(
     name: str,
@@ -291,6 +361,14 @@ def _spec_from_raw(
         raise _error(f"落地面 '{name}' 的定义必须是对象")
     merged: dict[str, Any] = dict(base or {})
     merged.update(raw)
+    # 宿主把面改成另一种 mode 时，未显式声明的 mode 专属字段不得从默认面继承
+    # （否则 snapshot/generated 的 delta_dir/materialize 会残留在 serial 面上，
+    # 仍被 engine_managed_writes 当作引擎物化面）。
+    base_mode = (base or {}).get("mode")
+    if base_mode is not None and merged.get("mode") != base_mode:
+        for key in ("delta_dir", "materialize", "companions"):
+            if key not in raw:
+                merged.pop(key, None)
     unknown = sorted(set(merged) - _SPEC_KEYS)
     if unknown:
         raise _error(
@@ -318,9 +396,32 @@ def _spec_from_raw(
     generator = merged.get("generator")
     if generator is not None and (not isinstance(generator, str) or not generator.strip()):
         raise _error(f"落地面 '{name}' 的 generator 必须是非空字符串")
+    delta_dir: str | None = None
+    if merged.get("delta_dir") is not None:
+        delta_dir = _normalize_rel(merged.get("delta_dir"), field_name="delta_dir", which=name)
+    materialize = merged.get("materialize")
+    if materialize is not None and (
+        not isinstance(materialize, str) or not materialize.strip()
+    ):
+        raise _error(f"落地面 '{name}' 的 materialize 必须是非空字符串")
     required = merged.get("required", True)
     if not isinstance(required, bool):
         raise _error(f"落地面 '{name}' 的 required 必须是布尔值")
+    companions: tuple[str, ...] = ()
+    raw_companions = merged.get("companions")
+    if raw_companions is not None:
+        if isinstance(raw_companions, str) or not isinstance(raw_companions, (list, tuple)):
+            raise _error(f"落地面 '{name}' 的 companions 必须是数组")
+        normalized_companions: list[str] = []
+        for item in raw_companions:
+            if not isinstance(item, str) or not item.strip():
+                raise _error(
+                    f"落地面 '{name}' 的 companions 含非法项：{item!r}"
+                )
+            normalized_companions.append(
+                _normalize_rel(item, field_name="companions", which=name)
+            )
+        companions = tuple(normalized_companions)
     categories = (
         _coerce_categories(merged.get("categories"), which=name)
         if merged.get("categories") is not None
@@ -338,15 +439,16 @@ def _spec_from_raw(
         sections=_coerce_sections(merged.get("sections"), which=name),
         generator=generator.strip() if isinstance(generator, str) else None,
         required=required,
+        delta_dir=delta_dir,
+        materialize=materialize.strip() if isinstance(materialize, str) else None,
+        companions=companions,
     )
-
 
 def default_surfaces() -> dict[str, SurfaceSpec]:
     """返回引擎内置默认注册表（每次新副本，调用方可安全修改返回值）。"""
     return {
         name: _spec_from_raw(name, raw, None) for name, raw in DEFAULT_SURFACES_RAW.items()
     }
-
 
 def validate_surfaces(specs: Mapping[str, SurfaceSpec]) -> None:
     """整体校验注册表（模式字段、路径包含关系、模板占位符、重复路径）。"""
@@ -397,11 +499,50 @@ def validate_surfaces(specs: Mapping[str, SurfaceSpec]) -> None:
                 raise _error(
                     f"落地面 '{name}' 的 sections 含未知分类：{', '.join(unknown_sections)}"
                 )
-        elif spec.mode == "generated":
-            if not spec.generator:
+        elif spec.mode in ("generated", "snapshot"):
+            if spec.mode == "generated" and not spec.generator:
                 raise _error(f"落地面 '{name}' 是 generated 模式，必须声明 generator")
+            if spec.mode == "snapshot":
+                if not spec.delta_dir:
+                    raise _error(f"落地面 '{name}' 是 snapshot 模式，必须声明 delta_dir")
+                if not spec.materialize:
+                    raise _error(f"落地面 '{name}' 是 snapshot 模式，必须声明 materialize")
+            if spec.delta_dir is not None:
+                if spec.delta_dir == spec.path:
+                    raise _error(
+                        f"落地面 '{name}' 的 delta_dir 不得与 path 相同：{spec.delta_dir}")
+                if spec.delta_dir.startswith(spec.path + "/") or spec.path.startswith(
+                    spec.delta_dir + "/"
+                ):
+                    raise _error(
+                        f"落地面 '{name}' 的 delta_dir 与 path 不得互相包含："
+                        f"{spec.delta_dir} vs {spec.path}"
+                    )
+            if spec.materialize is not None:
+                if not spec.delta_dir:
+                    raise _error(
+                        f"落地面 '{name}' 声明了 materialize 却缺少 delta_dir")
+                if ":" not in spec.materialize:
+                    raise _error(
+                        f"落地面 '{name}' 的 materialize 必须是 '<generator>:<action>'："
+                        f"{spec.materialize!r}"
+                    )
         # serial：无额外必填字段。
-
+        seen_companions: set[str] = set()
+        for companion in spec.companions:
+            if companion == spec.path:
+                raise _error(
+                    f"落地面 '{name}' 的 companion 不得是主产物自身：{companion}")
+            if spec.delta_dir and (
+                companion == spec.delta_dir
+                or companion.startswith(spec.delta_dir + "/")
+            ):
+                raise _error(
+                    f"落地面 '{name}' 的 companion 不得位于增量目录：{companion}")
+            if companion in seen_companions:
+                raise _error(
+                    f"落地面 '{name}' 重复声明 companion：{companion}")
+            seen_companions.add(companion)
 
 def _read_json_object(path: Path, *, what: str) -> Mapping[str, Any]:
     try:
@@ -415,7 +556,6 @@ def _read_json_object(path: Path, *, what: str) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
         raise _error(f"{what}必须是 JSON 对象：{path}", path=str(path))
     return payload
-
 
 def _with_config_path(
     exc: OrchdError,
@@ -432,7 +572,6 @@ def _with_config_path(
         if surface is not None:
             item.setdefault("surface", surface)
     return OrchdError(exc.code, exc.message, details)
-
 
 def _host_surfaces(project_root: Path, config_rel: str) -> Mapping[str, Mapping[str, Any]]:
     """读取宿主覆盖注册表；缺失时返回空映射（内置默认即生效）。"""
@@ -458,18 +597,15 @@ def _host_surfaces(project_root: Path, config_rel: str) -> Mapping[str, Mapping[
         out[name] = raw
     return out
 
-
 def _default_fragment_dir(changelog_rel: str) -> str:
     """由 CHANGELOG 路径推导片段目录：``<父目录>/changelog.d``（无父目录时 ``changelog.d``）。"""
     parent = _path_parent(changelog_rel)
     return f"{parent}/changelog.d" if parent else "changelog.d"
 
-
 def _path_parent(rel: str) -> str:
     if "/" not in rel:
         return ""
     return rel.rsplit("/", 1)[0]
-
 
 def _legacy_changelog_rel(project_root: Path) -> str | None:
     """读取宿主旧口径 ``guards.docs.changelog``（缺失/非法一律返回 None，由 guard 侧留痕）。"""
@@ -499,7 +635,6 @@ def _legacy_changelog_rel(project_root: Path) -> str | None:
             return None
         return policy.changelog_rel
     return None
-
 
 def load_surfaces(
     project_root: Path | str,
@@ -578,13 +713,305 @@ def load_surfaces(
         raise _with_config_path(exc, config_path) from exc
     return specs
 
-
 def _spec_replaced(spec: SurfaceSpec, **changes: Any) -> SurfaceSpec:
     """``dataclasses.replace`` 的薄包装（集中一处，便于类型检查）。"""
     from dataclasses import replace
 
     return replace(spec, **changes)
 
+#: 任务分支禁写的固定路径（注册表面之外）：证据文件 + 生成物目录
+#: （目录式覆盖，避免新增生成物漏网）。deps 真源已由 snapshot 面登记，不再重复硬编码。
+SNAPSHOT_BLOCKED_FIXED_PATHS: tuple[str, ...] = (
+    ".orchd/test_baseline.json", ".orchd/_full_regression.json", "docs/_generated/",
+)
+
+#: 路径身份（D8-1）：每个路径只有一个 owner，取值见下方常量。
+IDENTITY_GENERATOR = "generator"
+IDENTITY_SERIAL = "serial"
+IDENTITY_DELTA = "delta"
+IDENTITY_SNAPSHOT = "snapshot"
+IDENTITY_AGENT = "agent"
+PATH_IDENTITIES: tuple[str, ...] = (
+    IDENTITY_GENERATOR, IDENTITY_SERIAL, IDENTITY_DELTA,
+    IDENTITY_SNAPSHOT, IDENTITY_AGENT,
+)
+
+#: 引擎物化提交标记：pre-commit 仅在 bound 主体且该环境变量存在时，
+#: 才把 :func:`engine_managed_writes` 并入允许写集。由
+#: ``merge_run._commit_materialize`` 在提交子进程中注入（git pre-commit
+#: 拿不到提交消息，故以引擎内部标记表达“提交主体”）。
+ENGINE_MATERIALIZE_ENV = "ORCHD_SURFACE_MATERIALIZE"
+
+
+def _normalize_identity_path(value: Any) -> str:
+    """身份判定的路径归一（POSIX、去 ``./``、去尾斜杠、casefold）。"""
+    key = str(value or "").strip().replace("\\", "/")
+    while key.startswith("./"):
+        key = key[2:]
+    return key.strip("/").casefold()
+
+
+def _done_sync_paths() -> tuple[str, ...]:
+    """docs done 产物路径（真源不可用时返回空元组，不猜身份）。"""
+    try:
+        from orchd.docs_manifest import done_sync_document_paths
+    except Exception:  # noqa: BLE001 - 真源不可用退化为旧口径（不静默放宽）
+        return ()
+    return tuple(done_sync_document_paths())
+
+
+def _identity_entries(project_root: Path | str) -> dict[str, tuple[str, str]]:
+    """归一路径 → (原始写法, 唯一 owner)（D8-1 单源；插入顺序即优先级）。
+
+    优先级：``delta``（目录前缀）> ``generator``（materialize 面主产物 / companions
+    / docs done 产物）> ``serial`` > ``snapshot``（generated/snapshot 面）。同一路径
+    命中多面时**先到者胜**，这正是 ``docs/user-manual.md`` 这类「既是 serial 面、
+    又被 docs write 当 done 产物」的路径归 ``generator`` 的判据。
+
+    注意：owner 只回答「引擎物化写集归谁」，**不是** agent 禁写判据。禁写集合见
+    :func:`snapshot_blocked_paths`（按面模式派生），两者可对同一路径同时成立。
+    """
+    specs = load_surfaces(project_root)
+    owners: dict[str, tuple[str, str]] = {}
+
+    def put(path: Any, owner: str) -> None:
+        key = _normalize_identity_path(path)
+        if key:
+            owners.setdefault(key, (str(path).strip().replace("\\", "/"), owner))
+
+    def put_dir(path: Any, owner: str) -> None:
+        key = _normalize_identity_path(path)
+        if key:
+            owners.setdefault(key + "/", (str(path).strip().replace("\\", "/"), owner))
+
+    for spec in specs.values():
+        if spec.delta_dir:
+            put_dir(f"{spec.delta_dir.rstrip('/')}/", IDENTITY_DELTA)
+    # generator = merge 点物化的面（materialize 声明）及其 companions。
+    for spec in specs.values():
+        if spec.materialize:
+            put(spec.path, IDENTITY_GENERATOR)
+            for companion in spec.companions:
+                put(companion, IDENTITY_GENERATOR)
+    # docs done 产物由 docs write 落盘 → 同一 generator 身份（docs/user-manual.md 归此）。
+    for path in _done_sync_paths():
+        put(path, IDENTITY_GENERATOR)
+    for spec in specs.values():
+        if spec.mode == "serial":
+            put(spec.path, IDENTITY_SERIAL)
+    for spec in specs.values():
+        if spec.mode in ("generated", "snapshot"):
+            put(spec.path, IDENTITY_SNAPSHOT)
+    return owners
+
+
+def path_identity(project_root: Path | str, rel: Any) -> str:
+    """返回单个路径的唯一 owner（D8-1；未注册路径为 ``agent``）。
+
+    Args:
+        project_root: 仓库根。
+        rel: 仓库相对路径（绝对/反斜杠/``./`` 前缀均归一）。
+
+    Returns:
+        ``generator`` / ``serial`` / ``delta`` / ``snapshot`` / ``agent`` 之一。
+    """
+    key = _normalize_identity_path(rel)
+    if key:
+        raw = str(rel).strip().replace("\\", "/")
+        if Path(raw).is_absolute():
+            try:
+                key = _normalize_identity_path(
+                    Path(raw).resolve().relative_to(Path(project_root).resolve()))
+            except ValueError:
+                return IDENTITY_AGENT
+    if not key:
+        return IDENTITY_AGENT
+    owners = _identity_entries(project_root)
+    for entry, (_display, owner) in owners.items():
+        if owner == IDENTITY_DELTA and entry.endswith("/") and key.startswith(entry):
+            return IDENTITY_DELTA
+    found = owners.get(key)
+    return found[1] if found else IDENTITY_AGENT
+
+
+def engine_managed_write_paths(project_root: Path | str) -> tuple[str, ...]:
+    """引擎物化写集（按 identity 派生：generator 路径 ∪ delta 目录前缀）。"""
+    owners = _identity_entries(project_root)
+    return tuple(
+        display for display, owner in owners.values()
+        if owner in (IDENTITY_GENERATOR, IDENTITY_DELTA)
+    )
+
+
+def is_engine_managed_write(path: Any, writes: Sequence[str]) -> bool:
+    """路径是否属引擎物化写集（精确或 ``dir/`` 目录前缀；与 identity 同口径）。"""
+    key = _normalize_identity_path(path)
+    if not key:
+        return False
+    for item in writes:
+        entry = _normalize_identity_path(item)
+        if not entry:
+            continue
+        if str(item).strip().replace("\\", "/").endswith("/"):
+            base = entry.rstrip("/")
+            if key == base or key.startswith(base + "/"):
+                return True
+            continue
+        if key == entry:
+            return True
+    return False
+
+
+def snapshot_blocked_paths(project_root: Path | str) -> tuple[str, ...]:
+    """任务分支禁写路径（generated/snapshot 面主产物 + 证据文件）。
+
+    名单按**面模式**派生（注册表单一真源），而不是按 ``path_identity`` 的唯一
+    owner：snapshot 面主产物（如 ``.orchd/shared/deps.json``）既是「merge 点由
+    引擎物化」的 generator 路径，也是「任务分支 agent 禁写」的 snapshot 路径。
+    两个集合服务不同时点（引擎物化提交 vs agent 提交），交集非空是预期语义；
+    把 owner 当互斥判据会让 agent 直接声明/暂存主产物而不被拦截（task-snapshot-
+    write-guard 的原始 AC）。
+
+    ``serial`` 面在**声明准入**层只 warning + 建议 ``depends_on``
+    （rules/surfaces.md §2），但「声明了却未在本次任务落地」仍走本集合的
+    landing 判据（``snapshot_blocked_declared``）——两个闸门时点不同，不可混用。
+
+    - generated / snapshot / serial 面主产物与 ``companions``（agent 禁写）；
+    - docs done 产物（``_done_sync_paths``）：由 docs write 落盘，agent 禁写；
+    - :data:`SNAPSHOT_BLOCKED_FIXED_PATHS`：证据文件与生成物目录。
+    """
+    specs = load_surfaces(project_root)
+    entries: list[str] = []
+    for spec in specs.values():
+        if spec.mode in ("generated", "snapshot", "serial"):
+            entries.append(spec.path)
+        entries.extend(spec.companions)
+    entries.extend(_done_sync_paths())
+    entries.extend(SNAPSHOT_BLOCKED_FIXED_PATHS)
+    return tuple(dict.fromkeys(entries))
+
+def engine_managed_writes(project_root: Path | str) -> tuple[str, ...]:
+    """引擎物化写集单一真源（pre-commit / done 提交 / 越界守卫三处消费）。
+
+    派生自 :func:`path_identity` 的登记表：``generator`` 身份的精确路径（generated
+    面主产物 / companions / docs done 产物）+ ``delta`` 目录前缀（按目录前缀放行
+    ``<delta_dir>/<task>.json``）。任务分支的 agent 主体不得写这些路径；merge 点的
+    引擎物化提交（``ENGINE_MATERIALIZE_ENV`` 标记 + bound 主体）按全集合放行。
+    """
+    return engine_managed_write_paths(project_root)
+
+
+def task_delta_files(project_root: Path | str, task_id: str) -> tuple[str, ...]:
+    """本任务已落盘的增量文件（仓库相对路径，``<delta_dir>/<task_id>.json``）。
+
+    增量面在 :func:`engine_managed_writes` 里是「目录前缀放行」——越界守卫允许
+    agent 写，但**不要求声明**；而 merge 点 materialize 只读主工作树增量目录，
+    未进任务提交的未跟踪增量会静默蒸发（task-delta-integrity 实证：A5 增量只
+    存在于回收 rescue 分支）。故 done 的自动提交清单必须把它们兜住：本函数是
+    那份清单的唯一派生点（遍历注册表，不硬编码 deps.d / census.d 名单）。
+    """
+    if not task_id:
+        return ()
+    specs = load_surfaces(project_root)
+    found: list[str] = []
+    for spec in specs.values():
+        if not spec.delta_dir:
+            continue
+        rel = f"{spec.delta_dir.rstrip('/')}/{task_id}.json"
+        if (Path(project_root) / rel).is_file():
+            found.append(rel)
+    return tuple(dict.fromkeys(found))
+
+def task_engine_writes(project_root: Path | str, task_id: str) -> tuple[str, ...]:
+    """本任务可写的引擎产物精确路径（写权限唯一真源）。
+
+    = 本任务已落盘的增量文件（:func:`task_delta_files`，精确到
+    ``<delta_dir>/<task_id>.json``）∪ docs done 产物（``done_sync_document_paths``）。
+
+    **不含** ``delta_dir/`` 目录前缀，也不含 ``spec.path`` 主产物（``deps.json`` /
+    ``file-census-baseline.json``）：主产物只能由 merge 点 materialize 写，目录前缀
+    会让 ``deps.d/<other-task>.json`` 一并放行。pre-commit E020 允许面、done 自动
+    提交清单、done 越界守卫三处统一消费本函数；任一消费点自行扩展都会重新造出
+    「可写但不可提交 / 提交但判越界」的双真源。
+
+    Args:
+        project_root: 仓库根。
+        task_id: 当前任务 id；空值返回空集（不猜身份）。
+
+    Returns:
+        仓库相对路径元组（去重、保序）。
+    """
+    if not task_id:
+        return ()
+    entries = list(task_delta_files(project_root, task_id))
+    try:
+        from orchd.docs_manifest import done_sync_document_paths
+    except Exception:  # noqa: BLE001 - 真源不可用退化为仅增量（不静默放宽）
+        done_sync_document_paths = None
+    if done_sync_document_paths is not None:
+        entries.extend(done_sync_document_paths())
+    return tuple(dict.fromkeys(entries))
+
+def filter_engine_managed_artifacts(
+    paths: Iterable[Any], project_root: Path | str,
+) -> list[Any]:
+    """从 agent 写集中剔除引擎物化主产物（保留增量目录内的文件）。
+
+    这是 done ``commit_files`` 与越界守卫 ``allowed`` 的共同消费入口；内部仍以
+    :func:`engine_managed_writes` 为唯一写集真源。摘除本函数内的派生调用会让
+    ``tests/test_surface_snapshot_face.py`` 的 call-level / 功能负控判红。
+
+    docs done 产物例外（task-docs-engine-managed-landing AC1/AC3）：它们在受管
+    写集内（pre-commit / materialize 放行），但由 **done 自动提交**（而非 merge
+    物化）落库——不在此剔除，否则 AC1 的「产物进入 done 自动提交」被破坏。
+    """
+    writes = engine_managed_writes(project_root)
+    try:
+        from orchd.docs_manifest import done_sync_document_paths
+
+        docs_done = {p.replace("\\", "/").casefold()
+                     for p in done_sync_document_paths()}
+    except Exception:  # noqa: BLE001 - 真源不可用退化为旧剔除口径
+        docs_done = set()
+    return [
+        p for p in paths
+        if (not is_engine_managed_artifact(p, writes)
+            or (isinstance(p, str)
+                and p.replace("\\", "/").casefold() in docs_done))
+    ]
+
+
+def is_engine_managed_artifact(path: Any, writes: Sequence[str]) -> bool:
+    """路径是否命中引擎物化主产物（只判精确文件；``dir/`` 项放行增量目录内文件）。"""
+    if not isinstance(path, str):
+        return False
+    key = path.strip().replace("\\", "/").casefold()
+    while key.startswith("./"):
+        key = key[2:]
+    key = key.strip("/")
+    for item in writes:
+        entry = str(item).strip().replace("\\", "/")
+        if not entry or entry.endswith("/"):
+            continue
+        if key == entry.rstrip("/").casefold():
+            return True
+    return False
+
+def is_snapshot_blocked(path: Any, blocked: Sequence[str]) -> bool:
+    """路径是否命中禁写集合（精确或目录前缀；反斜杠归一 + casefold）。"""
+    if not isinstance(path, str):
+        return False
+    key = path.strip().replace("\\", "/").casefold()
+    while key.startswith("./"):
+        key = key[2:]
+    key = key.strip("/")
+    for item in blocked:
+        entry = str(item).strip().replace("\\", "/").casefold()
+        base = entry.rstrip("/")
+        if key and base and (key == base or (
+                entry.endswith("/") and key.startswith(base + "/"))):
+            return True
+    return False
 
 def surface(project_root: Path | str, name: str = DEFAULT_SURFACE_NAME) -> SurfaceSpec:
     """取单个落地面规约（未知面名 → ``E007``）。"""
@@ -597,17 +1024,14 @@ def surface(project_root: Path | str, name: str = DEFAULT_SURFACE_NAME) -> Surfa
         )
     return spec
 
-
 # ---------------------------------------------------------------------------
 # 片段路径 / 渲染 / 校验 / 写盘
 # ---------------------------------------------------------------------------
-
 
 def _check_task_id(task_id: Any) -> str:
     if not isinstance(task_id, str) or not _TASK_ID_RE.match(task_id):
         raise _error(f"非法任务号，不能用于片段文件名：{task_id!r}", task_id=str(task_id))
     return task_id
-
 
 def fragment_path(spec: SurfaceSpec, task_id: str, category: str) -> str:
     """返回片段文件仓库相对路径（``<dir>/<filename 渲染>``）。
@@ -623,10 +1047,212 @@ def fragment_path(spec: SurfaceSpec, task_id: str, category: str) -> str:
     filename = spec.filename.replace("{task_id}", tid).replace("{category}", cat)
     return f"{spec.dir}/{filename}"
 
-
 # 旧名兼容（内部与既有调用仍可用；验收面以上方 canonical 名为准）。
 fragment_rel_path = fragment_path
 
+
+def task_fragment_paths(spec: SurfaceSpec, task_id: str) -> tuple[str, ...]:
+    """本任务在各合法分类下的精确片段路径（D5-2 单源：内部只经 :func:`fragment_path`）。
+
+    片段目录式/他人片段的路径**不会**出现在本结果里：调用方拿到的永远是本任务
+    自己的精确文件名，后缀与注册表分类一致（不再硬写 ``.changed.md``）。
+    """
+    if spec.mode != "fragments" or not spec.dir:
+        return ()
+    out: list[str] = []
+    for category in spec.categories:
+        try:
+            out.append(fragment_path(spec, task_id, category))
+        except OrchdError:  # 非法 task_id/分类不派生路径（不制造放行面）
+            continue
+    return tuple(dict.fromkeys(out))
+
+
+def task_fragment_exempt_paths(
+    project_root: Path | str,
+    task_id: str,
+    *,
+    name: str | None = None,
+) -> list[str]:
+    """``exempt_files`` 用的片段路径清单（D5-2 单源，只返回**已存在**的文件）。
+
+    与 :func:`existing_fragment_rel_paths` 同判据，但命名统一走
+    :func:`task_fragment_paths`：片段文件名后缀由注册表分类决定，调用方不得
+    自行拼接 ``.changed.md``。
+    """
+    root = Path(project_root)
+    specs = load_surfaces(root)
+    selected = [specs[name]] if name is not None else list(specs.values())
+    out: list[str] = []
+    for spec in selected:
+        for rel_path in task_fragment_paths(spec, task_id):
+            if (root / rel_path).is_file():
+                out.append(rel_path)
+    return sorted(dict.fromkeys(out))
+
+
+def validate_task_fragments(
+    project_root: Path | str,
+    spec: SurfaceSpec,
+    task_id: str,
+) -> tuple[str, ...]:
+    """done 前置：对本任务已存在的片段文件**逐行**跑 :func:`validate_fragment`。
+
+    D5-1 片段单入口：引擎渲染通道（:func:`write_fragment`）与 agent 手写通道
+    （``changelog.d/<task>.<category>.md``）共用同一校验函数。手写片段此前无校验，
+    超长/缺前缀/多行会被扫描器记为 ``invalid`` → ``recorded=False`` → done 只报
+    E039「将不在册」，看不出真实原因；本入口把真实原因（文件、行号、失败判据）
+    以既有 E007 语义抛出。
+
+    Returns:
+        已校验通过的片段相对路径（可能为空：本任务尚未写片段）。
+
+    Raises:
+        OrchdError: ``E007``（``details[0]`` 带 ``path`` / ``line`` / ``reason``）。
+    """
+    if spec.mode != "fragments" or not spec.dir:
+        return ()
+    base = Path(project_root) / spec.dir
+    if not base.is_dir():
+        return ()
+    pattern = _filename_regex(spec.filename)
+    checked: list[str] = []
+    for path in sorted(base.iterdir(), key=lambda item: item.name):
+        if not path.is_file():
+            continue
+        matched = pattern.fullmatch(path.name)
+        if matched is None or matched.group("task_id") != task_id:
+            continue
+        rel_path = f"{spec.dir}/{path.name}"
+        category = matched.group("category")
+        try:
+            raw_text = path.read_text(encoding=FRAGMENT_ENCODING)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise _error(
+                f"片段文件不可读：{rel_path}（{type(exc).__name__}: {exc}）",
+                code="fragment_unreadable",
+                path=rel_path,
+                reason=f"{type(exc).__name__}: {exc}",
+            ) from exc
+        content = [
+            (lineno, line)
+            for lineno, line in enumerate(_strip_line_endings(raw_text), 1)
+            if line.strip()
+        ]
+        if not content:
+            raise _error(
+                f"片段文件内容为空：{rel_path}（第 1 行）",
+                code="fragment_empty",
+                path=rel_path,
+                line=1,
+                reason="片段内容不能为空",
+            )
+        if len(content) > 1:
+            lineno = content[1][0]
+            raise _error(
+                f"片段必须单行（一行一变更点）：{rel_path} 第 {lineno} 行起出现多余内容",
+                code="fragment_multiline",
+                path=rel_path,
+                line=lineno,
+                reason="片段必须单行（一行一变更点）",
+            )
+        lineno, line = content[0]
+        try:
+            _check_category(spec, category)
+            validate_fragment(spec, task_id, line.strip())
+        except OrchdError as exc:
+            raise _error(
+                f"{rel_path} 第 {lineno} 行不合法：{exc.message}",
+                code="fragment_invalid",
+                path=rel_path,
+                line=lineno,
+                reason=exc.message,
+                category=category,
+            ) from exc
+        checked.append(rel_path)
+    return tuple(checked)
+
+
+# ---------------------------------------------------------------------------
+# hook 允许面的片段派生真源（task-fragment-scope-consistency）
+# ---------------------------------------------------------------------------
+def hook_fragment_scope(
+    project_root: Path | str, task_id: str
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """由落地面注册表派生 hook 的片段判定三元组。
+
+    Returns:
+        ``(dir_prefixes, allowed_fragment_paths, assembled_paths)``：
+
+        - ``dir_prefixes``：所有 fragments 面的片段目录（带尾 ``/``）；
+        - ``allowed_fragment_paths``：**本任务**在各合法 category 下的精确片段路径；
+        - ``assembled_paths``：装配主文件路径（如 ``CHANGELOG.md``），恒不禁写由
+          调用方决定，此处只提供真源。
+
+    设计动因（Phase 0 实测）：``done`` 的 ``_merge_surface_exempt`` 只把片段路径
+    并入**内存** ``task_def.exempt_files``，而 pre-commit 的 dynamic resolver 读的是
+    default 分支 ``_master.json`` blob —— 自动提交发生在声明落 default 分支之前，
+    于是同一片段「第一次提交 E020、done 之后手工提交放行」。放行不是偶然，而是
+    **声明落地时序**决定的规则。把片段路径改由注册表按 ``task_id`` 现算，就不依赖
+    任何声明落地时机，也避免 hook 内硬编码 ``changelog.d`` 前缀。
+    """
+    try:
+        specs = load_surfaces(project_root)
+    except Exception:
+        return (), (), ()
+    prefixes: list[str] = []
+    allowed: list[str] = []
+    assembled: list[str] = []
+    for spec in specs.values():
+        if spec.mode != "fragments" or not spec.dir:
+            continue
+        prefixes.append(spec.dir.rstrip("/") + "/")
+        assembled.append(spec.path)
+        for category in spec.categories:
+            try:
+                allowed.append(fragment_path(spec, task_id, category))
+            except Exception:  # noqa: BLE001 - 非法 task_id/分类不派生，不制造放行
+                continue
+    return tuple(prefixes), tuple(dict.fromkeys(allowed)), tuple(assembled)
+
+
+def is_fragment_scope_path(
+    project_root: Path | str, task_id: str, rel_path: str
+) -> bool:
+    """该路径是否落在任一 fragments 面的目录或装配主文件内。
+
+    hook 用它把「片段目录式声明」「他人片段命名声明」从允许面**剔除**：目录式
+    声明 ``changelog.d/`` 会把整个片段目录前缀放行（含他人任务片段），显式声明
+    ``changelog.d/task-other.added.md`` 同样不该放行。二者都属 AC3 负控对象。
+    """
+    prefixes, _allowed, assembled = hook_fragment_scope(project_root, task_id)
+    if not prefixes:
+        return False
+    return (
+        any(
+            rel_path == prefix.rstrip("/") or rel_path.startswith(prefix)
+            for prefix in prefixes
+        )
+        or rel_path in assembled
+    )
+
+
+def normalize_hook_scope_paths(
+    project_root: Path | str, task_id: str, declared: list[str]
+) -> list[str]:
+    """把任务声明允许面归一为「非片段声明 ∪ 本任务派生精确片段路径」。
+
+    ``declared`` 里落在片段目录/装配主文件内的条目全部剔除（含目录式声明与他人
+    片段显式声明），再追加注册表为本任务现算的精确路径。顺序稳定、去重。
+    """
+    _prefixes, allowed, _assembled = hook_fragment_scope(project_root, task_id)
+    if not _prefixes:
+        return list(dict.fromkeys(declared))
+    kept = [
+        p for p in declared
+        if p and not is_fragment_scope_path(project_root, task_id, p)
+    ]
+    return list(dict.fromkeys([*kept, *allowed]))
 
 def _check_category(spec: SurfaceSpec, category: Any) -> str:
     if not isinstance(category, str) or category not in spec.categories:
@@ -638,25 +1264,49 @@ def _check_category(spec: SurfaceSpec, category: Any) -> str:
         )
     return category
 
-
 def normalize_summary(summary: Any) -> str:
     """规整摘要：去首尾空白、内部空白折叠为单空格（片段必须单行）。"""
     if summary is None:
         return ""
     return " ".join(str(summary).split())
 
-
 def render_line(spec: SurfaceSpec, task_id: str, summary: str) -> str:
     """按 entry 模板渲染单行片段（``- <task_id>：<summary>``）。
 
     验收 API 名（AC2）为 ``render_line``；旧名 ``render_entry`` 保留为别名。
+
+    前缀去重（``task-changelog-collision-contract`` AC2）：``summary`` 已以
+    ``- <task_id>：`` 开头时不再叠加第二份前缀。最终行在渲染后立即按
+    :data:`MAX_ENTRY_CHARS` 预检，超长直接 ``E007`` 并给出超长字符数
+    （显式摘要不做静默截断）。
     """
     tid = _check_task_id(task_id)
     text = normalize_summary(summary)
     if not text:
         raise _error(f"落地面 '{spec.name}' 的摘要不能为空", surface=spec.name, task_id=tid)
-    return spec.entry.replace("{task_id}", tid).replace("{summary}", text)
-
+    prefix = spec.entry.split("{summary}", 1)[0].replace("{task_id}", tid)
+    if prefix and text.startswith(prefix):
+        # 用户把整行（含前缀）传进来：只保留摘要部分，避免 ``- t：- t：...``。
+        text = text[len(prefix):].strip()
+        if not text:
+            raise _error(
+                f"落地面 '{spec.name}' 的摘要去掉前缀后为空",
+                surface=spec.name,
+                task_id=tid,
+            )
+    line = spec.entry.replace("{task_id}", tid).replace("{summary}", text)
+    if len(line) > MAX_ENTRY_CHARS:
+        overflow = len(line) - MAX_ENTRY_CHARS
+        raise _error(
+            f"片段行超过 {MAX_ENTRY_CHARS} 字符上限：{len(line)}（超出 {overflow}）",
+            surface=spec.name,
+            task_id=tid,
+            code="changelog_line_too_long",
+            length=len(line),
+            limit=MAX_ENTRY_CHARS,
+            overflow=overflow,
+        )
+    return line
 
 def truncate_summary(spec: SurfaceSpec, task_id: str, summary: str) -> str:
     """把（默认来源的）摘要安全截断到片段行 ≤150 字符，供 ``done`` 兜底摘要使用。
@@ -676,7 +1326,6 @@ def truncate_summary(spec: SurfaceSpec, task_id: str, summary: str) -> str:
         return text
     return text[:budget].rstrip()
 
-
 def surface_descriptor(spec: SurfaceSpec) -> dict[str, Any]:
     """落地面描述（审计 / 报告用的稳定只读投影）。"""
     return {
@@ -687,10 +1336,35 @@ def surface_descriptor(spec: SurfaceSpec) -> dict[str, Any]:
     }
 
 
+def _entry_prefix_variants(prefix: str) -> tuple[str, ...]:
+    """模板前缀的分隔符变体：ASCII ``:`` 与全角 ``：`` 等价（D6）。"""
+    variants = {prefix}
+    if "：" in prefix:
+        variants.add(prefix.replace("：", ":", 1))
+    if ":" in prefix:
+        variants.add(prefix.replace(":", "：", 1))
+    return tuple(sorted(variants, key=len, reverse=True))
+
+
+def normalize_entry_line(spec: SurfaceSpec, task_id: str, line: str) -> str:
+    """把片段行的任务分隔符归一为目标面模板的主流写法（历史行不动）。"""
+    prefix = spec.entry.split("{summary}", 1)[0].replace("{task_id}", task_id)
+    for variant in _entry_prefix_variants(prefix):
+        if line.startswith(variant):
+            line = prefix + line[len(variant):]
+            break
+    return line
+
+
 def validate_fragment(spec: SurfaceSpec, task_id: str, line: str) -> None:
-    """校验单行片段：单行、模板前缀、≤150 字符、禁全角分号。
+    """校验单行片段：单行、模板前缀、≤150 字符。
 
     验收 API 名（AC2）为 ``validate_fragment``；旧名 ``validate_entry`` 保留为别名。
+
+    task-contract-format-single（D3）：**删除全角分号黑名单**——分号只是中文标点，
+    把它当「多个变更点」的判据属字符黑名单，既误伤正常文案（``已完成；下一步…``），
+    也不是结构判据。片段只保留结构性规则：非空 / 单行 / 模板前缀（ASCII 与全角冒号
+   等价，见 :func:`normalize_entry_line`）/ 长度上限。
     """
     if not isinstance(line, str) or not line:
         raise _error("片段内容不能为空", surface=spec.name, task_id=task_id)
@@ -698,17 +1372,10 @@ def validate_fragment(spec: SurfaceSpec, task_id: str, line: str) -> None:
         raise _error(
             "片段必须单行（一行一变更点）", surface=spec.name, task_id=task_id, detail=line[:80]
         )
-    if "；" in line:
-        raise _error(
-            "片段不得使用全角分号拼接多个变更点（一行一变更点）",
-            surface=spec.name,
-            task_id=task_id,
-            detail=line[:80],
-        )
     prefix = spec.entry.split("{summary}", 1)[0].replace("{task_id}", task_id)
-    if not line.startswith(prefix):
+    if not any(line.startswith(variant) for variant in _entry_prefix_variants(prefix)):
         raise _error(
-            f"片段行不符合模板前缀 {prefix!r}",
+            f"片段行不符合模板前缀 {prefix!r}（ASCII/全角冒号均可）",
             surface=spec.name,
             task_id=task_id,
             detail=line[:80],
@@ -740,59 +1407,267 @@ def _atomic_write_text(path: Path, text: str) -> None:
     _write_text_atomic(path, text)
 
 
+def normalize_collision(policy: str | None) -> str:
+    """归一 collision 策略：``None``/空 → ``error``；未知值 → ``E007``。"""
+    value = str(policy or COLLISION_ERROR).strip().lower()
+    if value not in COLLISION_POLICIES:
+        raise _error(
+            f"非法的 collision 策略：{policy!r}（可选：{', '.join(COLLISION_POLICIES)}）",
+            code="changelog_collision_policy",
+            policy=str(policy),
+            allowed=list(COLLISION_POLICIES),
+        )
+    return value
+
+
+def resolve_collision_policy(explicit: Any, allow_legacy: bool = False) -> str:
+    """done 参数 → 策略：显式 ``--changelog-collision`` 优先，旧布尔旗标等价 replace。"""
+    if explicit:
+        return normalize_collision(explicit)
+    return COLLISION_REPLACE if allow_legacy else COLLISION_ERROR
+
+
+def _collision_command(task_id: str, action: str) -> str:
+    if action == COLLISION_REPLACE:
+        return (
+            f"python .orchd/__main__.py done --task {task_id} "
+            "--allow-changelog-collision"
+        )
+    return (
+        f"python .orchd/__main__.py done --task {task_id} "
+        f"--changelog-collision {action}"
+    )
+
+
+def _record_collision(
+    project_root: Path | str,
+    *,
+    task_id: str,
+    surface: str,
+    action: str,
+    path: str,
+    existing: str | None = None,
+    desired: str | None = None,
+) -> None:
+    """把 collision 处理动作写入审计流（JSONL，追加式；失败不阻断 done）。"""
+    try:
+        from orchd.ledger import resolve_store_dir
+
+        store_dir = resolve_store_dir(Path(project_root) / ".orchd")
+        record = {
+            "event": "surface_collision",
+            "task_id": task_id,
+            "surface": surface,
+            "action": action,
+            "path": path,
+            "existing": existing,
+            "desired": desired,
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        store_dir.mkdir(parents=True, exist_ok=True)
+        with (store_dir / COLLISION_AUDIT_FILENAME).open(
+            "a", encoding="utf-8", newline="\n"
+        ) as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001 - 审计留痕失败不得阻断片段写入
+        return
+
+
+def _merge_append_line(spec: SurfaceSpec, task_id: str, existing: str, desired: str) -> str:
+    """append 策略：把新摘要追加到既有行尾，只保留一份任务前缀。"""
+    prefix = spec.entry.split("{summary}", 1)[0].replace("{task_id}", task_id)
+    tail = desired[len(prefix):].strip() if desired.startswith(prefix) else desired.strip()
+    merged = f"{existing.rstrip()} {tail}".strip()
+    if len(merged) > MAX_ENTRY_CHARS:
+        overflow = len(merged) - MAX_ENTRY_CHARS
+        raise _error(
+            f"片段行超过 {MAX_ENTRY_CHARS} 字符上限：{len(merged)}（超出 {overflow}）",
+            surface=spec.name,
+            task_id=task_id,
+            code="changelog_line_too_long",
+            length=len(merged),
+            limit=MAX_ENTRY_CHARS,
+            overflow=overflow,
+        )
+    validate_fragment(spec, task_id, merged)
+    return merged
+
+
 def write_fragment(
     project_root: Path | str,
     spec: SurfaceSpec,
     task_id: str,
     category: str,
     summary: str,
+    *,
+    collision: str | None = COLLISION_ERROR,
 ) -> dict[str, Any]:
-    """写一条片段（幂等：同内容视为已存在；不同内容 → ``E007``）。
+    """写一条片段（幂等：同内容视为已存在；冲突按 ``collision`` 策略处理）。
+
+    ``collision``（``task-changelog-collision-contract``）：
+
+    - ``error``（默认）：同分类不同内容 → ``E007``（字段级 code + 冲突路径 +
+      可执行命令）；跨分类始终 ``E007``（同任务同落地面唯一，AC3 不变）。
+    - ``replace``：重写既有片段为本内容（幂等，仅当内容不同才落盘）。
+    - ``append``：把新摘要追加到既有行尾（单行、只保留一份任务前缀），
+      合并后仍受 150 字符上限约束。
 
     Returns:
-        ``{"path": 仓库相对路径, "created": 是否新写, "line": 片段行}``。
+        ``{"path": 仓库相对路径, "created": 是否新写, "line": 片段行,
+        "action": created|idempotent|replace|append}``。
     """
-    rel_path = fragment_rel_path(spec, task_id, category)
-    line = render_entry(spec, task_id, summary)
-    validate_entry(spec, task_id, line)
+    policy = normalize_collision(collision)
+    tid = _check_task_id(task_id)
+    rel_path = fragment_rel_path(spec, tid, category)
+    line = render_entry(spec, tid, summary)
+    validate_entry(spec, tid, line)
     root = Path(project_root)
     path = root / rel_path
-    text = line + "\n"
-    # 同任务同 fragments 面唯一（设计 §5）：同内容幂等，跨分类/不同内容 E007。
-    existing = _existing_fragment_for(root, spec, task_id)
+    # 同任务同 fragments 面唯一（设计 §5）：同内容幂等，跨分类/不同内容按策略。
+    existing = _existing_fragment_for(root, spec, tid)
     if existing is not None:
         if existing.category == category and existing.line.strip() == line.strip():
-            return {"path": existing.rel_path, "created": False, "line": line}
-        if existing.category == category:
-            raise _error(
-                f"片段已存在且内容不同：{existing.rel_path}",
-                path=existing.rel_path,
-                existing=existing.line.strip(),
-                desired=line,
+            return {
+                "path": existing.rel_path,
+                "created": False,
+                "line": line,
+                "action": "idempotent",
+            }
+        if existing.category != category:
+            # D7-2（task-error-envelope-semantics）：落地面冲突独立判别键 +
+            # 可执行 hint。分类由 done 单通道决定（rules/surfaces.md §3 禁手改/
+            # 手删片段），hint 给出按既有分类重跑的完整命令，避免调用方把本码
+            # 误判为状态机 E007（通用模板含 <current>/<event_type> 等占位符）。
+            redirect = (
+                f"python .orchd/__main__.py done --task {tid} "
+                f"--changelog-category {existing.category} "
+                "--allow-changelog-collision"
             )
-        raise _error(
-            f"同一任务在每个落地面只能有一条片段：{task_id} 已有 {existing.rel_path}"
-            f"（分类 {existing.category}），不能再写 {rel_path}（分类 {category}）",
-            path=rel_path,
-            existing=existing.rel_path,
-            existing_category=existing.category,
-            desired_category=category,
+            raise _error(
+                f"同一任务在每个落地面只能有一条片段：{tid} 已有 {existing.rel_path}"
+                f"（分类 {existing.category}），不能再写 {rel_path}（分类 {category}）",
+                code="changelog_landing_conflict",
+                reason="changelog_landing_conflict",
+                hint=(
+                    f"片段分类由 done 单通道决定：本任务已落在分类 {existing.category}"
+                    f"（{existing.rel_path}），按既有分类重跑即可写入——{redirect}；"
+                    "若既有片段分类确属错误，禁止手写/手改/手删片段文件"
+                    "（rules/surfaces.md §3），由引擎侧处置后再 done"
+                ),
+                command=redirect,
+                path=rel_path,
+                existing=existing.rel_path,
+                existing_category=existing.category,
+                desired_category=category,
+            )
+        return _handle_collision(
+            root,
+            spec,
+            tid,
+            existing.rel_path,
+            existing.line.strip(),
+            line,
+            policy,
+            category=category,
         )
     if path.exists():
         try:
             current = path.read_text(encoding=FRAGMENT_ENCODING)
         except (OSError, UnicodeDecodeError) as exc:
             raise _error(f"既有片段不可读：{rel_path}", path=rel_path, detail=str(exc)) from exc
-        if current == text:
-            return {"path": rel_path, "created": False, "line": line}
+        current_line = current.strip()
+        if current == line + "\n" or current.strip() == line.strip():
+            return {"path": rel_path, "created": False, "line": line, "action": "idempotent"}
+        return _handle_collision(
+            root,
+            spec,
+            tid,
+            rel_path,
+            current_line,
+            line,
+            policy,
+            category=category,
+            raw=current,
+        )
+    _atomic_write_text(path, line + "\n")
+    return {"path": rel_path, "created": True, "line": line, "action": "created"}
+
+
+def _handle_collision(
+    root: Path,
+    spec: SurfaceSpec,
+    task_id: str,
+    rel_path: str,
+    existing: str,
+    desired: str,
+    policy: str,
+    *,
+    category: str,
+    raw: str | None = None,
+) -> dict[str, Any]:
+    """既有片段与本次内容不同时按策略处理（审计 + 落盘）。"""
+    if policy == COLLISION_ERROR:
+        _record_collision(
+            root,
+            task_id=task_id,
+            surface=spec.name,
+            action="error",
+            path=rel_path,
+            existing=existing,
+            desired=desired,
+        )
         raise _error(
             f"片段已存在且内容不同：{rel_path}",
+            code="changelog_collision",
             path=rel_path,
-            existing=current.strip(),
-            desired=line,
+            existing=existing,
+            desired=desired,
+            command=_collision_command(task_id, COLLISION_REPLACE),
+            hint=(
+                "选择处理策略：--allow-changelog-collision（等价 replace）重写；"
+                "--changelog-collision append 追加到既有行尾；"
+                "保持默认 error 则先手工确认既有片段"
+            ),
         )
-    _atomic_write_text(path, text)
-    return {"path": rel_path, "created": True, "line": line}
+    if raw is not None and raw.strip().count("\n") > 0:
+        # 既有片段本身多行/非法：append 无法保证单行契约，要求 replace。
+        raise _error(
+            f"既有片段格式非法，append 无法合并：{rel_path}",
+            code="changelog_collision_invalid",
+            path=rel_path,
+            existing=existing[:120],
+            command=_collision_command(task_id, COLLISION_REPLACE),
+        )
+    target = desired
+    action = COLLISION_REPLACE
+    if policy == COLLISION_APPEND:
+        target = _merge_append_line(spec, task_id, existing, desired)
+        action = COLLISION_APPEND
+    path = Path(root) / rel_path
+    previous = raw
+    if previous is None:
+        try:
+            previous = path.read_text(encoding=FRAGMENT_ENCODING)
+        except (OSError, UnicodeDecodeError):  # pragma: no cover - 读取失败退回已知行
+            previous = existing + "\n"
+    _atomic_write_text(path, target + "\n")
+    _record_collision(
+        Path(root),
+        task_id=task_id,
+        surface=spec.name,
+        action=action,
+        path=rel_path,
+        existing=existing,
+        desired=target,
+    )
+    return {
+        "path": rel_path,
+        "created": False,
+        "line": target,
+        "action": action,
+        "category": category,
+        "previous": previous,
+    }
 
 
 def prepare_entries(
@@ -870,24 +1745,89 @@ def prepare_entries(
     return prepared
 
 
-def write_entries(project_root: Path | str, entries: Iterable[SurfaceEntry]) -> list[str]:
-    """逐条写片段，返回**本次新写**的仓库相对路径（已存在同内容不计）。"""
+def write_entries(
+    project_root: Path | str,
+    entries: Iterable[SurfaceEntry],
+    *,
+    collision: str | None = COLLISION_ERROR,
+) -> list[str]:
+    """逐条写片段，返回**本次新建**的仓库相对路径（既有片段改写不计入）。
+
+    回滚路径（done 失败）只删除本次新建文件；``replace``/``append`` 改写的
+    既有片段由 :func:`restore_fragments` 恢复原文，避免误删已提交内容。
+    需要改写明细时用 :func:`write_entries_with_report`。
+    """
+    return write_entries_with_report(project_root, entries, collision=collision)["new_files"]
+
+
+def write_entries_with_report(
+    project_root: Path | str,
+    entries: Iterable[SurfaceEntry],
+    *,
+    collision: str | None = COLLISION_ERROR,
+) -> dict[str, Any]:
+    """逐条写片段并返回明细：``new_files`` / ``rewritten`` / ``touched``。
+
+    ``rewritten`` 每项为 ``{"path", "previous"}``，供 done 失败时恢复原文。
+    """
     root = Path(project_root)
     specs = load_surfaces(root)
-    created: list[str] = []
+    touched: list[str] = []
+    new_files: list[str] = []
+    rewritten: list[dict[str, str]] = []
     try:
         for entry in entries:
             spec = specs.get(entry.surface)
             if spec is None:
                 raise _error(f"未知落地面：{entry.surface!r}", surface=entry.surface)
-            result = write_fragment(root, spec, entry.task_id, entry.category, entry.summary)
+            result = write_fragment(
+                root,
+                spec,
+                entry.task_id,
+                entry.category,
+                entry.summary,
+                collision=collision,
+            )
             if result["created"]:
-                created.append(result["path"])
+                new_files.append(result["path"])
+            if result.get("action") in (COLLISION_REPLACE, COLLISION_APPEND):
+                rewritten.append(
+                    {"path": result["path"], "previous": str(result.get("previous") or "")}
+                )
+            if result["created"] or result.get("action") in (
+                COLLISION_REPLACE,
+                COLLISION_APPEND,
+            ):
+                touched.append(result["path"])
     except BaseException:
-        # 失败时回滚本次已写文件（AC2/AC4：不留半写残留），原始异常照常上抛。
-        discard_new_fragments(root, created)
+        # 失败时只回滚本次**新建**的片段（replace/append 改写由调用侧恢复原文）。
+        discard_new_fragments(root, new_files)
         raise
-    return created
+    return {"new_files": new_files, "rewritten": rewritten, "touched": touched}
+
+
+def restore_fragments(
+    project_root: Path | str,
+    rewritten: Iterable[Mapping[str, Any]],
+    *,
+    commit_landed: bool = False,
+) -> list[str]:
+    """把 ``write_entries_with_report`` 记下的改写片段恢复为原文（已提交则跳过）。"""
+    if commit_landed:
+        return []
+    root = Path(project_root)
+    restored: list[str] = []
+    for item in rewritten:
+        rel = str(item.get("path") or "")
+        previous = item.get("previous")
+        if not rel or previous is None:
+            continue
+        try:
+            _atomic_write_text(root / rel, str(previous))
+        except OSError:  # pragma: no cover - 回滚失败不覆盖原始异常
+            continue
+        restored.append(rel)
+    return restored
 
 
 def discard_new_fragments(
@@ -993,6 +1933,7 @@ def _scan_fragments_dir(base: Path, spec: SurfaceSpec) -> FragmentScan:
         except OrchdError:
             invalid.append(rel_path)
             continue
+        line = normalize_entry_line(spec, task_id, line)
         if task_id in fragments:
             # 同任务多片段（跨分类/重复文件名）一律非法，禁止静默覆盖（设计 §5）。
             invalid.append(rel_path)
@@ -1137,19 +2078,12 @@ def existing_fragment_rel_paths(
     *,
     name: str | None = None,
 ) -> list[str]:
-    """列出该任务在任一片段面下**已存在**的片段相对路径（done 重试放行用）。"""
-    root = Path(project_root)
-    specs = load_surfaces(root)
-    selected = [specs[name]] if name is not None else list(specs.values())
-    out: list[str] = []
-    for spec in selected:
-        if spec.mode != "fragments":
-            continue
-        for category in spec.categories:
-            rel_path = fragment_rel_path(spec, task_id, category)
-            if (root / rel_path).is_file():
-                out.append(rel_path)
-    return sorted(dict.fromkeys(out))
+    """列出该任务在任一片段面下**已存在**的片段相对路径（done 重试放行用）。
+
+    D5-2：命名统一委托 :func:`task_fragment_exempt_paths`（内部只经
+    :func:`fragment_path`），不再在本函数拼接分类后缀。
+    """
+    return task_fragment_exempt_paths(project_root, task_id, name=name)
 
 # ── generated 面受控刷新声明（task-surface-refresh-channel）──────────────
 # 背景：S3 准入把 generated 面的写集声明彻底关死（防 LLM 手改生成物），但合法

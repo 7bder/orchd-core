@@ -8,9 +8,11 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
+from orchd.surface_writer import EXACT_TEXT, write_text_surface
 from orchd.worktree.bindings import (
     _TASK_WT_PREFIX, _task_wt_name, load_bindings, unbind_task_wt,
 )
@@ -73,7 +75,9 @@ def _l4_bundle_patch(
         )
         if diff.returncode == 0:
             patch_target = backup_dir / "rescue.patch"
-            patch_target.write_text(diff.stdout or "", encoding="utf-8")
+            write_text_surface(
+                patch_target, diff.stdout or "", format=EXACT_TEXT
+            )
             patch_path = str(patch_target)
         else:
             errors.append(
@@ -89,7 +93,9 @@ def _l4_bundle_patch(
         )
         if st.returncode == 0:
             status_target = backup_dir / "rescue-status.txt"
-            status_target.write_text(st.stdout or "", encoding="utf-8")
+            write_text_surface(
+                status_target, st.stdout or "", format=EXACT_TEXT
+            )
             status_path = str(status_target)
         else:
             errors.append(
@@ -131,22 +137,189 @@ def _l4_bundle_patch(
 
 
 
-def _classify_remove_failure(err_text: str | None, engine_cwd_inside: bool) -> str | None:
-    """worktree 移除失败归因（task-review-submit-mainwt-guidance）。
+# task-worktree-recycle-handle AC2：句柄/权限类失败标记**不得**只认英文。
+# Windows 的 git 输出会随系统 locale 本地化（中文「拒绝访问」/「另一个程序正在
+# 使用此文件」），拿 "permission denied" 当唯一开关会让归因在中文环境恒空。
+_HANDLE_FAILURE_MARKERS = (
+    "permission denied",
+    "access is denied",
+    "access denied",
+    "cannot access the file",
+    "process cannot access the file",
+    "being used by another process",
+    "拒绝访问",
+    "权限不足",
+    "无法访问",
+    "另一个程序正在使用此文件",
+    "正在使用此文件",
+    "进程无法访问",
+    "winerror 5",
+    "winerror 32",
+    "ebusy",
+    "eperm",
+    "eacces",
+)
 
-    ``Permission denied`` 且引擎自身 cwd 当时不在待删目录内 → 持有者极可能是
-    调用方 shell 的 cwd（协议要求认领/审查在任务分支执行，review 提交时调用方
-    常仍站在任务目录内，Windows 下删 cwd 确定性失败）→ ``cwd_held_by_caller``。
-    引擎自身曾在目录内（已自愈仍失败）则归外部句柄（杀毒/索引），返回 None
-    走通用失败通道。
+
+def _classify_remove_failure(err_text: str | None, engine_cwd_inside: bool) -> str | None:
+    """worktree 移除失败归因（task-review-submit-mainwt-guidance / recycle-handle）。
+
+    句柄/权限类失败（英文或本地化文案，见 :data:`_HANDLE_FAILURE_MARKERS`）：
+
+    - 引擎自身 cwd 当时不在待删目录内 → 持有者极可能是调用方 shell 的 cwd
+      （协议要求认领/审查在任务分支执行，review 提交时调用方常仍站在任务
+      目录内，Windows 下删 cwd 确定性失败）→ ``cwd_held_by_caller``；
+    - 引擎自身曾在目录内（已自愈仍失败）→ 归外部句柄（杀毒/索引/编辑器）
+      → ``external_handle``。
+
+    非句柄类失败（未知原因）返回 None，走通用失败通道。
 
     Returns:
-        ``"cwd_held_by_caller"`` 或 None（通用失败）。
+        ``"cwd_held_by_caller"`` / ``"external_handle"`` / None。
     """
-    if "permission denied" in (err_text or "").lower() and not engine_cwd_inside:
-        return "cwd_held_by_caller"
-    return None
+    lowered = (err_text or "").lower()
+    if not any(marker in lowered for marker in _HANDLE_FAILURE_MARKERS):
+        return None
+    return "external_handle" if engine_cwd_inside else "cwd_held_by_caller"
 
+
+
+
+# P7 编排下沉 AC3：回收前主动切出 + 句柄检测有限重试。
+_HANDLE_RETRY_ATTEMPTS = 3
+_HANDLE_RETRY_DELAY_S = 0.2
+_HANDLE_PROBE_SUFFIX = ".orchd-probe-"
+
+
+def _path_within(child: Path, parent: Path) -> bool:
+    """路径包含判定（Windows 大小写不敏感：normcase 双侧一致）。"""
+    try:
+        child_s = os.path.normcase(str(child.resolve()))
+        parent_s = os.path.normcase(str(parent.resolve()))
+    except OSError:
+        return False
+    return child_s == parent_s or child_s.startswith(parent_s + os.sep)
+
+
+def _escape_task_dir(wt_path: Path, stable_wt: Path | None) -> dict[str, Any]:
+    """回收前主动切出任务目录（优先进主工作树，其次任务目录父目录）。
+
+    Windows 下进程 cwd 会锁定目录，任何删除（git worktree remove / rmtree）
+    都会确定性 PermissionError。cwd 不在任务目录内时零操作。
+    """
+    record: dict[str, Any] = {
+        "escaped": False, "from": None, "to": None, "via": None, "reason": None,
+    }
+    try:
+        current = Path.cwd().resolve()
+    except OSError:
+        record["reason"] = "cwd_unresolved"
+        return record
+    record["from"] = str(current)
+    if not _path_within(current, wt_path):
+        record["reason"] = "cwd_outside"
+        return record
+    for via, target in (("stable_worktree", stable_wt), ("parent_dir", wt_path.parent)):
+        if target is None:
+            continue
+        try:
+            if not target.is_dir():
+                continue
+            os.chdir(str(target))
+        except OSError:
+            continue
+        record.update({"escaped": True, "to": str(target), "via": via})
+        return record
+    record["reason"] = "no_escape_target"
+    return record
+
+
+def _dir_handle_holders(path: Path) -> list[str]:
+    """Windows 句柄占用检测：逐文件 rename 探针（立即改回，不改内容/路径）。"""
+    holders: list[str] = []
+    try:
+        files = sorted(item for item in path.rglob("*") if item.is_file())
+    except OSError:
+        return holders
+    for item in files:
+        probe = item.with_name(f"{item.name}{_HANDLE_PROBE_SUFFIX}{os.getpid()}")
+        try:
+            os.rename(str(item), str(probe))
+        except OSError:
+            holders.append(str(item.relative_to(path)))
+            continue
+        try:
+            os.rename(str(probe), str(item))
+        except OSError:
+            holders.append(str(item.relative_to(path)))
+    return holders
+
+
+def _rmtree_with_handle_retry(
+    path: Path,
+    *,
+    attempts: int = _HANDLE_RETRY_ATTEMPTS,
+    delay: float = _HANDLE_RETRY_DELAY_S,
+) -> dict[str, Any]:
+    """目录树删除 + 句柄检测有限重试；返回尝试次数 / 持有者 / 末次错误。"""
+    errors: list[str] = []
+    holders: list[str] = []
+    used = 0
+    for attempt in range(1, max(1, attempts) + 1):
+        used = attempt
+        try:
+            shutil.rmtree(str(path))
+            return {
+                "removed": True, "attempts": used, "holders": holders, "errors": errors,
+            }
+        except OSError as exc:
+            errors.append(f"{type(exc).__name__}: {exc}"[:300])
+            if not path.exists():
+                break
+            holders = _dir_handle_holders(path)
+            if attempt < attempts:
+                time.sleep(delay)
+                continue
+            break
+    return {
+        "removed": not path.exists(), "attempts": used,
+        "holders": holders, "errors": errors,
+    }
+
+
+def _retry_worktree_remove(
+    wt_path: Path,
+    stable_wt: Path | None,
+    *,
+    attempts: int = _HANDLE_RETRY_ATTEMPTS,
+    delay: float = _HANDLE_RETRY_DELAY_S,
+) -> dict[str, Any]:
+    """git worktree remove 失败后的句柄检测 + 有限重试（每次先切出任务目录）。"""
+    info: dict[str, Any] = {
+        "attempts": 0, "holders": [], "errors": [], "escaped": None, "proc": None,
+    }
+    for attempt in range(1, max(1, attempts) + 1):
+        info["attempts"] = attempt
+        if attempt > 1:
+            time.sleep(delay)
+        escape = _escape_task_dir(wt_path, stable_wt)
+        if escape["escaped"]:
+            info["escaped"] = escape
+        info["holders"] = _dir_handle_holders(wt_path) if wt_path.exists() else []
+        try:
+            proc = subprocess.run(
+                ["git", "worktree", "remove", str(wt_path)],
+                cwd=str(stable_wt) if stable_wt is not None and stable_wt.exists() else None,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+        except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+            info["errors"].append(f"{type(exc).__name__}: {exc}"[:300])
+            continue
+        info["proc"] = proc
+        if proc.returncode == 0:
+            return info
+        info["errors"].append(((proc.stderr or "") or (proc.stdout or "")).strip()[:300])
+    return info
 
 
 def _tx_step_remove_worktree(
@@ -192,34 +365,28 @@ def _tx_step_remove_worktree(
     try:
         _cur_cwd = Path.cwd().resolve()
         _original_cwd = _cur_cwd
-        _wt_resolved = wt_path.resolve()
-        # 与 guard_task_root 同口径（task-worktree-residual-self-heal）：双侧
-        # normcase，Windows 路径大小写不一致时不再漏判自愈。
-        _cwd_inside = (
-            os.path.normcase(str(_cur_cwd)) == os.path.normcase(str(_wt_resolved))
-            or str(os.path.normcase(str(_cur_cwd))).startswith(
-                str(os.path.normcase(str(_wt_resolved))) + os.sep)
-        )
     except OSError:
-        _cwd_inside = False
-    if _cwd_inside and stable_wt and stable_wt.exists():
-        try:
-            os.chdir(str(stable_wt))
-            cwd_self_healed = True
-        except OSError:
-            cwd_self_healed = False
+        _cur_cwd = None
+    _cwd_inside = bool(_cur_cwd is not None and _path_within(_cur_cwd, wt_path))
+    _escape_info: dict[str, Any] | None = None
+    if _cwd_inside:
+        # W-7 + P7 AC3：回收前主动切出（主工作树优先，其次父目录），释放目录锁。
+        _escape_info = _escape_task_dir(wt_path, stable_wt)
+        cwd_self_healed = bool(_escape_info["escaped"])
     if cwd_self_healed:
         recycle_log.append({
             "action": "cwd_self_heal",
             "task_id": task_id,
-            "from": str(_cur_cwd),
-            "to": str(stable_wt),
+            "from": _escape_info["from"],
+            "to": _escape_info["to"],
+            "via": _escape_info.get("via"),
             "actor": actor,
         })
     remove_error: str | None = None
     _remove_reason: str | None = None
     registry_pruned: bool | None = None
     _dirty_snapshot: dict[str, Any] | None = None
+    _handle_retry_info: dict[str, Any] | None = None
     # 五级降级状态（task-cont-dirty-worktree-ladder）：默认 L1；触梯后记录
     # 最终落点与救援产物，供 remove_task_wt 透出（rescue_ref / isolated_to 等）。
     ladder_level = "L1"
@@ -266,6 +433,47 @@ def _tx_step_remove_worktree(
                     remove_error = (proc.stderr or proc.stdout or "").strip()[:300]
                     _remove_reason = _classify_remove_failure(
                         proc.stderr or proc.stdout or "", _cwd_inside)
+                    # P7 AC3：非脏路径才做句柄检测 + 有限重试——脏数据一律走
+                    # L2/L3/L4 保全通道，重试不得越过数据零丢失边界。
+                    _handle_retry_info = _retry_worktree_remove(wt_path, stable_wt)
+                    _retry_proc = _handle_retry_info["proc"]
+                    if (
+                        _handle_retry_info["attempts"] > 1
+                        or _handle_retry_info["holders"]
+                    ):
+                        recycle_log.append({
+                            "action": "handle_retry",
+                            "task_id": task_id,
+                            "attempts": _handle_retry_info["attempts"],
+                            "holders": _handle_retry_info["holders"][:20],
+                            "escaped": _handle_retry_info.get("escaped"),
+                            "succeeded": bool(
+                                _retry_proc is not None and _retry_proc.returncode == 0
+                            ),
+                            "actor": actor,
+                        })
+                    if _retry_proc is not None and _retry_proc.returncode == 0:
+                        proc = _retry_proc
+                        remove_error = None
+                        _remove_reason = None
+                    elif wt_path.exists() and (
+                        _remove_reason or _handle_retry_info["holders"]
+                    ):
+                        # task-worktree-recycle-handle AC1：干净但删不掉（句柄 /
+                        # 权限 / 杀毒扫描）不再以 removed=False 直接收口——句柄
+                        # 重试耗尽后升入五级降级，L3 起（目录隔离不销毁数据），
+                        # 仍失败再走 L4 bundle+patch、L5 原地保留 + residual。
+                        ladder_level = "L3"
+                        recycle_log.append({
+                            "action": "ladder_handle_fallback",
+                            "task_id": task_id,
+                            "level": "L3",
+                            "reason": _remove_reason or "external_handle",
+                            "attempts": _handle_retry_info["attempts"],
+                            "holders": _handle_retry_info["holders"][:20],
+                            "error": remove_error,
+                            "actor": actor,
+                        })
                 else:
                     _remove_record_discarded = (
                         list(_dirty_snapshot["files"])
@@ -374,96 +582,104 @@ def _tx_step_remove_worktree(
                                 "error": _rescue.get("error"),
                                 "actor": actor,
                             })
-                    if not removed and ladder_level in ("L2", "L3"):
-                        # L3：整目录隔离到 .orchd/.doctor-backup/worktrees/。
-                        assert stable_wt is not None
-                        _iso = _l3_isolate_dir(
-                            wt_path, _backup_root(stable_wt), task_id)
-                        if _iso["ok"]:
-                            ladder_level = "L3"
-                            isolated_to = str(_iso["target"])
-                            removed = True
-                            recycle_log.append({
-                                "action": "ladder_isolate",
-                                "task_id": task_id,
-                                "level": "L3",
-                                "target": isolated_to,
-                                "actor": actor,
-                            })
-                            # 隔离后 recorded path 已消失 → prune 收敛陈旧登记
-                            #（否则 task/* 分支名被占用，后继删分支失败）。
-                            try:
-                                pr = subprocess.run(
-                                    ["git", "-C", str(stable_wt), "worktree",
-                                     "prune"],
-                                    capture_output=True, encoding="utf-8",
-                                    errors="replace", timeout=_GIT_TIMEOUT,
-                                )
-                                registry_pruned = pr.returncode == 0
-                            except (subprocess.SubprocessError, FileNotFoundError,
-                                    OSError):
-                                registry_pruned = False
-                        else:
-                            ladder_level = "L4"
-                            recycle_log.append({
-                                "action": "ladder_isolate_failed",
-                                "task_id": task_id,
-                                "level": "L4",
-                                "error": _iso.get("error"),
-                                "actor": actor,
-                            })
-                    if not removed and ladder_level == "L4":
-                        # L4：bundle+patch 备份后重试清理（rmtree）。
-                        assert stable_wt is not None
-                        _b = _l4_bundle_patch(
-                            wt_path, _backup_root(stable_wt), task_id,
-                            snapshot=_dirty_snapshot)
-                        rescue_backup_dir = _b.get("dir")
+            if not removed and ladder_level in ("L2", "L3"):
+                # L3：整目录隔离到 .orchd/.doctor-backup/worktrees/。
+                assert stable_wt is not None
+                _iso = _l3_isolate_dir(
+                    wt_path, _backup_root(stable_wt), task_id)
+                if _iso["ok"]:
+                    ladder_level = "L3"
+                    isolated_to = str(_iso["target"])
+                    removed = True
+                    recycle_log.append({
+                        "action": "ladder_isolate",
+                        "task_id": task_id,
+                        "level": "L3",
+                        "target": isolated_to,
+                        "actor": actor,
+                    })
+                    # 隔离后 recorded path 已消失 → prune 收敛陈旧登记
+                    #（否则 task/* 分支名被占用，后继删分支失败）。
+                    try:
+                        pr = subprocess.run(
+                            ["git", "-C", str(stable_wt), "worktree",
+                             "prune"],
+                            capture_output=True, encoding="utf-8",
+                            errors="replace", timeout=_GIT_TIMEOUT,
+                        )
+                        registry_pruned = pr.returncode == 0
+                    except (subprocess.SubprocessError, FileNotFoundError,
+                            OSError):
+                        registry_pruned = False
+                else:
+                    ladder_level = "L4"
+                    recycle_log.append({
+                        "action": "ladder_isolate_failed",
+                        "task_id": task_id,
+                        "level": "L4",
+                        "error": _iso.get("error"),
+                        "actor": actor,
+                    })
+            if not removed and ladder_level == "L4":
+                # L4：bundle+patch 备份后重试清理（rmtree）。
+                assert stable_wt is not None
+                _b = _l4_bundle_patch(
+                    wt_path, _backup_root(stable_wt), task_id,
+                    snapshot=_dirty_snapshot)
+                rescue_backup_dir = _b.get("dir")
+                recycle_log.append({
+                    "action": "ladder_bundle",
+                    "task_id": task_id,
+                    "level": "L4",
+                    "dir": _b.get("dir"),
+                    "bundle": _b.get("bundle"),
+                    "patch": _b.get("patch"),
+                    "status_file": _b.get("status_file"),
+                    "files_dir": _b.get("files_dir"),
+                    "manifest": _b.get("manifest"),
+                    "mirrored_files": _b.get("mirrored_files"),
+                    "bundle_ok": _b["ok"],
+                    "errors": _b.get("errors"),
+                    "actor": actor,
+                })
+                if _b["ok"]:
+                    _l4_rm = _rmtree_with_handle_retry(wt_path)
+                    removed = bool(_l4_rm["removed"])
+                    if _l4_rm["attempts"] > 1 or _l4_rm["holders"]:
                         recycle_log.append({
-                            "action": "ladder_bundle",
+                            "action": "handle_retry",
                             "task_id": task_id,
-                            "level": "L4",
-                            "dir": _b.get("dir"),
-                            "bundle": _b.get("bundle"),
-                            "patch": _b.get("patch"),
-                            "status_file": _b.get("status_file"),
-                            "files_dir": _b.get("files_dir"),
-                            "manifest": _b.get("manifest"),
-                            "mirrored_files": _b.get("mirrored_files"),
-                            "bundle_ok": _b["ok"],
-                            "errors": _b.get("errors"),
+                            "phase": "l4_rmtree",
+                            "attempts": _l4_rm["attempts"],
+                            "holders": _l4_rm["holders"][:20],
+                            "succeeded": removed,
                             "actor": actor,
                         })
-                        if _b["ok"]:
-                            try:
-                                shutil.rmtree(str(wt_path))
-                                removed = not wt_path.exists()
-                            except OSError as exc:
-                                remove_error = (
-                                    f"{type(exc).__name__}: {exc}"[:300])
-                            if removed:
-                                try:
-                                    pr = subprocess.run(
-                                        ["git", "-C", str(stable_wt), "worktree",
-                                         "prune"],
-                                        capture_output=True, encoding="utf-8",
-                                        errors="replace", timeout=_GIT_TIMEOUT,
-                                    )
-                                    registry_pruned = pr.returncode == 0
-                                except (subprocess.SubprocessError,
-                                        FileNotFoundError, OSError):
-                                    registry_pruned = False
-                    if not removed and ladder_level in ("L4", "L5"):
-                        # L5：原地保留 + manual notice（数据零丢失，等人工处置）。
-                        ladder_level = "L5"
-                        recycle_log.append({
-                            "action": "ladder_preserve_in_place",
-                            "task_id": task_id,
-                            "level": "L5",
-                            "target": str(wt_path),
-                            "error": remove_error,
-                            "actor": actor,
-                        })
+                    if not removed and _l4_rm["errors"]:
+                        remove_error = _l4_rm["errors"][-1]
+                    if removed:
+                        try:
+                            pr = subprocess.run(
+                                ["git", "-C", str(stable_wt), "worktree",
+                                 "prune"],
+                                capture_output=True, encoding="utf-8",
+                                errors="replace", timeout=_GIT_TIMEOUT,
+                            )
+                            registry_pruned = pr.returncode == 0
+                        except (subprocess.SubprocessError,
+                                FileNotFoundError, OSError):
+                            registry_pruned = False
+            if not removed and ladder_level in ("L4", "L5"):
+                # L5：原地保留 + manual notice（数据零丢失，等人工处置）。
+                ladder_level = "L5"
+                recycle_log.append({
+                    "action": "ladder_preserve_in_place",
+                    "task_id": task_id,
+                    "level": "L5",
+                    "target": str(wt_path),
+                    "error": remove_error,
+                    "actor": actor,
+                })
             removed = removed or proc.returncode == 0
         else:
             # W-8 / R-35：目录本就不存在时仍收敛 git 登记——陈旧登记会占用
@@ -486,10 +702,12 @@ def _tx_step_remove_worktree(
         if isinstance(exc, PermissionError):
             _remove_reason = _classify_remove_failure(str(exc), _cwd_inside)
     finally:
-        # W-7：os.chdir 是进程级副作用，移除阶段结束即恢复调用方原 cwd。原 cwd 已被
-        # 本次回收删除（常见情形）时保持 stable_wt，避免把进程放进失效目录；后续
-        # git 调用一律显式 -C stable_wt，不依赖进程 cwd。
-        if cwd_self_healed and _original_cwd is not None:
+        # W-7：恢复调用方原 cwd，但**绝不能**恢复进正在回收（或已降级保留）的任务
+        # 目录：Windows 下目录是任何进程的 cwd 时无法 rename/rmtree，恢复等于自己
+        # 重新锁住回收目标，后面的 residual_clean 必然 WinError 32。原 cwd 在任务
+        # 目录内时保持 stable_wt；后续 git 调用一律显式 -C stable_wt。
+        if (cwd_self_healed and _original_cwd is not None
+                and not _path_within(_original_cwd, wt_path)):
             try:
                 if _original_cwd.is_dir():
                     os.chdir(str(_original_cwd))
@@ -513,6 +731,11 @@ def _tx_step_remove_worktree(
     elif _remove_record_discarded:
         # 救援路径：同一份快照是「被保全」而非「被丢弃」，字段名不撒谎。
         _remove_record["dirty_files"] = _remove_record_discarded
+    if _handle_retry_info is not None:
+        if _handle_retry_info["attempts"] > 1:
+            _remove_record["handle_retry_attempts"] = _handle_retry_info["attempts"]
+        if _handle_retry_info["holders"]:
+            _remove_record["handle_holders"] = _handle_retry_info["holders"][:20]
     if registry_pruned is not None:
         _remove_record["registry_pruned"] = registry_pruned
     if ladder_level != "L1" or rescue_ref or isolated_to or rescue_backup_dir:
@@ -527,6 +750,9 @@ def _tx_step_remove_worktree(
     # P0-19：Windows 下 git worktree remove 可能删除内容但残留空目录
     # （文件句柄 / .lock / 杀毒扫描导致目录删除不完整）。best-effort 清理残留。
     # L5（原地保留）不清理：目录是唯一的数据保全副本，rmtree 会销毁救援底线。
+    # 残留清理前再次确保进程 cwd 不在目标目录——否则 rmdir/rmtree 自己就会被
+    # 本次进程锁住（finally 已按 _path_within 守卫，这里是第二道防线）。
+    _escape_task_dir(wt_path, stable_wt)
     residual_cleaned = False
     if (
         wt_path.exists()
@@ -538,13 +764,19 @@ def _tx_step_remove_worktree(
             wt_path.rmdir()
             residual_cleaned = True
         except OSError:
-            # 非空目录或权限问题 → 尝试 rmtree（兜底，可能因杀毒/句柄失败）
-            try:
-                shutil.rmtree(str(wt_path), ignore_errors=True)
-                if not wt_path.exists():
-                    residual_cleaned = True
-            except Exception:
-                pass
+            # 非空目录 / 句柄占用 → 句柄检测 + 有限重试（P7 AC3）
+            _residual_rm = _rmtree_with_handle_retry(wt_path)
+            residual_cleaned = bool(_residual_rm["removed"])
+            if _residual_rm["attempts"] > 1 or _residual_rm["holders"]:
+                recycle_log.append({
+                    "action": "handle_retry",
+                    "task_id": task_id,
+                    "phase": "residual_clean",
+                    "attempts": _residual_rm["attempts"],
+                    "holders": _residual_rm["holders"][:20],
+                    "succeeded": residual_cleaned,
+                    "actor": actor,
+                })
     if residual_cleaned:
         recycle_log.append({
             "action": "residual_clean",
@@ -569,8 +801,8 @@ def _tx_step_remove_worktree(
                 "command": "python .orchd/__main__.py doctor",
                 "reason_hint": "recycle_ladder_exhausted",
                 "hint": (
-                    "脏 worktree 五级降级全部失败（L2 救援提交 / L3 目录隔离 / "
-                    "L4 bundle+patch 均未成功），目录已原地保留、未提交改动零丢失。"
+                    "worktree 回收五级降级全部失败（L3 目录隔离 / L4 bundle+patch / "
+                    "L5 原地保留均未成功），目录已原地保留、数据零丢失。"
                     "请人工检查句柄占用（杀毒/索引/打开的编辑器）后处置：释放句柄后"
                     "重跑回收，或手动备份目录内容后删除；勿直接 force 丢弃"
                 ),

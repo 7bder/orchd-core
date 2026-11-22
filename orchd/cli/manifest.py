@@ -39,11 +39,13 @@ COMMANDS: tuple[CommandMeta, ...] = (
     CommandMeta("merge-ack", ("--task",), False, True, "merge_warning 人工销账"),
     CommandMeta("restore", ("--path",), False, True, "受管工作树还原"),
     CommandMeta("request", ("--sort", "--phase"), True, False, "获取下一个候选任务"),
-    CommandMeta("claim", ("--task", "--type", "--confirm"), False, True, "认领任务"),
-    CommandMeta("done", ("--task", "--changes"), False, True, "报告任务完成"),
+    CommandMeta("claim", ("--task", "--as", "--type", "--confirm"), False, True,
+                "认领任务"),
+    CommandMeta("done", ("--task", "--changes", "--response-file"), False, True,
+                "报告任务完成（--response-file 原子落盘完整响应）"),
     CommandMeta("review", ("--task", "--type", "--verdict"), False, True, "提交审查结果"),
     CommandMeta("pool", (), True, False, "列出就绪池"),
-    CommandMeta("status", ("--text", "--audit-task"), True, False, "全局状态快照"),
+    CommandMeta("status", ("--text", "--audit-task", "--audit-dag"), True, False, "全局状态快照"),
     CommandMeta("show", ("<task-id>",), True, False, "单任务卡面详情"),
     CommandMeta("watchdog", ("--timeout", "--takeover", "--full"),
                 False, False, "僵死任务巡检 / 接管"),
@@ -56,8 +58,14 @@ COMMANDS: tuple[CommandMeta, ...] = (
     CommandMeta("intake", (), False, True, "提交摄入产物"),
     CommandMeta("roadmap-land", ("<version>",), False, True, "ROADMAP 规划落地为 IDEAS"),
     CommandMeta("context-digest", (), True, False, "必读面内容哈希"),
+    CommandMeta("facts", ("--task", "--refresh"), True, False,
+                "L0 事实层派生投影（只读；--refresh 重算缓存）"),
+    CommandMeta("ledger", ("repair",), False, True,
+                "账本维护：ledger repair 单行 schema 修复/隔离"),
     CommandMeta("ledger-compact", ("--dry-run",), False, True, "终态事件归档"),
     CommandMeta("migrate", ("--dry-run",), False, True, "schema 版本前移"),
+    CommandMeta("upgrade", ("--path", "--check"), False, True,
+                "一站式 schema 升级（migrate+validate+doctor）"),
     CommandMeta("master-archive", (), False, True, "终态任务定义归档"),
     CommandMeta("storage-rollback", (), False, True, "sqlite→file 回滚"),
     CommandMeta("storage-recutover", ("--dry-run",), False, True, "回滚残留并账"),
@@ -78,12 +86,51 @@ COMMANDS: tuple[CommandMeta, ...] = (
     CommandMeta("guards", ("list", "check", "init"), False, False, "宿主 guard 配置与检查"),
     CommandMeta("deps", ("init", "check", "sync"), False, False, "依赖图真源"),
     CommandMeta("docs", ("list", "check", "write", "sync"), False, True, "契约文档产物清单与生成"),
+    CommandMeta("package", ("closure",), True, False,
+                "分发闭包静态推导与三类缺口检查（C-CLOSURE@1）"),
     CommandMeta(
         "surfaces",
         ("list", "validate", "check", "assemble"),
         False,
         True,
         "落地面登记与汇总：surfaces list / validate / check / assemble",
+    ),
+    # task-draft-check-command：任务卡编译器 Phase 0（draft check 只读诊断；
+    # draft compile 内存编译，--out 仅写被忽略的 .orchd/proposals/）。
+    CommandMeta(
+        "draft",
+        ("check", "compile"),
+        False,
+        False,
+        "任务卡草案诊断/编译：draft check（只读）/ draft compile（内存编译）",
+    ),
+    # task-design-cli-link：设计绑定机制命令面（design §7，14 子命令）。
+    # scaffold-cards / apply-cards 仅注册 parser，行为由 scaffold-reconcile 卡补齐。
+    CommandMeta(
+        "design",
+        ("new", "init", "adopt", "link", "unlink", "note", "approve", "exception",
+         "revise", "sync", "check", "status", "scaffold-cards", "apply-cards"),
+        False,
+        True,
+        "设计绑定：设计卡交付物、卡级 note/exception、引用绑定与校验（design §7）",
+    ),
+    # task-policy-limits-registry + task-waiver-ledger：策略阈值单一真源的只读
+    # 展示/自校验，以及放宽动作审批账（waive / waivers）。
+    CommandMeta(
+        "policy",
+        ("show", "check", "waive", "waivers"),
+        True,
+        False,
+        "策略阈值真源：policy show/check；放宽审批账：policy waive / waivers",
+    ),
+    # task-feature-manifest：特性清单真源命令面（features list / check，
+    # orchd 模块与 CLI 命令映射全覆盖门禁）。
+    CommandMeta(
+        "features",
+        ("list", "check"),
+        True,
+        False,
+        "特性清单：features list（稳定 id 全量声明）/ features check（映射全覆盖门禁）",
     ),
 )
 

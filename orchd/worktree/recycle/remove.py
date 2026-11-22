@@ -33,6 +33,10 @@ from .journal import (
     _tx_prune_registry,
 )
 
+from .cleanup import (
+    _failure_diagnostics,
+    _register_worktree_residual,
+)
 from .steps import (
     _tx_step_delete_branch,
     _tx_step_remove_worktree,
@@ -40,6 +44,72 @@ from .steps import (
 )
 
 
+
+
+def _residual_record(
+    *,
+    wt_path: Path,
+    removed: bool,
+    residual_cleaned: bool,
+    ladder: str,
+    remove_reason: str | None,
+    path_override: str | None = None,
+    error_text: str | None = None,
+    blockers: list[str] | None = None,
+    holder: str | None = None,
+) -> dict[str, Any]:
+    """构造回收残留诊断（AC1）：cause 与 ladder 必须可解释、可照做。
+
+    单独成函数是为了让「降级梯耗尽 → residual」这段判定可以被直接断言，
+    而不必在每个用例里拉起真实的 git worktree 删除流程。
+
+    D10-1：失败响应不止一句 ``reason``——同时带 ``errno`` / ``winerror`` /
+    ``blockers`` / ``holder``（至少一项非空），让 ``auto_clean_failed`` 的
+    error 有可定位原因（旧缺陷：失败记录只剩空 error）。
+    """
+    exhausted = ladder == "L5"
+    record: dict[str, Any] = {
+        "path": path_override or str(wt_path),
+        "removed": removed,
+        "residual_cleaned": residual_cleaned,
+        "ladder": ladder,
+        "cause": "ladder_exhausted" if exhausted else (remove_reason or "remove_failed"),
+        "reason": (
+            "worktree 回收五级降级全部失败（L3 目录隔离 / L4 bundle+patch "
+            "均未成功），目录已原地保留、数据零丢失，等待人工处置（见 post_action）"
+            if exhausted
+            else
+            "调用方 shell 的 cwd 仍位于待删目录，git worktree remove 被句柄占用拒绝"
+            "（切出目录后重试，或等下次引擎调用自动回收）"
+            if remove_reason == "cwd_held_by_caller"
+            else
+            "git worktree remove 被外部句柄/权限拒绝（杀毒、索引或打开的编辑器），"
+            "已尝试句柄重试与降级处置"
+            if remove_reason == "external_handle"
+            else (
+                "git worktree remove 未成功（常见于调用方 cwd 位于该 worktree 内，"
+                "或 Windows 文件句柄占用）"
+                if not removed
+                else "worktree 已注销但目录仍存在（残留空壳，Windows 句柄/杀毒扫描常见）"
+            )
+        ),
+        "hint": (
+            "退出该目录后重试回收；或运行 python .orchd/__main__.py doctor "
+            "查看 worktree_residual 项并执行 --fix 清理（若为句柄占用，先释放"
+            "杀毒/索引/编辑器句柄）"
+        ),
+        "doctor_check": "worktree_residual",
+    }
+    # 统一失败面（D2 / AC4）：诊断字段与 status/retryable 等并入，但**不覆盖**
+    # 本函数已写好的 cause/reason/hint（它们比通用兜底更精确）。
+    for key, value in _failure_diagnostics(
+        error_text=error_text,
+        blockers=blockers or [record["cause"]],
+        holder=holder,
+        stage=ladder,
+    ).items():
+        record.setdefault(key, value)
+    return record
 
 
 def remove_task_wt(
@@ -72,8 +142,8 @@ def remove_task_wt(
     ``discard_confirmed`` 双旗标齐备（CLI ``--discard-uncommitted --confirm``）
     才允许显式 force 丢弃（``discarded_uncommitted`` 语义 = 数据未保全即销毁）；
     ``force_recycle`` 只作用于未合并分支删除（``-D``），不承担丢弃脏工作区。
-    句柄占用 / 权限 / 未知原因一律不进梯，失败原因写入 ``recycle_log`` 与
-    ``residual``（可读、不静默）。
+    句柄占用 / 权限 / 未知原因导致的干净树失败也进梯（L3 起，隔离不销毁数据），
+    重试耗尽后以 ``residual`` 收口（cause + handle hint，可读、不静默）。
 
     稳定 cwd 闸（review W-7）：``stable_wt`` 必须是与待回收 worktree **不同**且真实
     存在的主工作树根（``main_worktree_root`` 探测失败会回退 ``project_root``，容器
@@ -181,6 +251,37 @@ def remove_task_wt(
             "reason": "unstable_main_worktree",
             "recycle_log": recycle_log,
         }
+
+    # ---- 工作树变更门（task-worktree-mutation-guard）----
+    # 早退守卫（状态 / in_review / stable）之后、删除动作之前：recycle 自带五级
+    # 降级保全，属脏树容忍动作（不因脏拒绝）；门负责快照 + patch 备份 + sha256
+    # 留痕，显式丢弃（双旗标）由下方梯执行，门此处只判定不丢弃。
+    from orchd.worktree.mutation import ACTION_RECYCLE, guarded_tree_mutation
+
+    mutation_gate = guarded_tree_mutation(
+        wt_path,
+        action=ACTION_RECYCLE,
+        command="recycle",
+        task_id=task_id,
+        require_clean=False,
+        discard_worktree=bool(discard_uncommitted and discard_confirmed),
+        discard_confirmed=discard_confirmed,
+        execute_discard=False,
+        mode="abandon",
+    )
+    recycle_log.append({
+        "action": "mutation_gate",
+        "task_id": task_id,
+        "decision": mutation_gate.get("decision"),
+        "reason": mutation_gate.get("reason"),
+        "clean": mutation_gate.get("clean"),
+        "changes": (mutation_gate.get("changes") or {}).get("files"),
+        "backup": {
+            "patch": (mutation_gate.get("backup") or {}).get("patch"),
+            "sha256": (mutation_gate.get("backup") or {}).get("sha256"),
+        },
+        "actor": actor,
+    })
 
     # ---- F4 事务 preamble：journal 载入 + 重放判定（task-worktree-recycle-tx）----
     # 早退守卫（状态 / in_review / stable）均在本行之前：journal 只在"即将执行
@@ -333,6 +434,7 @@ def remove_task_wt(
         "unbound": unbound.get("unbound", False),
         "branch_deleted": branch_deleted,
         "recycle_log": recycle_log,
+        "worktree_mutation": mutation_gate,
     }
     if unbind_error is not None:
         result["unbind_error"] = unbind_error
@@ -376,6 +478,26 @@ def remove_task_wt(
     # 返回 residual 标记并指向 worktree_residual 处置入口（禁止静默失败）。
     residual_dir = str(wt_path) if wt_path.exists() else None
     if not removed or residual_dir:
+        # D10-1：从事务日志里取回「最后一次移除失败」的可追证据——error 文本
+        # （WinError/Errno 解析源）、holders（已知占用者，最有力证据）与降级梯
+        # 失败阶段（blockers）。响应必须能回答「为什么删不掉」。
+        _last_remove_error: str | None = None
+        _remove_blockers: list[str] = []
+        _remove_holder: str | None = None
+        for _rec in reversed(recycle_log):
+            if not isinstance(_rec, dict):
+                continue
+            if _rec.get("handle_holders"):
+                _remove_holder = str(_rec["handle_holders"][0])
+            if _rec.get("holders") and _remove_holder is None:
+                _remove_holder = str(_rec["holders"][0])
+            if _last_remove_error is None and _rec.get("error"):
+                _last_remove_error = str(_rec["error"])
+            _action = str(_rec.get("action") or "")
+            if _action.startswith("ladder_") and _rec.get("error"):
+                _remove_blockers.append(f"{_action}:{_rec.get('level') or ''}")
+        if _remove_blockers:
+            _remove_blockers = list(dict.fromkeys(_remove_blockers))[:5]
         # task-recycle-observability：残留附诊断束——并发 git 进程数（复用
         # guard 计数，只读）、调用方 cwd/pid（句柄占用归因线索）。无 sysinternals
         # 不可得句柄持有者 PID，此处不做无据指认，只给可执行排查信息。
@@ -395,32 +517,34 @@ def remove_task_wt(
             _diag["caller_ppid"] = os.getppid()
         except (OSError, AttributeError):
             pass
-        result["residual"] = {
-            "path": residual_dir or str(wt_path),
-            "removed": removed,
-            "residual_cleaned": residual_cleaned,
-            "reason": (
-                "脏 worktree 五级降级全部失败（L2 救援提交 / L3 目录隔离 / "
-                "L4 bundle+patch 均未成功），目录已原地保留、未提交改动零丢失，"
-                "等待人工处置（见 post_action）"
-                if _ladder_level == "L5"
-                else
-                "调用方 shell 的 cwd 仍位于待删目录，git worktree remove 被句柄占用拒绝"
-                "（切出目录后重试，或等下次引擎调用自动回收）"
-                if _remove_reason == "cwd_held_by_caller"
-                else (
-                    "git worktree remove 未成功（常见于调用方 cwd 位于该 worktree 内，"
-                    "或 Windows 文件句柄占用）"
-                    if not removed
-                    else "worktree 已注销但目录仍存在（残留空壳，Windows 句柄/杀毒扫描常见）"
-                )
-            ),
-            "hint": (
-                "退出该目录后重试回收；或运行 python .orchd/__main__.py doctor "
-                "查看 worktree_residual 项并执行 --fix 清理"
-            ),
-            "doctor_check": "worktree_residual",
-        }
+        result["residual"] = _residual_record(
+            wt_path=wt_path,
+            removed=removed,
+            residual_cleaned=residual_cleaned,
+            ladder=_ladder_level,
+            remove_reason=_remove_reason,
+            path_override=residual_dir,
+            error_text=_last_remove_error,
+            blockers=_remove_blockers,
+            holder=_remove_holder,
+        )
         if _diag:
             result["residual"]["diagnostics"] = _diag
+        # D10-1（AC2）：失败**同一次调用**内自动登记一条待办
+        # （action=worktree_residual_manual）——旧缺陷是只写响应体，
+        # red_items/status 看不到，只能人工翻响应。登记失败不阻断回收。
+        _red = _register_worktree_residual(
+            store_root,
+            task_id=task_id,
+            path=result["residual"]["path"] or str(wt_path),
+            record=result["residual"],
+        )
+        result["residual"]["red_item"] = {
+            "action": "worktree_residual_manual",
+            "registered": _red.get("registered", False),
+            "duplicate": _red.get("duplicate", False),
+            "count": _red.get("count"),
+        }
+        if _red.get("error"):
+            result["residual"]["red_item"]["error"] = _red["error"]
     return result

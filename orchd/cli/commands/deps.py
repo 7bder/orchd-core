@@ -16,16 +16,31 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 from orchd import deps as deps_query
 from orchd.cli._util import _find_orchd_dir
+from orchd.ledger import _write_text_atomic
+from orchd.lockfile import ExclusiveFileLock
+from orchd.surfaces_delta import (
+    DeltaError,
+    delta_template,
+    face_config as _delta_face_config,
+    load_snapshot,
+    merged_view,
+    partition_ast_edges,
+)
+from orchd.surface_writer import DEPS_JSON, write_json_surface
+from orchd.surfaces_delta_materialize import derive_delta, materialize
 
 __all__ = ("register",)
 
 DEFAULT_DEPS_REL = ".orchd/shared/deps.json"
 DEFAULT_ROOT = "orchd"
+#: 读-改-写 CAS 重试上限（锁内仍校验快照摘要，失配重读重算）。
+_CAS_RETRIES = 3
 _OWNER_NOTE = (
     "deps init 生成：顶层 import→hard；函数/类内 import→delayed；"
     "自身及子孙边不入表；wildcards 仅溯源不放行。"
@@ -59,20 +74,19 @@ def _paths(args: argparse.Namespace, project_root: Path) -> tuple[Path, Path, st
     return deps_path, root_dir, package
 
 
-def _partition(
-    edges: dict[str, dict[str, bool]],
-) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """AST 边 → (hard, delayed) 表（排除自身及子孙边，值排序去重）。"""
-    hard: dict[str, set[str]] = {}
-    delayed: dict[str, set[str]] = {}
-    for owner, targets in edges.items():
-        for target, top_level in targets.items():
-            if target == owner or target.startswith(owner + "."):
-                continue
-            (hard if top_level else delayed).setdefault(owner, set()).add(target)
-    return (
-        {owner: sorted(targets) for owner, targets in sorted(hard.items())},
-        {owner: sorted(targets) for owner, targets in sorted(delayed.items())},
+_partition = partition_ast_edges
+
+
+def _face_config(
+    project_root: Path, deps_path: Path, root_dir: Path, package: str
+):
+    """命令行三元组 → 面配置（增量目录与快照同父目录的 ``deps.d/``）。"""
+    return _delta_face_config(
+        project_root,
+        "deps",
+        snapshot=deps_path,
+        root_dir=root_dir,
+        package=package,
     )
 
 
@@ -94,11 +108,12 @@ def _document(
 
 
 def _write(path: Path, doc: dict) -> None:
-    """写盘（保持 1 空格缩进的既有风格，末尾换行）。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
-    )
+    """按 deps 面契约原子写盘（1 空格缩进保留行级 diff，显式 LF 行尾）。
+
+    序列化与幂等判定由 :data:`orchd.surface_writer.DEPS_JSON` 统一：历史单行/
+    多行快照重写后都收敛到同一字节形态；内容未变时不写盘。
+    """
+    write_json_surface(path, doc, format=DEPS_JSON, writer=_write_text_atomic)
 
 
 def _display(path: Path, project_root: Path) -> str:
@@ -117,6 +132,42 @@ def _error(reason: str, message: str, **extra: object) -> dict:
         "error": {"code": "E007", "message": message},
         **extra,
     }
+
+
+def _delta_failure(exc: DeltaError, deps_path: Path) -> dict:
+    """坏图错误载荷：归因到实际失败文件，片段错误附带可复制模板。
+
+    旧实现把任何 ``DeltaError`` 都写成「依赖图不可用」，坏片段因此被读成
+    「deps.json 坏了」，使用者会去改快照而不是片段。
+    """
+    path = (exc.path or exc.first.path or deps_path.as_posix()).replace("\\", "/")
+    delta_dir = (deps_path.parent / "deps.d").as_posix()
+    abs_delta = (deps_path.parent / "deps.d").resolve().as_posix()
+    shown = path
+    try:
+        candidate = Path(path)
+        if candidate.is_absolute():
+            shown = candidate.resolve().relative_to(
+                deps_path.parents[2].resolve()).as_posix()
+    except (OSError, ValueError):
+        pass
+    is_delta = any(
+        item == delta_dir or item.startswith(delta_dir + "/")
+        or item == abs_delta or item.startswith(abs_delta + "/")
+        for item in {path, shown}
+    )
+    subject = f"依赖增量片段不可用（{shown}）" if is_delta else f"依赖快照不可用（{shown}）"
+    extra: dict[str, object] = {"details": exc.details()}
+    if is_delta:
+        task_id = exc.task_id or exc.first.task_id or Path(shown).stem
+        extra["template"] = json.dumps(
+            delta_template(task_id), ensure_ascii=False, indent=2
+        )
+        extra["hint"] = (
+            f"按 template 修正 {shown}：task_id 必须与文件名一致，added / removed "
+            "至少一侧非空，removed 不接受 dynamic_imports"
+        )
+    return _error("bad_deps", f"{subject}：{exc.message}", **extra)
 
 
 def _cmd_deps_init(args: argparse.Namespace) -> tuple[dict, int]:
@@ -159,19 +210,52 @@ def _cmd_deps_init(args: argparse.Namespace) -> tuple[dict, int]:
     return payload, 0
 
 
-def _drift(
-    deps_path: Path, root_dir: Path, package: str
-) -> tuple[deps_query.DepsGraph | None, dict | None]:
-    """对拍真源与 AST；返回 ``(graph, drift)``，配置错时返回 ``(None, error)``。"""
-    if not deps_path.is_file():
-        return None, _error(
+def _load_document(
+    project_root: Path,
+    deps_path: Path,
+    root_dir: Path,
+    package: str,
+    *,
+    snapshot_only: bool,
+) -> tuple[dict | None, list[str], dict | None]:
+    """门禁输入 = 快照 ∪ ``deps.d/*``（``--snapshot-only`` 仅诊断）。
+
+    返回 ``(document, delta_task_ids, error)``；坏快照 / 坏增量统一为
+    ``bad_deps``（载荷仍带 E007 与结构化 details）。
+    """
+    config = _face_config(project_root, deps_path, root_dir, package)
+    if snapshot_only:
+        try:
+            document = load_snapshot(project_root, "deps", config)
+        except DeltaError as exc:
+            return None, [], _error(
+                "bad_deps", f"deps.json 非法：{exc.message}", details=exc.details()
+            )
+        if not document:
+            return None, [], _error(
+                "missing_deps", f"依赖真源不存在：{deps_path.as_posix()}"
+            )
+        return document, [], None
+    try:
+        view = merged_view(project_root, "deps", config)
+    except DeltaError as exc:
+        return None, [], _delta_failure(exc, deps_path)
+    if view.missing_snapshot:
+        return None, [], _error(
             "missing_deps", f"依赖真源不存在：{deps_path.as_posix()}"
         )
+    return view.document, list(view.task_ids), None
+
+
+def _drift(
+    document: dict, root_dir: Path, package: str
+) -> tuple[deps_query.DepsGraph | None, dict | None]:
+    """对拍真源与 AST；返回 ``(graph, drift)``，配置错时返回 ``(None, error)``。"""
     if not root_dir.is_dir():
         return None, _error("no_root", f"扫描根目录不存在：{root_dir.as_posix()}")
     try:
-        graph = deps_query.load(str(deps_path))
-    except (OSError, ValueError) as exc:
+        graph = deps_query.decode(document)
+    except ValueError as exc:
         return None, _error("bad_deps", f"deps.json 非法：{exc}")
     edges = deps_query.ast_edges(root=root_dir, package=package)
     actual = {owner: tuple(sorted(targets)) for owner, targets in edges.items()}
@@ -211,10 +295,7 @@ def _drift(
         for target in targets
     }
     zombie = sorted(f"{owner} -> {target}" for owner, target in declared - actual_edges)
-    try:
-        cycles = deps_query.cycles(path=str(deps_path))
-    except (OSError, ValueError) as exc:
-        return None, _error("bad_deps", f"deps.json 非法：{exc}")
+    cycles = deps_query._sccs(graph.forward_top)
     drift = {
         "undeclared": list(coverage["undeclared"]),
         "wildcard_only": list(coverage["wildcard_only"]),
@@ -233,7 +314,16 @@ def _cmd_deps_check(args: argparse.Namespace) -> tuple[dict, int]:
     """``deps check``：漂移退出码 1，配置错退出码 2。"""
     project_root = _project_root_from_cwd()
     deps_path, root_dir, package = _paths(args, project_root)
-    graph, drift = _drift(deps_path, root_dir, package)
+    document, delta_tasks, error = _load_document(
+        project_root,
+        deps_path,
+        root_dir,
+        package,
+        snapshot_only=bool(getattr(args, "snapshot_only", False)),
+    )
+    if document is None:
+        return error or _error("unavailable", "deps check 不可用"), 2
+    graph, drift = _drift(document, root_dir, package)
     if graph is None or drift is None:
         return drift or _error("unavailable", "deps check 不可用"), 2
     payload = {
@@ -242,6 +332,8 @@ def _cmd_deps_check(args: argparse.Namespace) -> tuple[dict, int]:
         "path": _display(deps_path, project_root),
         "root": _display(root_dir, project_root),
         "package": package,
+        "merged": not bool(getattr(args, "snapshot_only", False)),
+        "deltas": delta_tasks,
         "drift": drift,
         "counts": {
             "hard": sum(len(v) for v in graph.hard.values()),
@@ -251,32 +343,181 @@ def _cmd_deps_check(args: argparse.Namespace) -> tuple[dict, int]:
     return payload, 0 if payload["ok"] else 1
 
 
+def _file_digest(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _read_base(
+    project_root: Path, deps_path: Path, config
+) -> tuple[dict | None, dict | None]:
+    """读既有快照作为扩展表 base；坏文件返回结构化 ``bad_deps``。"""
+    if not deps_path.is_file():
+        return None, None
+    try:
+        document = load_snapshot(project_root, "deps", config)
+    except DeltaError as exc:
+        return None, _error(
+            "bad_deps", f"既有 deps.json 不可读：{exc.message}", details=exc.details()
+        )
+    return document or None, None
+
+
+def _task_id_from_branch(root: Path) -> str | None:
+    """任务分支 → 任务 id；非任务分支返回 None（deps 主树仍走快照）。"""
+    from orchd.gitops.query import get_current_branch
+
+    branch = get_current_branch(root)
+    prefix = "task/"
+    if not branch or not branch.startswith(prefix):
+        return None
+    task_id = branch[len(prefix):].strip()
+    return task_id or None
+
+
+def _edge_sets(document: dict | None, table: str) -> set[tuple[str, str]]:
+    raw = (document or {}).get(table)
+    if not isinstance(raw, dict):
+        return set()
+    return {
+        (owner, target)
+        for owner, targets in raw.items()
+        if isinstance(targets, (list, tuple))
+        for target in targets
+        if isinstance(target, str)
+    }
+
+
+def _edge_delta(
+    before: dict | None, after: dict, table: str
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    old = _edge_sets(before, table)
+    new = _edge_sets(after, table)
+    added: dict[str, list[str]] = {}
+    removed: dict[str, list[str]] = {}
+    for owner, target in sorted(new - old):
+        added.setdefault(owner, []).append(target)
+    for owner, target in sorted(old - new):
+        removed.setdefault(owner, []).append(target)
+    return added, removed
+
+
 def _cmd_deps_sync(args: argparse.Namespace) -> tuple[dict, int]:
-    """``deps sync``：默认只打印，``--apply`` 才写盘。"""
+    """``deps sync``：默认只打印，``--apply`` 才写盘；``--point merge`` 走 materialize。"""
     project_root = _project_root_from_cwd()
     deps_path, root_dir, package = _paths(args, project_root)
     if not root_dir.is_dir():
         shown = _display(root_dir, project_root)
         return _error("no_root", f"扫描根目录不存在：{shown}"), 2
-    base: dict | None = None
-    if deps_path.is_file():
+    config = _face_config(project_root, deps_path, root_dir, package)
+    point = getattr(args, "point", "task")
+    if point == "merge":
         try:
-            raw = json.loads(deps_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return _error("bad_deps", f"既有 deps.json 不可读：{exc}"), 2
-        if not isinstance(raw, dict):
-            return _error("bad_deps", "既有 deps.json 顶层必须是对象"), 2
-        base = raw
+            plan = materialize(
+                project_root, "deps", dry_run=not args.apply, config=config
+            )
+        except DeltaError as exc:
+            return _error(exc.reason, exc.message, details=exc.details()), 2
+        payload = {
+            "ok": True,
+            "command": "deps sync",
+            "point": "merge",
+            "path": _display(deps_path, project_root),
+            "root": _display(root_dir, project_root),
+            "package": package,
+            "applied": bool(args.apply),
+            "written": plan.applied,
+            "plan": {
+                "face": plan.face,
+                "snapshot": plan.snapshot_path,
+                "delta_dir": plan.delta_dir,
+                "tasks": list(plan.task_ids),
+                "dry_run": plan.dry_run,
+                "applied": plan.applied,
+                "deleted": list(plan.deleted),
+                "snapshot_changes": plan.snapshot_changes,
+            },
+        }
+        return payload, 0
+    base, error = _read_base(project_root, deps_path, config)
+    if error is not None:
+        return error, 2
     doc = _document(root_dir, package, base=base)
     try:
         deps_query.decode(doc)
     except ValueError as exc:
         return _error("bad_document", f"重算后的 deps.json 不可解码：{exc}"), 2
+
+    # 任务分支只写本任务增量：deps.json 快照由 merge 点 materialize 单写。
+    task_id = _task_id_from_branch(project_root)
+    if task_id:
+        added_hard, removed_hard = _edge_delta(base, doc, "hard")
+        added_delayed, removed_delayed = _edge_delta(base, doc, "delayed")
+        has_delta = any((added_hard, removed_hard, added_delayed, removed_delayed))
+        delta_path = config.delta_dir / f"{task_id}.json"
+        payload = {
+            "ok": True,
+            "command": "deps sync",
+            "point": "task",
+            "task_id": task_id,
+            "path": _display(delta_path, project_root),
+            "snapshot": _display(deps_path, project_root),
+            "root": _display(root_dir, project_root),
+            "package": package,
+            "applied": bool(args.apply),
+            "written": bool(args.apply and has_delta),
+            "changed": has_delta,
+            "added": {
+                "hard": sum(len(v) for v in added_hard.values()),
+                "delayed": sum(len(v) for v in added_delayed.values()),
+            },
+            "removed": {
+                "hard": sum(len(v) for v in removed_hard.values()),
+                "delayed": sum(len(v) for v in removed_delayed.values()),
+            },
+        }
+        if has_delta and args.apply:
+            derive_delta(
+                project_root,
+                task_id,
+                added_hard=added_hard,
+                added_delayed=added_delayed,
+                removed_hard=removed_hard,
+                removed_delayed=removed_delayed,
+                reason="deps sync --point task（AST 与快照差）",
+                config=config,
+            )
+        return payload, 0
+
     if args.apply:
-        _write(deps_path, doc)
+        config.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = ExclusiveFileLock(config.lock_path)
+        lock.acquire(blocking=True, timeout_s=30.0)
+        try:
+            for _ in range(_CAS_RETRIES):
+                digest = _file_digest(deps_path)
+                base, error = _read_base(project_root, deps_path, config)
+                if error is not None:
+                    return error, 2
+                doc = _document(root_dir, package, base=base)
+                if _file_digest(deps_path) != digest:
+                    continue
+                _write(deps_path, doc)
+                break
+            else:
+                return _error(
+                    "cas_conflict",
+                    f"deps.json 在 {_CAS_RETRIES} 次重试内持续被并发改写",
+                    path=_display(deps_path, project_root),
+                ), 2
+        finally:
+            lock.release()
     return {
         "ok": True,
         "command": "deps sync",
+        "point": "task",
         "path": _display(deps_path, project_root),
         "root": _display(root_dir, project_root),
         "package": package,
@@ -318,11 +559,19 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
     check_parser = sub.add_parser("check", help="对拍真源与 AST（漂移退出码 1）")
     _common(check_parser)
+    check_parser.add_argument(
+        "--snapshot-only", action="store_true",
+        help="仅诊断：只读快照、不叠加 deps.d/* 增量（缺省 merged）",
+    )
     check_parser.set_defaults(func=_cmd_deps_check)
 
     sync_parser = sub.add_parser("sync", help="重算 hard/delayed 表（默认只打印）")
     _common(sync_parser)
     sync_parser.add_argument(
         "--apply", action="store_true", help="写盘（缺省只打印不落盘）"
+    )
+    sync_parser.add_argument(
+        "--point", default="task", choices=("task", "merge"),
+        help="同步点：task 重算快照（默认）；merge 走 materialize 并删除已并入增量",
     )
     sync_parser.set_defaults(func=_cmd_deps_sync)

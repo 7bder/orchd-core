@@ -16,12 +16,13 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from orchd import policy
 from orchd.names import (
     CHECKPOINT_FILE,
     LEDGER_FILE,
 )
 from orchd.errors import ErrorCode, OrchdError
-from orchd.lockfile import ExclusiveFileLock, _depth_registry
+from orchd.lockfile import E012_PROPAGATED_FIELDS, ExclusiveFileLock, _depth_registry
 from orchd.storage import StorageBackend
 
 
@@ -39,6 +40,8 @@ class FilesystemBackend(StorageBackend):
         self.checkpoint_path = orchd_dir / CHECKPOINT_FILE
         self.lock_path = orchd_dir / ".lock"
         self._file_lock = ExclusiveFileLock(self.lock_path)
+        # 全量替换代际：Store 的行数缓存据此失效（replace 不经 append 的 +1）。
+        self.replace_generation = 0
 
     def append_event(self, event: dict[str, Any]) -> None:
         """以 append 模式写一条事件到 ledger（持锁断言 + 追加 + fsync）。
@@ -210,6 +213,7 @@ class FilesystemBackend(StorageBackend):
         from orchd.ledger import _atomic_replace
 
         _atomic_replace(tmp_path, self.ledger_path)
+        self.replace_generation += 1
 
     def load_checkpoint(self) -> dict[str, Any] | None:
         if not self.checkpoint_path.exists():
@@ -240,12 +244,27 @@ class FilesystemBackend(StorageBackend):
     def acquire_lock(self) -> None:
         """获取排他文件锁（ExclusiveFileLock 原语，阻塞等待 + 超时）。
 
-        外部接口与改造前一致：失败抛 E012。
+        外部接口与改造前一致：失败抛 E012。task-lock-fair-queue：传播底层公平队列的
+        排队位次/持有者，便于定位阻塞点。
         """
         try:
-            self._file_lock.acquire(blocking=True, timeout_s=10.0)
-        except OrchdError:
-            raise
+            self._file_lock.acquire(
+                blocking=True, timeout_s=policy.value("store.lock_timeout_s"))
+        except OrchdError as exc:
+            details: dict[str, Any] = {
+                "path": str(self.lock_path),
+                "hint": "账本 Store 排他锁获取超时（被另一进程/线程持有）。",
+            }
+            for d in (exc.details or []):
+                if isinstance(d, dict):
+                    for k in E012_PROPAGATED_FIELDS:
+                        if d.get(k) is not None:
+                            details[k] = d[k]
+            raise OrchdError(
+                ErrorCode.E012,
+                "lock_timeout: failed to acquire .orchd/.lock",
+                [details],
+            ) from exc
         except Exception as exc:
             raise OrchdError(
                 ErrorCode.E012,

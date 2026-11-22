@@ -29,7 +29,21 @@
   （`..` 折叠；绝对路径与盘符路径直接拒绝）。
 - `amend --remove-files-to-edit` 永远放行：旧卡迁移靠它，不会被自身旧声明卡住。
 
+### 2.0b 写集触发的连带声明（引擎派生，无需人手补登）
+
+注册/amend 落盘前，引擎按「触发文件 → 必带声明」表自动补登，并给出
+`register_companion_provenance`（`derived:surfaces` 或 `explicit`）：
+
+| 触发文件（`files_to_edit` 内） | 必带声明 | 理由 |
+|---|---|---|
+| `.orchd/shared/deps.json` | `surface_refresh`: `dependency_graph`、`file_census` | 边表变更刷新依赖图生成视图；模块文件增删刷新文件清点基线 |
+| `.orchd/shared/deps.json` | `files_to_edit` 追加 `.orchd/shared/conventions.md` + 共享写放行 | `deps-conventions` 生成块（模块/边计数）随 deps.json 漂移，serial 面须显式放行 |
+
+已显式声明的项恒不覆盖（provenance=`explicit`），重复 amend 幂等无重复条目。
+`--no-derive` 不作用于本表：连带声明是硬约束，不是可选推断。
+
 ### 2.1 generated 面的受控刷新（唯一例外）
+
 
 generated 面仍禁止写进声明；任务确实需要刷新生成物（如 `file-census-baseline.json`、
 `docs/_generated/dependency-graph.md`）时，在实现期用 `surface_refresh` 把刷新意图交给引擎：
@@ -52,6 +66,27 @@ python .orchd/__main__.py amend --task <id> --remove-refresh-surface <面名>
   `done` 自动提交与 pre-commit hook 动态作用域都会展开 `surface_refresh[].path`，越界守卫与
   revive 门禁同源放行。
 - 刷新只覆盖本任务声明的那一个面/路径，不改变注册表中的 mode，也不触发自动汇总。
+
+### 2.2 deps 增量片段（`.orchd/shared/deps.d/<task>.json`）
+
+任务分支只写增量片段，不写 `deps.json`。片段**六个键全部必填**，`task_id` 必须与文件名一致，
+`added / removed` 至少一侧非空，`removed` 不接受 `dynamic_imports`：
+
+```json
+{
+  "schema_version": 1,
+  "task_id": "<task-id>",
+  "face": "deps",
+  "reason": "本次新增/删除依赖边的理由",
+  "added": {"hard": {}, "delayed": {}, "dynamic_imports": []},
+  "removed": {"hard": {}, "delayed": {}}
+}
+```
+
+片段不要求声明进 `files_to_edit`：pre-commit 与 `done` 自动提交都按
+`orchd.surfaces.task_engine_writes` 精确放行**本任务**的
+`<delta_dir>/<task>.json`。片段 schema 错误会归因到该片段文件本身，`deps check` 与
+`done` 的 E007 载荷同时返回可复制的 `template` 与 `problems`。
 
 ## 3. 写 CHANGELOG：done 交片段
 
@@ -124,3 +159,14 @@ python .orchd/__main__.py surfaces assemble [name] [--dry-run] [--keep-fragments
 - 设计：`docs/shared-surfaces.md`（模式判定准则、§7 单点扫描契约、§8 汇总算法；generated 受控刷新见 §10.4）。
 - 命令：`docs/user-manual.md` §3.1 / §3.5（`surfaces`）与 `python .orchd/__main__.py surfaces --help`。
 - 宿主覆盖：`.orchd/shared/surfaces.json`（`schema_version: 1`，升级保留）。
+<!-- BEGIN GENERATED: snapshot-face -->
+| 面 | 模式 | 主产物 | 增量目录 | 物化 |
+|------|------|--------|----------|------|
+| changelog | fragments | `CHANGELOG.md` | - | - |
+| conventions | serial | `.orchd/shared/conventions.md` | - | - |
+| dependency_graph | generated | `docs/_generated/dependency-graph.md` | - | - |
+| deps | snapshot | `.orchd/shared/deps.json` | .orchd/shared/deps.d | deps:write |
+| file_census | generated | `file-census-baseline.json` | .orchd/shared/census.d | file_census:write |
+| skill | serial | `.orchd/SKILL.md` | - | - |
+| user_manual | serial | `docs/user-manual.md` | - | - |
+<!-- END GENERATED: snapshot-face -->

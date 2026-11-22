@@ -5,8 +5,140 @@ from __future__ import annotations
 from pathlib import Path
 
 from orchd.errors import ErrorCode, OrchdError
+from orchd.parallel_face import VERDICT_SAME_FILE, verdict
 from .declarations import _decl_withdraw_branch_overlap, _log_decl_withdraw
 from .patch_validation import _validate_additional_sources_patch, _validate_verify_timeout_patch
+
+
+#: amend 事中门的 ``config.conflict_policy`` 合法取值（与 request 侧常量同源）。
+_AMEND_CONFLICT_POLICIES = frozenset({"warn", "serialize", "block"})
+
+
+def _amend_conflict_policy(master) -> tuple[str, str | None]:
+    """解析 ``config.conflict_policy``（设计 D4）：缺省 warn，非法值回退 warn。
+
+    Returns:
+        ``(policy, invalid_raw)``；``invalid_raw`` 非空表示读到非法值，调用方必须
+        留痕（非法值可达是 schema 的刻意设计，见 ``schema/_master.schema.json``
+        对 ``conflict_policy`` 不设 enum 的理由）。
+    """
+    config = getattr(master, "config", None)
+    raw = config.get("conflict_policy") if isinstance(config, dict) else None
+    if raw is None:
+        return "warn", None
+    value = str(raw).strip().lower()
+    if not value:
+        return "warn", None
+    if value in _AMEND_CONFLICT_POLICIES:
+        return value, None
+    return "warn", str(raw)
+
+
+def _amend_conflict_entries(*, master, state, patch_task, new_files) -> list[dict]:
+    """amend 写集变更时与他人在手任务声明对拍（设计 D4，判据单一真源）。
+
+    只取 :func:`orchd.parallel_face.verdict` 的 ``same_file`` 档：该档是「同一文件
+    / 目录声明覆盖」的必拦等级；``same_unit_coarse`` 属可灰度档、``cross_unit`` 放行，
+    二者在 amend 门不构成写冲突事实（git 按文件合并）。判据异常 fail-closed（按冲突
+    处理），与 claim / request 侧同一口径。
+    """
+    from orchd.pool import _build_claimed_files
+
+    tasks = list(getattr(master, "tasks", None) or [])
+    try:
+        peers = _build_claimed_files(state, tasks)
+    except Exception:  # noqa: BLE001 - 判据输入不可得时 fail-closed（不假设无冲突）
+        return [{
+            "task_id": "",
+            "files": [],
+            "claimed_by": "",
+            "reason": "criteria_error",
+            "blocking": True,
+        }]
+    entries: list[dict] = []
+    for tid in sorted(peers):
+        if tid == patch_task:
+            continue
+        files, claimed_by = peers[tid]
+        try:
+            judged = verdict(list(new_files), list(files))
+        except Exception:  # noqa: BLE001 - 单 peer 判据异常同样 fail-closed
+            entries.append({
+                "task_id": tid,
+                "files": [],
+                "claimed_by": claimed_by,
+                "reason": "criteria_error",
+                "blocking": True,
+            })
+            continue
+        if judged.kind != VERDICT_SAME_FILE or not judged.blocking:
+            continue
+        entries.append({
+            "task_id": tid,
+            "files": list(judged.files) or list(judged.units),
+            "claimed_by": claimed_by,
+            "reason": judged.kind,
+            "blocking": True,
+        })
+    return entries
+
+
+def _log_amend_conflict(entries: list[dict], policy: str,
+                        invalid: str | None = None) -> list[dict]:
+    """amend 事中门留痕（stderr，结构化；与 ``_log_decl_withdraw`` 同风格）。
+
+    记录形态复用 ``orchd/gitops/guard/core.py`` 的 degraded 约定（``guard`` /
+    ``reason`` / ``status`` / 定位字段）。**不新增 amend 顶层响应键**：条目由
+    :func:`orchd.cli.commands.control.amend_impl._fold_amend_conflict_guards` 折叠进
+    amend 响应既有的条件键 ``degraded_guards``（与 ``orchd/split/amend.py`` 同一形态）。
+    任何异常静默跳过，不影响补丁主流程；不受 ``ORCHD_QUIET`` 抑制。
+
+    Returns:
+        待折叠进响应的 degraded 条目（无留痕时为空列表）。
+    """
+    import json
+    import sys
+
+    payload: dict[str, object] = {"action": "amend_conflict", "policy": policy}
+    degraded: list[dict] = []
+    if entries:
+        payload["conflicts"] = entries
+        payload["hint"] = (
+            "写集与他人在手任务同文件重叠：warn 只留痕不阻断；"
+            "config.conflict_policy=serialize/block 才硬拦")
+        degraded.append({
+            "guard": "amend_file_conflict",
+            "severity": "warning",
+            "status": "degraded",
+            "reason": "same_file_overlap",
+            "policy": policy,
+            "tasks": sorted({e.get("task_id") or "" for e in entries}),
+            "files": sorted({str(f) for e in entries for f in e.get("files") or []}),
+        })
+    if invalid is not None:
+        degraded.append({
+            "guard": "conflict_policy",
+            "severity": "warning",
+            "status": "degraded",
+            "reason": "conflict_policy_invalid",
+            "raw": invalid,
+            "fallback": "warn",
+        })
+    if degraded:
+        payload["degraded_guards"] = degraded
+    _reconfigure = getattr(sys.stderr, "reconfigure", None)
+    if callable(_reconfigure):
+        try:
+            _reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError, OSError):
+            pass
+    try:
+        print(
+            f"orchd ▸ [amend-conflict] {json.dumps(payload, ensure_ascii=False)}",
+            file=sys.stderr)
+    except Exception:
+        pass
+    return degraded
 
 
 def _apply_text_field_patch(*, store, target, patch_task, patch_brief,
@@ -30,6 +162,7 @@ def _apply_text_field_patch(*, store, target, patch_task, patch_brief,
     _active_text = {k: v for k, v in _text_patches.items() if v is not None}
     if _active_text:
         from orchd.split import _ac_field_routing_hint
+        from orchd.ledger.transitions import amend_status_allows
 
         _empty = sorted(k for k, v in _active_text.items()
                         if not str(v).strip())
@@ -49,7 +182,8 @@ def _apply_text_field_patch(*, store, target, patch_task, patch_brief,
         _txt_state = store.replay().get(patch_task)
         _txt_status = (_txt_state.status
                        if _txt_state is not None else "pending")
-        if _txt_status != "pending" and revise_terminal != patch_task:
+        if (not amend_status_allows(_txt_status, {"brief"})
+                and revise_terminal != patch_task):
             raise OrchdError(
                 ErrorCode.E007,
                 f"invalid_state: 任务 {patch_task} 当前为 {_txt_status} 态，"
@@ -67,16 +201,42 @@ def _apply_text_field_patch(*, store, target, patch_task, patch_brief,
 
 
 def _apply_depends_on_patch(*, master, store, target, patch_task,
-                           patch_depends, patch_depends_present) -> None:
-    """depends_on 结构补丁（task-stale-red-guards 自 ``_amend_patch_fields`` 抽出，
-    以回收函数级 300 行预算；行为逐条保持：空值 / 自指 / 非 pending 态 E007、
-    并集追加后 ``validate_references`` 兜底。"""
+                           patch_depends, patch_depends_present,
+                           patch_remove_depends=(),
+                           patch_remove_depends_present=False) -> None:
+    """depends_on 结构补丁（task-stale-red-guards 起 ``_amend_patch_fields`` 抽出，
+    以回收函数级 300 行预算；行为逐条保持：空值 / 自指 / 非 pending → E007；
+    并集追加与集合差撤回，均以 ``validate_references`` 兜底。"""
     # task-amend-depends-on-channel：depends_on 是结构属性，只在 pending 态
-    # 定稿；并集追加、只增不删（撤回通道不在本轮）。补丁后立即用 spec 的
-    # 引用/环校验兜底——admission 的结构校验发生在 patch 之前，不能覆盖本次
+    # 定稿；默认并集追加（只增不删）。撤回通道 --remove-depends-on 只做集合差：
+    # 用于清理未注册 id / 错拼依赖，不改变默认追加语义。补丁后立即跑 spec 的
+    # 引用/环校验兜底——admission 的结构校验发生在 patch 之前，不能覆盖本轮
     # 新增边；校验失败必须在落盘前抛出，canonical master 零修改。
-    if patch_depends_present:
-        if not patch_depends:
+    if patch_depends_present and patch_remove_depends_present:
+        clash = sorted(set(patch_depends) & set(patch_remove_depends))
+        if clash:
+            raise OrchdError(
+                ErrorCode.E007,
+                "amend_depends_conflict: 同 id 不能同时追加与撤回",
+                [{
+                    "reason": "amend_depends_conflict",
+                    "task_id": patch_task,
+                    "clash": clash,
+                    "hint": "确认该依赖应保留还是移除后，只带其中一个标志重试",
+                }],
+            )
+    if patch_remove_depends_present and not patch_remove_depends:
+        raise OrchdError(
+            ErrorCode.E007,
+            "amend_depends_remove_empty: --remove-depends-on 至少须给 1 个 task id",
+            [{
+                "reason": "amend_depends_remove_empty",
+                "task_id": patch_task,
+                "hint": "给出要撤回的上游任务 id；空值拒绝而非静默 no-op",
+            }],
+        )
+    if patch_depends_present or patch_remove_depends_present:
+        if patch_depends_present and not patch_depends:
             raise OrchdError(
                 ErrorCode.E007,
                 "amend_depends_empty: --depends-on 至少须给 1 个 task id"
@@ -99,7 +259,9 @@ def _apply_depends_on_patch(*, master, store, target, patch_task,
             )
         dep_state = store.replay().get(patch_task)
         dep_status = dep_state.status if dep_state is not None else "pending"
-        if dep_status != "pending":
+        from orchd.ledger.transitions import amend_status_allows
+
+        if not amend_status_allows(dep_status, {"depends_on"}):
             raise OrchdError(
                 ErrorCode.E007,
                 f"invalid_state: 任务 {patch_task} 当前为 {dep_status} 态，"
@@ -113,7 +275,9 @@ def _apply_depends_on_patch(*, master, store, target, patch_task,
                 }],
             )
         current_depends = set(target.get("depends_on", []) or [])
-        target["depends_on"] = sorted(current_depends | set(patch_depends))
+        next_depends = current_depends | set(patch_depends)
+        next_depends -= set(patch_remove_depends)
+        target["depends_on"] = sorted(next_depends)
         from orchd.spec import validate_references
 
         dep_errors = validate_references(master)
@@ -220,6 +384,10 @@ def _amend_patch_fields(*, args, master, store, project_root: Path,
     patch_verify_file = getattr(args, "verify_command_file", None)
     patch_depends_present = getattr(args, "depends_on", None) is not None
     patch_depends = list(getattr(args, "depends_on", None) or [])
+    patch_remove_depends_present = (
+        getattr(args, "remove_depends_on", None) is not None)
+    patch_remove_depends = list(
+        getattr(args, "remove_depends_on", None) or [])
     patch_sources = list(getattr(args, "additional_sources", None) or [])
     # task-verify-timeout-amend-channel：任务级 verify 预算补丁（default None = 不改）。
     patch_timeout = getattr(args, "verify_timeout_seconds", None)
@@ -249,6 +417,7 @@ def _amend_patch_fields(*, args, master, store, project_root: Path,
                 or patch_remove_exempt or patch_verify is not None
                 or patch_verify_file is not None
                 or patch_depends_present
+                or patch_remove_depends_present
                 or patch_sources or patch_timeout is not None
                 or patch_reviewers is not None
                 or patch_files_to_read is not None
@@ -319,6 +488,7 @@ def _amend_patch_fields(*, args, master, store, project_root: Path,
         if patch_ac is not None:
             from orchd.spec import _GRANULARITY_MAX_AC
             from orchd.split import _ac_field_routing_hint
+            from orchd.ledger.transitions import amend_status_allows
 
             if (not patch_ac or not any(
                     isinstance(a, str) and a.strip() for a in patch_ac)):
@@ -340,7 +510,7 @@ def _amend_patch_fields(*, args, master, store, project_root: Path,
             _ac_state = store.replay().get(patch_task)
             _ac_status = (_ac_state.status
                           if _ac_state is not None else "pending")
-            if _ac_status != "pending":
+            if not amend_status_allows(_ac_status, {"acceptance_criteria"}):
                 raise OrchdError(
                     ErrorCode.E007,
                     f"invalid_state: 任务 {patch_task} 当前为 {_ac_status} 态，"
@@ -371,6 +541,8 @@ def _amend_patch_fields(*, args, master, store, project_root: Path,
         _apply_depends_on_patch(
             master=master, store=store, target=target, patch_task=patch_task,
             patch_depends=patch_depends, patch_depends_present=patch_depends_present,
+            patch_remove_depends=patch_remove_depends,
+            patch_remove_depends_present=patch_remove_depends_present,
         )
         _apply_text_field_patch(
             store=store, target=target, patch_task=patch_task,
@@ -385,6 +557,56 @@ def _amend_patch_fields(*, args, master, store, project_root: Path,
                             set(patch_remove_files))
         next_exempt = sorted((cur_exempt | set(patch_exempt)) -
                              set(patch_remove_exempt))
+        next_files_set = set(next_files)
+        next_exempt_set = set(next_exempt)
+        # task-rework-transaction：返工窗口只允许删/改审查点名的声明项。
+        # 窗口未开放时 helper 返回 None（既有 amend 语义不变）；窗口开放但
+        # 审查未点名任何路径时 fail-closed，禁止借返工窗口任意删声明。
+        if patch_task and (patch_files or patch_remove_files
+                           or patch_exempt or patch_remove_exempt):
+            from orchd.onboard.lifecycle.rework import (
+                validate_declaration_change,
+            )
+
+            _removed = (
+                sorted(cur_files - next_files_set)
+                + sorted(cur_exempt - next_exempt_set)
+            )
+            _added = (
+                sorted(next_files_set - cur_files)
+                + sorted(next_exempt_set - cur_exempt)
+            )
+            _window = validate_declaration_change(
+                store,
+                patch_task,
+                _removed,
+                touched_paths=_added,
+            )
+            if _window is not None:
+                # AC5：窗口内的声明改动先暂存，amend 持久化成功后再落
+                # DECLARATION_REWORK 审计事件（避免 master 未写成却留下轨迹）。
+                _anchor = str(_window.get("review_anchor") or "")
+                _changes = [
+                    {
+                        "path": path,
+                        "action": "remove",
+                        "before": path,
+                        "after": None,
+                        "anchor": _anchor,
+                    }
+                    for path in _removed
+                ] + [
+                    {
+                        "path": path,
+                        "action": "add",
+                        "before": None,
+                        "after": path,
+                        "anchor": _anchor,
+                    }
+                    for path in _added
+                ]
+                if _changes:
+                    args._rework_declaration_changes = _changes
         # schema 要求 files_to_edit 非空：撤回唯一声明会让任务无声明域 → fail-fast
         #（不落盘、不留半成品；整任务作废应走 force-status/retract 而非清空声明）
         if (patch_files or patch_remove_files) and not next_files:
@@ -404,6 +626,33 @@ def _amend_patch_fields(*, args, master, store, project_root: Path,
                     "请用 force-status / retract 处置，而非清空声明域",
                 }],
             )
+        # write-conflict-concurrency-design D4（task-write-conflict-a3-amend-gate）：
+        # amend 是写集变更的**唯一入口**，也是可行动时刻——在此补一道事中门。
+        # 判据复用单一真源 verdict()（只取 same_file 档），按 config.conflict_policy
+        # 分流：缺省 warn = 结构化留痕不阻断；serialize/block = 复用 E010 硬拦。
+        if patch_task and (patch_files or patch_remove_files):
+            _policy, _invalid_policy = _amend_conflict_policy(master)
+            _conflicts = _amend_conflict_entries(
+                master=master, state=store.replay(), patch_task=patch_task,
+                new_files=next_files)
+            if _conflicts or _invalid_policy is not None:
+                args._amend_conflict_guards = _log_amend_conflict(
+                    _conflicts, _policy, invalid=_invalid_policy)
+            if _conflicts:
+                if _policy in ("serialize", "block"):
+                    raise OrchdError(
+                        ErrorCode.E010,
+                        f"amend_file_conflict: 写集与他人在手任务同文件重叠"
+                        f"（conflict_policy={_policy}）",
+                        _conflicts + [{
+                            "reason": "amend_file_conflict",
+                            "task_id": patch_task,
+                            "hint": (
+                                "等对方任务完成或改用串行 depends_on；"
+                                "确属合法写集扩充可把 config.conflict_policy 调回 "
+                                "warn（缺省即不阻断）"),
+                        }],
+                    )
         if patch_files or patch_remove_files:
             not_present += [{
                 "field": "files_to_edit",

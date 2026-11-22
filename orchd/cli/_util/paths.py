@@ -200,6 +200,32 @@ def _load_tasks(
         # （task-cli-master-rule-single-source；两态结论与原逐字实现一致，
         # 仅本地残留副本时读本地，分歧方向更保守）。
         path = resolve_master_path_from_dir(orchd_dir)
+        if not path.is_file():
+            # fail-closed + 布局提示：任务 worktree 下读不到主工作树 master 时，
+            # 调用方需要知道「容器布局要在 .layout.json 声明 main_worktree」，
+            # 而不是只看一句 file not found。
+            from orchd.errors import ErrorCode, OrchdError
+            from orchd.worktree.layout.paths import ORCHD_DIR_NAME
+
+            main_marker = orchd_dir / ".layout.json"
+            raise OrchdError(
+                ErrorCode.E001,
+                f"master_missing: 未找到任务池 {path}（{main_marker} 的 "
+                "main_worktree 需指向主工作树；container 布局下请确认布局标记，"
+                "或 cd 到主工作树执行）",
+                [
+                    {"path": str(path)},
+                    {"orchd_dir": str(orchd_dir)},
+                    {"layout_marker": str(main_marker)},
+                    {
+                        "hint": (
+                            f"确认 {main_marker} 的 main_worktree 为有效绝对路径；"
+                            f"或 cd 到主工作树后执行（master 位于 "
+                            f"<main_worktree>/{ORCHD_DIR_NAME}/_master.json）"
+                        )
+                    },
+                ],
+            )
     master = load_master(path)
     if not with_archived:
         # 返回**新列表**（不再回传 master.tasks 同一对象）：消除「条件性别名」，

@@ -10,6 +10,74 @@ import json
 from .common import _git_head_sha
 from .validate import validate_terminal_revision
 
+# 快照可信度下限：覆盖低于该比例即判 degraded（正常 amend 会按 master 全量
+# 重写每个 module 的 spec.json，健康仓库覆盖率恒为 1.0）。
+SNAPSHOT_COVERAGE_MIN = 0.5
+
+
+def snapshot_health(
+    store_root: Path,
+    tasks: list[dict[str, Any]],
+    modules: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """评估 ``mod-*/spec.json`` 快照是否可信（单一真源，供门禁与诊断复用）。
+
+    实测缺陷（task-review-handoff-identity-pin）：快照目录可能只剩一个
+    **测试夹具**（``module_id`` 不在 master.modules，如 ``mod-a`` / ``task-1``），
+    真实模块快照全缺。此时 ``existing_tasks`` 近乎为空，master 中大量存量卡被
+    ``_amend_route_tasks`` 判为 ``new_tasks``，grandfather 豁免对「伪新卡」失效，
+    ``amend`` 被存量目录式声明锁死（121 卡 / 157 处），但 ``validate`` 仍
+    ``valid=true``——「有没有快照」的二值判据掩盖了「快照是否可信」。
+
+    Args:
+        store_root: 账本/快照同根目录（``resolve_store_dir`` 结果）。
+        tasks: master 全量任务定义。
+        modules: master 模块声明。
+
+    Returns:
+        ``spec_count`` / ``declared_modules`` / ``snapshot_modules`` /
+        ``orphan_modules`` / ``task_count`` / ``covered_tasks`` / ``coverage`` /
+        ``coverage_min`` / ``degraded``。``degraded=True`` 表示不能据此判定变更集。
+    """
+    declared = {
+        str(m.get("id") if isinstance(m, dict) else m)
+        for m in modules
+        if (m.get("id") if isinstance(m, dict) else m)
+    }
+    spec_paths = sorted(store_root.glob("mod-*/spec.json"))
+    snapshot_ids: set[str] = set()
+    snapshot_modules: set[str] = set()
+    orphan: set[str] = set()
+    for path in spec_paths:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        mid = str(doc.get("module_id") or path.parent.name)
+        snapshot_modules.add(mid)
+        if declared and mid not in declared:
+            orphan.add(mid)
+        for item in doc.get("tasks", []) or []:
+            tid = item.get("id") if isinstance(item, dict) else None
+            if tid:
+                snapshot_ids.add(str(tid))
+    total = len(tasks)
+    covered = sum(1 for t in tasks if str(t.get("id") or "") in snapshot_ids)
+    coverage = (covered / total) if total else 1.0
+    return {
+        "spec_count": len(spec_paths),
+        "declared_modules": sorted(declared),
+        "snapshot_modules": sorted(snapshot_modules),
+        "orphan_modules": sorted(orphan),
+        "task_count": total,
+        "covered_tasks": covered,
+        "coverage": round(coverage, 6),
+        "coverage_min": SNAPSHOT_COVERAGE_MIN,
+        "degraded": bool(total) and (not spec_paths
+                                     or coverage < SNAPSHOT_COVERAGE_MIN),
+    }
+
+
 def _amend_admission(
     *,
     orchd_dir: Path,

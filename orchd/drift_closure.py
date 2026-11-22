@@ -74,6 +74,56 @@ MIRROR_HEADER = "镜像域"  # 与 tests/test_docs.py::_MIRROR_HEADER 同值（�
 MIRROR_COLUMNS = 7  # 域 / 第二真源 / 校验面 / 分类 / owner / 触发 / 负控
 _BROAD_OUTPUTS = frozenset({"dependency-graph.md"})  # 真源=全域 AST，不按函数体派生
 
+# ── docs 漂移分类（task-contract-format-single AC5：唯一分类函数）────────────
+#: docs 产物漂移的类别（`docs check` 的 drift / pending / skipped 记录的 ``class``）。
+DOCS_DRIFT_CONFIG = "config_error"
+DOCS_DRIFT_CONTENT = "content_drift"
+DOCS_DRIFT_MISSING = "artifact_missing"
+DOCS_DRIFT_PENDING = "pending_materialize"
+DOCS_DRIFT_SKIPPED = "skipped"
+DOCS_DRIFT_UNKNOWN = "unknown"
+
+#: 全部合法类别（新增 reason 必须在此归类，否则落 ``unknown``）。
+DOCS_DRIFT_CLASSES = (
+    DOCS_DRIFT_CONFIG,
+    DOCS_DRIFT_CONTENT,
+    DOCS_DRIFT_MISSING,
+    DOCS_DRIFT_PENDING,
+    DOCS_DRIFT_SKIPPED,
+    DOCS_DRIFT_UNKNOWN,
+)
+
+#: reason → 类别（**唯一真源**：``docs check`` 的 drift 记录与 merge / 审计侧的
+#: drift 记录都从这里取类别，禁止在命令层再写一份 if-else 分类）。
+_DOCS_DRIFT_REASON_CLASSES: dict[str, str] = {
+    # 生成块协议非法 = 配置错（退出码 2），与内容漂移（退出码 1）必须分开。
+    "block_invalid": DOCS_DRIFT_CONFIG,
+    "block_markers_missing": DOCS_DRIFT_CONFIG,
+    "content_drift": DOCS_DRIFT_CONTENT,
+    "artifact_missing": DOCS_DRIFT_MISSING,
+    "pending_materialize": DOCS_DRIFT_PENDING,
+    # 快照缺失 / host-optional 缺省 = 合法跳过，不是漂移。
+    "docs_snapshot_missing": DOCS_DRIFT_SKIPPED,
+    "host_optional_missing": DOCS_DRIFT_SKIPPED,
+}
+
+
+def classify_docs_drift(reason: str | None) -> str:
+    """docs 漂移记录的唯一分类函数（AC5：``docs check`` 与 drift 记录共用）。
+
+    Args:
+        reason: 记录的 ``reason`` 字段（``content_drift`` / ``block_invalid`` /
+            ``pending_materialize`` / ``docs_snapshot_missing`` …）。
+
+    Returns:
+        :data:`DOCS_DRIFT_CLASSES` 中的类别；未登记 reason 落 ``unknown``（不猜）。
+
+    设计纪律：调用方**不得**再按 reason 字面量自行分支（那会让「哪类算配置错、
+    哪类算漂移」在两处各写一份而漂移）；新增 reason 时只改本模块的映射表。
+    """
+    return _DOCS_DRIFT_REASON_CLASSES.get(str(reason or "").strip(), DOCS_DRIFT_UNKNOWN)
+
+
 
 @dataclass(frozen=True)
 class MirrorRow:
@@ -606,7 +656,11 @@ def shared_entry_gaps(
     E039 只保证登记测试**被执行**，不保证它被**同步更新**；``skip_keys`` 里由 E039 判为覆盖缺口
     的 key 直接跳过（同一事实不重复报）。
     """
-    from orchd.shared_entries import SHARED_ENTRY_TESTS, shared_entry_key_matches
+    from orchd.shared_entries import (
+        SHARED_ENTRY_TESTS,
+        registered_test_file,
+        shared_entry_key_matches,
+    )
 
     table = SHARED_ENTRY_TESTS if registry is None else registry
     skip = set(skip_keys)
@@ -618,7 +672,12 @@ def shared_entry_gaps(
             continue
         if not any(shared_entry_key_matches(entry, path) for path in changed_list):
             continue
-        missing = tuple(test for test in tests if test not in changed_set)
+        # 登记值可带 ``path::node`` 切片（D3）：共变判定按文件比对，切片不当作文件名。
+        missing = tuple(
+            registered_test_file(test)
+            for test in tests
+            if registered_test_file(test) and registered_test_file(test) not in changed_set
+        )
         if missing:
             gaps.append(MirrorGap("shared_entry", entry, entry, missing))
     return gaps
@@ -785,8 +844,11 @@ def mapping_problems(project_root: Path | str | None) -> list[str]:
 
 
 # ── 生成物新鲜度正交判据（B2，task-guard-drift-b2-generated-stale-gate）────────
-#: 单次 done 评估的生成物比对成本上限（秒）：contract freshness 测试实测 ~0.7s，2s 为裕度。
-GENERATED_STALE_BUDGET_S = 2.0
+#: 单次 done 评估的生成物比对成本上限（秒）。
+#: 真仓规模已增至 382 个模块 / 7 个生成物：串行重算实测 ~1.8s（基线 0.7s），
+#: 并行回归（xdist 争用）下 CPU 可到 ~2.25s；3s 为有界裕度（超限仍只降级
+#: 为 warn-only，不阻断，且不把预算改成无上限）。
+GENERATED_STALE_BUDGET_S = 3.0
 
 
 def _load_generators(project_root: Path):

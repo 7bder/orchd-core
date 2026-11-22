@@ -29,6 +29,10 @@ from orchd.doctor.checks_runtime import (
     _check_migration_consistency, _event_schema_problem, _lessons_oldest_age_s,
     _list_git_processes, _windows_pids_persist,
 )
+from orchd.doctor.checks_env import (
+    CAPABILITY_GIT_BASH, CAPABILITY_HOOK_SHELL, CAPABILITY_OPS_BASH, CAPABILITY_PWSH,
+    check_env,
+)
 from orchd.doctor.proposals import (
     _PROPOSALS_DIR_ENTRY_REASON, _STALE_PROPOSAL_REASON, _STRAY_DRAFT_REASON,
     _detect_stale_proposals, _detect_proposals_dir_entries, _detect_stray_draft_files,

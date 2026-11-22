@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from orchd.errors import ErrorCode, OrchdError
 
@@ -31,6 +31,7 @@ from orchd.line_ctx import resolve_task_branch_for, resolve_trunk_for
 
 from .core import (
     GUARD_STATUS_FAILED,
+    GUARD_STATUS_NOT_APPLICABLE,
     _container_task_wt_exists,
     _is_nogit_orchd_dir,
     _nogit_maindir_violation,
@@ -43,6 +44,10 @@ from .core import (
 )
 
 from .restore import _layout_is_not_container
+
+# 工作区干净度判定（含 D2 任务投影）实现落在 ``scope`` 域，此处按导入别名复用，
+# 对外符号 ``_enforce_workspace_clean`` 仍需在 ``write`` 命名空间可解析（机判守卫）。
+from .scope import _enforce_workspace_clean, scoped_dirty_paths  # noqa: F401
 
 def _build_wrong_branch_hint(
     allowed_branches: set[str],
@@ -159,47 +164,6 @@ def _enforce_branch_allowed(
         [details],
     )
 
-def _enforce_workspace_clean(
-    state: dict[str, Any],
-    require_clean: bool,
-    command: str,
-    project_root: Path | None = None,
-) -> None:
-    """判定工作区干净度；require_clean 且有已跟踪改动时抛 E017。
-
-    ``command == "done"`` 且传入 ``project_root`` 时，同步滞后文件（工作区字节
-    与主分支一致的引擎同步产物）不计入脏（task-done-clean-sync-lag-exempt）；
-    其余命令与缺 project_root 时语义不变（零回归）。
-    """
-    if require_clean and not state.get("clean"):
-        exempted: list[str] = []
-        if command == "done" and project_root is not None:
-            try:
-                real, exempted = _sync_lag_exempted(Path(project_root))
-            except Exception:
-                real, exempted = None, []
-            if real is not None and not real:
-                return
-        try:
-            from orchd.guide import amend_patch_cmd as _amend_cmd
-            _patch_hint = ("；若脏改动系本任务需新增的声明外文件，先在主工作树补声明："
-                           + _amend_cmd("<id>", files=["<file>"], entry="orchd"))
-        except Exception:
-            _patch_hint = ""
-        details: dict[str, Any] = {
-            "command": command,
-            "hint": (commit_hint_for_branch(state.get("branch")) + _patch_hint
-                     + "；或执行 orchd restore --path <文件> 丢弃未提交改动"
-                       "（仅已跟踪文件，未跟踪新建文件不适用）"),
-        }
-        if exempted:
-            details["sync_lag_exempted"] = exempted
-        raise OrchdError(
-            ErrorCode.E017,
-            f"dirty_workspace: {command} 要求工作区干净（无已跟踪文件改动）",
-            [details],
-        )
-
 def guard_write_command(
     project_root: Path | None,
     *,
@@ -210,6 +174,8 @@ def guard_write_command(
     agent_id: str | None = None,
     degraded: list[dict[str, Any]] | None = None,
     context: dict[str, Any] | None = None,
+    files_to_edit: Sequence[str] | None = None,
+    task_id: str | None = None,
 ) -> None:
     """L1 分支守卫 + L2 session 锁：写命令前校验分支、工作区干净度与 session 锁。
 
@@ -248,7 +214,12 @@ def guard_write_command(
             branch = state.get("branch")
             _enforce_branch_allowed(
                 branch, allowed_branches, command, project_root, context=context)
-            _enforce_workspace_clean(state, require_clean, command, project_root)
+            _enforce_workspace_clean(
+                state, require_clean, command, project_root,
+                files_to_edit=files_to_edit,
+                degraded=degraded,
+                task_id=task_id,
+            )
         elif _is_nogit_orchd_dir(project_root):
             # 无 git orchd 项目（task-nogit-guard-parity）：不降级——走 L1 等价
             # 主目录守卫（违反 ⇒ E018 结构化拒绝），并让 L2 会话锁照常启用。
@@ -386,12 +357,16 @@ def guard_claim(
     agent_id: str | None = None,
     degraded: list[dict[str, Any]] | None = None,
     task_context: dict[str, Any] | None = None,
+    files_to_edit: Sequence[str] | None = None,
 ) -> None:
     """claim 前置守卫（L1+L2 意图化封装）：调用点不再拼 allowed_branches / require_clean。
 
     - reviewer：须在 ``task/{task_id}`` 分支且工作区干净（审查对象是分支上的已提交 diff）；
     - implementer：须在默认分支（main/master）且工作区干净（引擎要从当前 HEAD 建任务分支，
       脏工作区会导致 checkout -b 后分支被污染）。
+
+    ``files_to_edit`` 传入时启用任务投影（D2 / AC1）：只有与写集相交的脏文件
+    才 E017，无关脏文件降 degraded warning。
     """
     if role == "reviewer":
         guard_write_command(
@@ -403,6 +378,8 @@ def guard_claim(
             agent_id=agent_id,
             degraded=degraded,
             context=task_context,
+            files_to_edit=files_to_edit,
+            task_id=task_id,
         )
     else:
         default = resolve_trunk_for(project_root) if project_root else "main"
@@ -415,6 +392,8 @@ def guard_claim(
             agent_id=agent_id,
             degraded=degraded,
             context=task_context,
+            files_to_edit=files_to_edit,
+            task_id=task_id,
         )
 
 def guard_done_branch(

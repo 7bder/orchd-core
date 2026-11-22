@@ -104,10 +104,14 @@ def _stale_claim_dual_action(task_id: str) -> str:
 
 
 
+#: 分钟 → 秒换算常数（单位换算，不是可配置阈值）。
+_SECONDS_PER_MINUTE = 60.0
+
+
 def watchdog(
     store: Store,
     tasks: list[dict[str, Any]],
-    timeout_min: int = 60,
+    timeout_min: int | None = None,
     project_root: Path | None = None,
     agent_id: str | None = None,
     takeover: bool = False,
@@ -143,6 +147,13 @@ def watchdog(
     state = store.replay()
     stuck: list[dict[str, Any]] = []
 
+    # 阈值真源 = policy 的 ``watchdog.timeout_min``：调用方未显式给值时取注册表默认；
+    # 显式 0 仍表示「强制清理」语义。
+    if timeout_min is None:
+        from orchd import policy
+
+        timeout_min = int(policy.value("watchdog.timeout_min"))
+
     # stale 判定统一时钟源（task-engine-defect-fix-unified-u10）：CLAIMED /
     # REVIEW_CLAIMED 事件年龄、session 失联（missing_runtime / inactive /
     # session_expired）与 stuck 一律经 onboard.control.stale_claim_snapshot 产出，
@@ -157,7 +168,7 @@ def watchdog(
                 "task_id": tid,
                 "stuck_kind": "implementer",
                 "claimed_by": state[tid].claimed_by,
-                "stuck_minutes": round(float(entry["age_s"]) / 60.0, 1),
+                "stuck_minutes": round(float(entry["age_s"]) / _SECONDS_PER_MINUTE, 1),
                 "clock": entry["clock"],
                 "threshold_s": entry["threshold_s"],
                 "action": f"建议运行: orchd force-status --task {tid} --status pending",
@@ -181,7 +192,7 @@ def watchdog(
                 "stuck_kind": "reviewer",
                 "review_claimed_by": state[tid].review_claimed_by,
                 "review_claim_event_id": claim_event_id,
-                "stuck_minutes": round(float(entry["age_s"]) / 60.0, 1),
+                "stuck_minutes": round(float(entry["age_s"]) / _SECONDS_PER_MINUTE, 1),
                 "clock": entry["clock"],
                 "threshold_s": entry["threshold_s"],
                 "action": action,
@@ -327,11 +338,15 @@ def watchdog(
                 "status": "alert" if ic.get("locked") else "stale_marker",
                 "locked": ic.get("locked", False),
                 "agent_id": ic.get("agent_id"),
+                # task-lock-fair-queue（AC3）：watchdog 暴露公平队列等待长度，
+                # 量化准入写阻塞热度（本进程争用信号，非全局精确计数）。
+                "wait_queue_len": ic.get("wait_queue_len"),
                 "age_s": ic.get("age_s"),
                 "reason": ic.get("reason"),
                 "hint": (
                     "准入写锁 .intake.lock 被持有或残留超时标记。flock 在持锁进程退出时"
                     "自动释放，请勿强行强夺；若持锁进程已僵死，请等待其退出或人工接管后再重试。"
+                    "wait_queue_len 为当前公平队列等待者数（阻塞热度）。"
                 ),
             }
     except Exception:

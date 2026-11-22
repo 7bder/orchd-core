@@ -22,6 +22,10 @@ _INTAKE_PRODUCT_FILES = frozenset({
     ".orchd/IDEAS-archive.md",
     "ROADMAP.md",
     ".orchd/ROADMAP.md",
+    # task-master-archive-intake-commit：v3 定义归档件与 _master.json 同族的摄入
+    # 产物；不在白名单时 master-archive 刚写的归档件会让紧随其后的 intake 自锁。
+    "_master-archive.json",
+    ".orchd/_master-archive.json",
 })
 
 
@@ -69,7 +73,8 @@ def _intake_guard(project_root: Path) -> dict[str, Any] | None:
                 "dirty_files": non_intake,
                 "hint": (
                     "请先提交或还原摄入产物（IDEAS.md / IDEAS-archive.md / ROADMAP.md / "
-                    "_master.json）之外的文件改动（untracked 工具/配置文件不阻塞）"
+                    "_master.json / _master-archive.json）之外的文件改动"
+                    "（untracked 工具/配置文件不阻塞）"
                     + _DIRTY_AFTER_INIT_HINT
                 ),
             }

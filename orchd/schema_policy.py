@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import json
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -24,9 +23,20 @@ def _schema_path() -> Path:
     return Path(orchd.__file__).resolve().parent.parent / "schema" / "_master.schema.json"
 
 
+def _schema_document() -> dict:
+    """读取无版本回退 schema（与 spec 校验共用 fail-closed 读取路径）。
+
+    惰性导入 ``orchd.spec.schema``：导入 ``orchd.spec`` 包会连带加载结构校验子模块，
+    放在函数体内可避免模块级导入顺序耦合。
+    """
+    from orchd.spec.schema import load_default_schema
+
+    return load_default_schema()
+
+
 @lru_cache(maxsize=1)
 def _task_properties() -> dict:
-    data = json.loads(_schema_path().read_text(encoding="utf-8"))
+    data = _schema_document()
     return data["properties"]["tasks"]["items"]["properties"]
 
 
@@ -53,7 +63,7 @@ def task_schema_fields() -> frozenset[str]:
 
 @lru_cache(maxsize=1)
 def _task_items() -> dict:
-    data = json.loads(_schema_path().read_text(encoding="utf-8"))
+    data = _schema_document()
     return data["properties"]["tasks"]["items"]
 
 

@@ -1,27 +1,12 @@
 """orchd/guide/__init__.py — 引擎侧无感用户流程引导（task-guide-seamless-guidance）。
-# E008/E009 claim语义归位 - guide table already correct per N1
 
-引擎侧增加无感用户流程引导，防止用户不知道下一步做什么。核心思想是**无感**：
-不新增需要主动运行的独立命令，而是在所有命令的 JSON 响应中自动附加一个
-``guidance`` 字段，并在人类可读输出（``status --text`` / ``--help``）中嵌入提示。
-
-设计约束（与 cli.py 注入点一起满足存取标准）：
-- **依赖面受控（W5-G1/G2/G3 建包后实测口径）**：paths / digest / stage / flow / errors / rules 六域已各自迁出为子模块，本入口不再持有任何 orchd 绝对导入；errors / lessons / line / line_ctx 一律由消费者子模块函数级惰性导入。
-  聚合入口退化为「docstring + GUIDANCE_STEPS + 重导出」，对子模块对象保持 identity 同一（按对象打点/调用生效）。
-- **纯函数**：``next_guidance`` / ``status_guidance_text`` / ``first_time_guide``
-  均为接受已派生的状态数据、返回引导文本的纯函数，无副作用、无 I/O。
-- **加法式**：只产生新的 ``guidance`` 键，不修改任何既有字段；已有 guidance
-  时不覆盖（幂等，由 cli.py 注入点保证）。
-- **best-effort**：任何异常应由调用方（cli.py ``_attach_guidance``）静默跳过，
-  不阻塞主流程。
-
-引导语言：中文。
+聚合入口只保留 docstring + ``GUIDANCE_STEPS`` + 重导出：paths / digest / stage /
+flow / errors / rules 六域各自持有实现，重导出保持对象 identity（按对象打点/调用生效）。
+引导以 ``guidance`` 字段随所有命令响应注入：纯函数、加法式、best-effort，语言中文。
 """
-
+# E008/E009 claim语义归位 - guide table already correct per N1
 from __future__ import annotations
 
-import os
-from pathlib import Path
 from typing import Any
 
 # 拆包（file-split-program W5-G1/G2/G3）：paths / digest / stage / flow / errors / rules
@@ -36,6 +21,10 @@ from .digest import (
     NEXT_ACTION_REVIEW_FIRST,
     NEXT_ACTION_REVIEW_TAKEOVER,
     NEXT_ACTION_SUBMIT_REVIEW,
+    NEXT_ACTION_DESIGN_APPROVE,
+    NEXT_ACTION_DESIGN_LINK,
+    NEXT_ACTION_DESIGN_SCAFFOLD,
+    NEXT_ACTION_DESIGN_SYNC,
     NEXT_ACTION_TO_STEP,
     NEXT_ACTION_WAIT,
     _ENTRY_CMD,
@@ -63,6 +52,10 @@ from .errors import (
     _FALLBACK_RECOVERY,
     _GIT_DOMAIN,
     _INTAKE_DOMAIN,
+    _NEUTRAL_PLACEHOLDER_RECOVERY,
+    _PLACEHOLDER_RE,
+    _SESSION_DIAGNOSTIC_GUIDANCE_TABLE,
+    SESSION_DIAGNOSTIC_GUIDANCE,
     _VALID_CHANNELS,
     _VALID_EXIT_TYPES,
     _VERIFY_DOMAIN,
@@ -73,6 +66,7 @@ from .errors import (
     annotate_validation_items,
     attach_error_guidance,
     error_guidance,
+    session_diagnostic_guidance,
 )
 from .rules import (
     _BLOCK_MAX,
@@ -120,12 +114,15 @@ from .paths import (
     template_for,
 )
 from .stage import (
+    _DESIGN_STEP_HINTS,
     _classify,
     _derive,
     _impl_step_guidance,
+    _my_done_tid,
     _review_step_guidance,
     _summarize,
     _terminal_step_guidance,
+    design_step_guidance,
     first_time_guide,
     lesson_review_guidance,
     stop_wait_guidance,
@@ -154,4 +151,7 @@ GUIDANCE_STEPS: frozenset[str] = frozenset({
     "lesson_review",    # done 收尾挂起：lessons 暂存待人工审核
     "recover",          # 错误恢复指引（error_guidance）
     "audit_merge",      # review code APPROVED 后附 audit_merge guidance（task-review-completion-guidance）
+    "design_check",     # 设计引用/哈希/分级待复核（design §7.3）
+    "design_review",    # 设计卡待批准（reviewer 会话执行 approve）
+    "design_stale",     # 设计正文变更导致关联卡 stale（需 design sync）
 })

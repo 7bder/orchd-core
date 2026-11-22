@@ -25,6 +25,18 @@ ORCHD_AGENT_ID_ENV = "ORCHD_AGENT_ID"
 ORCHD_SESSION_ID_ENV = "ORCHD_SESSION_ID"
 ORCHD_SESSION_TTL_MIN_ENV = "ORCHD_SESSION_TTL_MIN"
 
+# 复合身份（task-identity-composite-derive；design/conversation-identity-design-20261111.md §2.1）
+# 宿主每对话码 allowlist 的**默认清单**（按序取首个非空）。新增宿主接入须先登记于此
+# 并补契约测试；ORCHD_HOST_CONV_ENVS 只做运行时追加，不改变本清单。
+HOST_CONVERSATION_ID_ENVS = ("CODEBUDDY_SESSION_ID", "CLAUDE_SESSION_ID")
+# 运行时追加的宿主对话码变量名（逗号分隔）：只影响本次进程，不改默认清单。
+ORCHD_HOST_CONV_ENVS = "ORCHD_HOST_CONV_ENVS"
+# 显式对话码（最高优先，identity_source=explicit+override）。
+ORCHD_CONVERSATION_ID_ENV = "ORCHD_CONVERSATION_ID"
+# 身份派生模式：auto（默认）/ host（B 档：对话码优先）/ legacy（强制旧单源公式）。
+ORCHD_IDENTITY_DERIVE_ENV = "ORCHD_IDENTITY_DERIVE"
+IDENTITY_DERIVE_MODES = ("auto", "host", "legacy")
+
 # 账本根 / 存储后端 / 快照与注册表 / 测试与自动清洁
 ORCHD_HOME_ENV = "ORCHD_HOME"
 ORCHD_STORAGE_BACKEND_ENV = "ORCHD_STORAGE_BACKEND"
@@ -36,6 +48,9 @@ ORCHD_AUTO_CLEAN_ENV = "ORCHD_AUTO_CLEAN"
 # 认领 / 审查 / 摄入 / 同步锁等待预算
 ORCHD_CLAIM_STALE_SECS_ENV = "ORCHD_CLAIM_STALE_SECS"
 ORCHD_REVIEW_STALE_SECS_ENV = "ORCHD_REVIEW_STALE_SECS"
+# task-write-conflict-a4-lease-heartbeat（设计 D5）：租约心跳 TTL 覆盖入口
+# （``policy lease.ttl_s`` 的 env 面；非法/非正值静默回退默认 1800s）。
+ORCHD_LEASE_TTL_SECS_ENV = "ORCHD_LEASE_TTL_SECS"
 ORCHD_INTAKE_LOCK_WAIT_SECS_ENV = "ORCHD_INTAKE_LOCK_WAIT_SECS"
 ORCHD_SYNC_LOCK_WAIT_SECS_ENV = "ORCHD_SYNC_LOCK_WAIT_SECS"
 
@@ -45,6 +60,8 @@ ORCHD_LINE_TASK_PREFIX_ENV = "ORCHD_LINE_TASK_PREFIX"
 ORCHD_LINE_TRUNK_ENV = "ORCHD_LINE_TRUNK"
 ORCHD_ALLOW_CONTAINER_ROOT_ENV = "ORCHD_ALLOW_CONTAINER_ROOT"
 ORCHD_ALLOW_REF_TX_ENV = "ORCHD_ALLOW_REF_TX"
+# task-control-plane-compensate：力控鉴权的管理员凭据（非空即视为持有管理员授权）。
+ORCHD_ADMIN_TOKEN_ENV = "ORCHD_ADMIN_TOKEN"
 
 # 静默输出 / hook 与 Python 定位 / 安装期烘焙路径
 ORCHD_QUIET_ENV = "ORCHD_QUIET"

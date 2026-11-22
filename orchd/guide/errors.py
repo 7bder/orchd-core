@@ -9,6 +9,7 @@ from __future__ import annotations
 from orchd.errors import ErrorCode
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -77,7 +78,7 @@ _ERROR_GUIDANCE_TABLE: tuple[tuple[str, str, tuple[str, ...], str, str, str], ..
     (ErrorCode.E027.name, "verify_command 含不安全/不兼容段：用 amend 改为跨平台安全命令", ("rules/verify.md",), amend_patch_cmd("<id>", verify="<安全命令>"), "suggest", "exec-command"),
     (ErrorCode.E028.name, f"dry-run 断言不匹配：任务 <task_id> 的 verify_command 断言失败，请核对断言或运行 {amend_patch_cmd('<id>', verify='<修正命令>')} 调整；A 通道下该失败**阻断注册**（不写 snapshot），修正后重试即解除", ("rules/verify.md",), amend_patch_cmd("<id>", verify="<修正命令>"), "suggest", "exec-command"),
     (ErrorCode.E029.name, "任务拆解粒度越界：任务 <task_id> 按 R4 文件≤5/行≤60/小时≤8 拆分为更小任务，参考 docs/decomposition-guide.md；B 通道下为告警不阻断，A 通道下**拒绝注册**——须先拆小并补登记新任务后重试", ("rules/intake.md",), f"{_ENTRY_CMD} status", "suggest", "manual-action"),
-    (ErrorCode.E030.name, "运行时文件完整性校验失败：用 doctor 诊断并修复引擎文件；B/C 通道下为告警不阻断，A 通道下**阻断回收**（无法确认 in_review 保护），doctor 修复后重试", ("rules/recovery.md",), f"{_ENTRY_CMD} doctor", "manual", "exec-command"),
+    (ErrorCode.E030.name, "运行时文件完整性校验失败：用 doctor 诊断并修复引擎文件；C 通道下为告警不阻断，A 通道下**阻断回收**（无法确认 in_review 保护），doctor 修复后重试", ("rules/recovery.md",), f"{_ENTRY_CMD} doctor", "manual", "exec-command"),
     (ErrorCode.E031.name, "ROADMAP 规划章节 <chapter> 未落地 IDEAS：先运行 python .orchd/__main__.py roadmap-land <版本> 落地为 IDEAS study（待用户 confirm 升 pending）后再 intake；若该版本已发布或已放弃，在 ROADMAP 标记「历史」或移出", ("rules/intake.md",), f"{_ENTRY_CMD} roadmap-land <版本>", "suggest", "continue"),
     (ErrorCode.E032.name, "auto-claim 被禁：需人工确认 claim 或 config.allow_auto_claim", ("rules/session.md",), f"{_ENTRY_CMD} claim --task <id> --confirm", "suggest", "exec-command"),
     (ErrorCode.E033.name, "会话身份缺失：先 session start 取 token 并执行其注入命令（$env:ORCHD_SESSION_ID=\"<token>\" / export ORCHD_SESSION_ID=\"<token>\"），再重试", ("rules/session.md",), f"{_ENTRY_CMD} session start", "suggest", "exec-command"),
@@ -99,6 +100,28 @@ _ERROR_GUIDANCE_TABLE: tuple[tuple[str, str, tuple[str, ...], str, str, str], ..
     # task-deps-hard-gate：依赖边硬门（注册期与 done 期同在 A 通道阻断）。同任务声明
     # .orchd/shared/deps.json 即登记意图，边随该任务提交；未声明则不放行。
     (ErrorCode.E042.name, "依赖边未登记（deps.json）：把该边登记进 .orchd/shared/deps.json（顶层 import 归 hard、函数内延迟 import 归 delayed）并随本任务提交——注册期与 done 期均阻断，未登记不放行", ("rules/intake.md",), f"{_ENTRY_CMD} amend --task <id> --files-to-edit .orchd/shared/deps.json", "suggest", "exec-command"),
+    # E043 分发闭包/宿主等价用例缺失（task-closure-host-parity 已并入 main，但缺指引行导致
+    # tests/test_guide.py 契约红；本卡 verify 含 test_guide.py，必须补齐）：done 前置阻断。
+    (ErrorCode.E043.name, "分发闭包不完整 / 宿主等价用例缺失：先看 package closure 缺口清单，补齐闭包条目或该能力的宿主等价用例后重跑 done", ("rules/verify.md",), f"{_ENTRY_CMD} package closure --check", "suggest", "exec-command"),
+    # 设计绑定码段（design-binding-design §13，E044-E059）：A=运行期门禁阻断，
+    # B=design 结构/配置校验。处置细则见 rules/design.md。
+    (ErrorCode.E044.name, "设计卡缺失/未关联：L2/L3 实现卡必须先 link 设计卡并指明 section/decision", ("rules/design.md",), f"{_ENTRY_CMD} design link --task <task> --design <id> --sections <s> --decisions <d>", "suggest", "exec-command"),
+    (ErrorCode.E045.name, "设计文档缺失/未提交：先在设计卡上创建文档骨架并提交", ("rules/design.md",), f"{_ENTRY_CMD} design init --task <task>", "suggest", "exec-command"),
+    (ErrorCode.E046.name, "设计文档未批准：由 done 交接的 reviewer 会话执行 design approve（作者不得自批）", ("rules/design.md",), f"{_ENTRY_CMD} design approve --task <task> --evidence <evidence>", "suggest", "await-external"),
+    (ErrorCode.E047.name, "设计正文哈希与 refs/meta 不一致（stale）：先 revise 递增版本，再 check → approve → sync；sync 检测到正文变化会拒绝", ("rules/design.md",), f'{_ENTRY_CMD} design revise --task <task> --summary "<change>"', "suggest", "exec-command"),
+    (ErrorCode.E048.name, "design_refs 引用的 section/decision/version 不存在或为空：重跑 design link，引用以 design status 为准", ("rules/design.md",), f"{_ENTRY_CMD} design link --task <task> --design <id> --sections <s> --decisions <d>", "suggest", "exec-command"),
+    (ErrorCode.E049.name, "分级下调缺有效 exception：申请设计例外并确认 requested/effective 均严格低于 computed（示例 L2→L1）、与 design_exception 一致后重试", ("rules/design.md",), f"{_ENTRY_CMD} design exception --task <task> --requested-tier L2 --effective-tier L1 --reason <reason> --evidence <exception.json>", "suggest", "exec-command"),
+    (ErrorCode.E050.name, "L3 缺独立设计审查记录：由本会话 spawn 的独立 subagent 提交 spec 审查 APPROVED", ("rules/review.md", "rules/design.md"), f"{_ENTRY_CMD} review --task <task> --type spec --verdict APPROVED --comments-file <comments>", "suggest", "await-external"),
+    (ErrorCode.E051.name, "设计卡自批被拒：批准只能由 done 响应 review_handoff 交接的 reviewer 会话执行，不得自铸身份", ("rules/design.md", "rules/review.md"), f"{_ENTRY_CMD} design approve --task <task> --evidence <evidence>", "suggest", "await-external"),
+    (ErrorCode.E052.name, "card map 不合法（JSON/依赖/伞包/AC）：先修正 <!-- BEGIN CARD MAP --> 块再严格校验", ("rules/design.md",), f"{_ENTRY_CMD} design check --task <task> --strict", "suggest", "manual-action"),
+    (ErrorCode.E053.name, "拆解 reconciliation 存在 hard 冲突（重复/写集/依赖/在途/伞包/manifest）：先看冲突清单再改拆解", ("rules/design.md",), f"{_ENTRY_CMD} design scaffold-cards --design <id> --dry-run", "suggest", "manual-action"),
+    (ErrorCode.E054.name, "soft 冲突未带 reason/reviewer：在提案冲突项补 reason/reviewer 后再 apply", ("rules/design.md",), f"{_ENTRY_CMD} design apply-cards --proposal <proposal.json> --yes --reason <reason>", "suggest", "manual-action"),
+    (ErrorCode.E055.name, "伞包未覆盖全部卡或覆盖越界：补齐 umbrella depends_on 后重跑 scaffold-cards", ("rules/design.md",), f"{_ENTRY_CMD} design scaffold-cards --design <id> --dry-run", "suggest", "exec-command"),
+    (ErrorCode.E056.name, "宿主 design.json 不合法：修正 .orchd/shared/design.json 后重跑 host 校验", ("rules/design.md",), f"{_ENTRY_CMD} design check --host", "suggest", "manual-action"),
+    (ErrorCode.E057.name, "设计文档 meta JSON/字段/哈希格式不合法：用 design sync 重写 meta 块，结构性错误手工修正文标记", ("rules/design.md",), f"{_ENTRY_CMD} design check --design <id> --strict", "suggest", "manual-action"),
+    (ErrorCode.E058.name, "设计文档路径不符合 design_dir/naming：先移到 design/<design_id>.md 再校验", ("rules/design.md",), f"{_ENTRY_CMD} design check --task <task> --host", "suggest", "manual-action"),
+    (ErrorCode.E059.name, "L1 缺四段 note 或为空（L2/L3 误用 note 同码）：note.json 需含 problem/decision/alternatives/rollback", ("rules/design.md",), f"{_ENTRY_CMD} design note --task <task> --file <note.json>", "suggest", "exec-command"),
+
 )
 # 显式豁免集：允许裸弱出口的码（默认空集，加入需逐一说理注释）
 ALLOWED_WEAK: frozenset[str] = frozenset()
@@ -151,6 +174,7 @@ ERROR_CODE_CHANNELS: dict[str, frozenset[str]] = {
     ErrorCode.E016.name: frozenset({"A"}),       # self_review_blocked: raise ×1
     ErrorCode.E041.name: frozenset({"A"}),       # serial_source_claim_conflict: raise ×1（engine-discipline-hardening）
     ErrorCode.E042.name: frozenset({"A"}),       # deps_edge_undeclared: 注册期/done 期未登记边 raise ×2（task-deps-hard-gate）
+    ErrorCode.E043.name: frozenset({"A"}),       # package_closure_incomplete: done 前置 raise（task-closure-host-parity）
     ErrorCode.E017.name: frozenset({"A", "D"}),  # dirty_workspace: raise ×5
                                     # + D：hook.py:892 echo "orchd E017: review in progress"
     ErrorCode.E018.name: frozenset({"A"}),       # wrong_branch: raise ×5
@@ -169,9 +193,10 @@ ERROR_CODE_CHANNELS: dict[str, frozenset[str]] = {
                                     # 旧登记写作 {B,C}：spec.py 内并无 code=ErrorCode.E028，B 是死档
     ErrorCode.E029.name: frozenset({"A", "B"}),  # granularity_overflow: B=spec ValidationError (warning)
                                     # + A：control.py:576 amend --acceptance-criteria 拒绝注册（硬阻断）
-    ErrorCode.E030.name: frozenset({"A", "B", "C"}),  # runtime_file_integrity: C=gitops/ledger warn dict (warning)
+    ErrorCode.E030.name: frozenset({"A", "C"}),  # runtime_file_integrity: C=gitops/ledger warn dict (warning)
                                           # + A：recycle.py:247 账本不可读阻断回收
-                                          # + B：spec.py:848 degraded guard 条目
+                                          # B 已下线（task-error-envelope-semantics D7-4：
+                                          # quality 的 E030 ValidationError 降级位点改为 E003 fail-closed）
     ErrorCode.E031.name: frozenset({"C"}),       # roadmap_landing_warning: spec.py:1582 structured_error(ErrorCode.E031.name)
                                     # 旧登记含 B：spec.py 内无 code=ErrorCode.E031，B 是死档
     ErrorCode.E032.name: frozenset({"C"}),       # auto_claim_disabled: cli 手工 dict
@@ -181,10 +206,33 @@ ERROR_CODE_CHANNELS: dict[str, frozenset[str]] = {
     ErrorCode.E036.name: frozenset({"A"}),       # container_root_cwd: raise ×1
     ErrorCode.E037.name: frozenset({"B"}),       # verify_reference_drift: spec ValidationError (blocking)
     ErrorCode.E038.name: frozenset({"B"}),       # brief_decl_count_mismatch: spec ValidationError (warning)
-    ErrorCode.E039.name: frozenset({"A"}),       # shared_entry_verify_gap: done 前置挂载点 raise ×2
+    ErrorCode.E039.name: frozenset({"A", "C"}),  # shared_entry_verify_gap: done 前置挂载点 raise ×2
     # （entry_guard.py：_guard_shared_entry_coverage 的 registry/global_shared_file/subpackage_entry 一处，
     #   _record_drift_closure 的 drift_closure rule 一处；B1，task-guard-drift-done-closure）
+    # + C：guards/census.py:CensusDeltaProblem.as_dict 手拼 {"code": "E039"} 结构化问题
+    #   （增量不可用时由门禁分档消费，不抛裸栈）
     ErrorCode.E040.name: frozenset({"B"}),       # ac_verify_gap: spec ValidationError (warning)
+    # 设计绑定码段（E044-E059）：A=E044-E055/E059 运行期门禁 OrchdError；
+    # B=E056 design 结构/配置 ValidationError；A+B=E057/E058（注册期/design check
+    # 走 B，设计卡 done 自检经 raise_gate_issues(include_config=True) 走 A）。
+    ErrorCode.E044.name: frozenset({"A", "C"}),  # design_card_missing
+    # + C：onboard/claim/run.py 预检手拼 {"code": "E044"}（design_refs 缺口预警，
+    #   与 done 侧 E044 判据同源；仅提示不阻断）
+    ErrorCode.E045.name: frozenset({"A"}),       # design_doc_missing
+    ErrorCode.E046.name: frozenset({"A"}),       # design_not_approved
+    ErrorCode.E047.name: frozenset({"A"}),       # design_hash_mismatch
+    ErrorCode.E048.name: frozenset({"A"}),       # design_ref_invalid
+    ErrorCode.E049.name: frozenset({"A"}),       # design_tier_downgrade_requires_exception
+    ErrorCode.E050.name: frozenset({"A"}),       # design_review_required
+    ErrorCode.E051.name: frozenset({"A"}),       # design_self_approval_forbidden
+    ErrorCode.E052.name: frozenset({"A"}),       # design_card_map_invalid
+    ErrorCode.E053.name: frozenset({"A"}),       # design_reconcile_hard_conflict
+    ErrorCode.E054.name: frozenset({"A"}),       # design_reconcile_soft_conflict
+    ErrorCode.E055.name: frozenset({"A"}),       # design_umbrella_gap
+    ErrorCode.E056.name: frozenset({"B"}),       # design_host_policy_invalid
+    ErrorCode.E057.name: frozenset({"A", "B"}),  # design_meta_invalid（检查器 B / done 自检 A）
+    ErrorCode.E058.name: frozenset({"A", "B"}),  # design_path_invalid（同上）
+    ErrorCode.E059.name: frozenset({"A"}),       # design_note_missing
 }
 
 # 非 ErrorCode 枚举成员的兜底发射码：code → 实测位点。
@@ -204,6 +252,60 @@ ERROR_GUIDANCE: dict[str, dict[str, Any]] = {
     for code, recovery, reads, command, tier, exit_type in _ERROR_GUIDANCE_TABLE
 }
 
+# 会话诊断告警（非 E 码）的恢复指引登记（task-identity-scope-diagnostics）：这些码来自
+# ``session current`` 返回的 ``warnings`` 字符串（A 复合派生引入），不在 ``ErrorCode`` 枚举内，
+# 因此不进入 ``_ERROR_GUIDANCE_TABLE`` / ``ERROR_CODE_CHANNELS``（那两张表要求与枚举双向一致）；
+# 独立登记 + ``error_guidance`` 路由，保持既有 E 码判定强度与 exit_type 不变。
+_SESSION_DIAGNOSTIC_GUIDANCE_TABLE: tuple[
+    tuple[str, str, str, tuple[str, ...], str, str, str], ...
+] = (
+    # (诊断码, recovery, hint, read 规则文件, command, tier, exit_type)
+    (
+        "identity_scope_unscoped",
+        "身份作用域为 workspace（宿主未提供每对话码）：多对话会共享同一身份。"
+        "注入 ORCHD_CONVERSATION_ID 或让宿主提供每对话码后重跑 session current 确认 warnings 为空；"
+        "无法注入时可接受 workspace 级身份，或设 ORCHD_IDENTITY_DERIVE=legacy 回滚旧行为。",
+        "注入 ORCHD_CONVERSATION_ID 或让宿主提供每对话码"
+        "（CODEBUDDY_SESSION_ID / CLAUDE_SESSION_ID，追加清单见 ORCHD_HOST_CONV_ENVS）；"
+        "绑定后重跑 session current 确认 warnings 为空。",
+        ("rules/session.md",),
+        f"{_ENTRY_CMD} session current",
+        "manual",
+        "continue",
+    ),
+    (
+        "identity_derive_invalid",
+        "ORCHD_IDENTITY_DERIVE 取值非法，已按 auto 继续（不阻断）："
+        "把 ORCHD_IDENTITY_DERIVE 改为 auto / host / legacy 之一后重跑 session current 复验。",
+        "把 ORCHD_IDENTITY_DERIVE 改为 auto / host / legacy 之一后重跑 session current 复验。",
+        ("rules/session.md",),
+        f"{_ENTRY_CMD} session current",
+        "manual",
+        "continue",
+    ),
+)
+SESSION_DIAGNOSTIC_GUIDANCE: dict[str, dict[str, Any]] = {
+    code: {
+        "recovery": recovery,
+        "hint": hint,
+        "read": list(reads),
+        "command": command,
+        "tier": tier,
+        "exit_type": exit_type,
+    }
+    for code, recovery, hint, reads, command, tier, exit_type in (
+        _SESSION_DIAGNOSTIC_GUIDANCE_TABLE
+    )
+}
+
+
+def session_diagnostic_guidance(code: str) -> dict[str, Any] | None:
+    """返回 ``session current`` warnings 码（非 ErrorCode）的恢复指引；未登记返回 None。"""
+    guidance = SESSION_DIAGNOSTIC_GUIDANCE.get(code)
+    return dict(guidance) if guidance is not None else None
+
+
+
 # 未命中映射时的通用兜底指引（保证任何错误码都有恢复指引）：设计 §3 补丁1：本兜底「立即停止并
 # 报告」**不算"明确指引"**——归入"无 guidance"分支，允许 agent 分析自愈（否则所有未映射错误码
 # 都有 fallback 指引，自愈永不触发）。
@@ -212,6 +314,15 @@ ERROR_GUIDANCE: dict[str, dict[str, Any]] = {
 # rules/session.md，使兜底指引贴近错误发生场景。
 _FALLBACK_RECOVERY = "遇到错误：立即停止并报告，不自行猜测处置"
 _FALLBACK_COMMAND = f"{_ENTRY_CMD} status"
+
+# D7-1（task-error-envelope-semantics）：模板里的数据面占位符（<current> /
+# <event_type> / <target> / <allowed> 等）只在 details 携带对应字段时才有意义。
+# 缺 hint 的错误若原样套用注册表文案，占位符会外漏并被误读成状态机问题。
+_PLACEHOLDER_RE = re.compile(r"<[A-Za-z_]+>")
+_NEUTRAL_PLACEHOLDER_RECOVERY = (
+    "命令被引擎拦截（E007）：按 details 的 reason 与字段定位原因，修正后重试；"
+    "不要原样重跑同一命令（规则索引见 read/rules，任务当前态用 status 查看）"
+)
 
 _VERIFY_DOMAIN = frozenset({ErrorCode.E014.name, ErrorCode.E022.name, ErrorCode.E023.name, ErrorCode.E024.name, ErrorCode.E026.name, ErrorCode.E027.name, ErrorCode.E028.name,
                             ErrorCode.E037.name, ErrorCode.E039.name, ErrorCode.E040.name})
@@ -284,6 +395,8 @@ def error_guidance(code: str) -> dict[str, Any]:
     from orchd.errors import is_suggest_report_code, is_warning_code
 
     g = ERROR_GUIDANCE.get(code)
+    if g is None:
+        g = session_diagnostic_guidance(code)
     if g is None and is_warning_code(code):
         g = _warning_error_guidance()
     if g is None:
@@ -406,14 +519,17 @@ def attach_error_guidance(
     # 向本次调用的子命令 --help（由 details argv 推导，沿用封套的脱敏 argv）。
     for detail in error_details:
         if (isinstance(detail, dict) and code == "E007"
-                and detail.get("reason") == "invalid_usage"):
+                and detail.get("reason") in (
+                    "invalid_usage", "unknown_flag", "unknown_value", "missing_required")):
             argv = detail.get("argv") or []
-            sub = next(
-                (a for a in argv
-                 if isinstance(a, str) and not a.startswith("-")
-                 and a != "…(truncated)"),
-                "",
-            )
+            sub = str(detail.get("subcommand") or "")
+            if not sub:
+                sub = next(
+                    (a for a in argv
+                     if isinstance(a, str) and not a.startswith("-")
+                     and a != "…(truncated)"),
+                    "",
+                )
             guidance["read"] = []
             guidance["command"] = (
                 f"{_ENTRY_CMD} {sub} --help" if sub else f"{_ENTRY_CMD} --help"
@@ -431,6 +547,13 @@ def attach_error_guidance(
                     guidance["rules"] = attach_rule_summaries(
                         guidance, base_dir)["rules"]
                 break
+    # D7-1 占位符兜底：E007 既承载状态机、落地面、入参三类语义，缺场景化 hint
+    # 时通用文案里的数据面占位符无从代入（如落地面冲突、参数非法）。此处回落中性
+    # 文案：read/rules 路由与 command 不动，调用方按 details.reason 定位。
+    if code == "E007" and not guidance.get("hint"):
+        recovery_text = guidance.get("recovery")
+        if isinstance(recovery_text, str) and _PLACEHOLDER_RE.search(recovery_text):
+            guidance["recovery"] = _NEUTRAL_PLACEHOLDER_RECOVERY
     # 版本占位代入（task-caliber-residue-and-surface-gate AC1）：E031 一类的文案**真源是
     # 本模块的错误码注册表**（带 `<版本>` 占位），调用方只传 ``details[].version``，**不再
     # 自带一份措辞**——此前 validate 用另一处文案覆盖注册表，同一件事两份说法、改一处

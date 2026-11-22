@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -178,6 +179,271 @@ def _check_task_phase(master: Master) -> list[ValidationError]:
     return errors
 
 
+#: 设计绑定字段面（task-design-schema）：形状/值域常量集中在 spec 层，
+#: 使缺 jsonschema 的降级路径仍能 fail-closed 拒绝非法设计字段。
+_DESIGN_TIERS = ("L1", "L2", "L3")
+_DESIGN_TIER_RANK = {"L1": 1, "L2": 2, "L3": 3}
+_DESIGN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_DESIGN_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+_DESIGN_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_DESIGN_DECISION_RE = re.compile(r"^D[1-9][0-9]*$")
+_DESIGN_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{12}$")
+_DESIGN_REF_KEYS = frozenset(
+    {"design_id", "sections", "decisions", "version", "content_hash"}
+)
+_DESIGN_NOTE_KEYS = frozenset(
+    {"problem", "decision", "alternatives", "rollback"}
+)
+_DESIGN_EXCEPTION_KEYS = frozenset(
+    {"reason", "requested_tier", "effective_tier",
+     "reviewer_fingerprint", "approved_at"}
+)
+
+
+def _design_field_error(
+    index: int, task_id: str, field: str, semantic: str, detail: str
+) -> ValidationError:
+    """构造设计字段的结构化拒绝（E003 + §13 语义标签）。
+
+    本层只保证 spec 层能拒绝，并把语义写成稳定标签，供后续门禁直接复用。
+    E044-E059 码段已由 task-design-gates 落地（E043 已被
+    ``package_closure_incomplete`` 占用，设计码段整体顺延一位）。标签对应关系：
+    design_card_missing→E044、design_ref_invalid→E048、
+    design_tier_downgrade_requires_exception→E049、
+    design_note_missing→E059、design_meta_invalid→E057。边界：tier 枚举值非法
+    属形状错误，归 design_meta_invalid；只有「有效分级低于 computed 且缺合法
+    exception」才用 design_tier_downgrade_requires_exception（避免 E049 的
+    hint 误指「申请降级例外」）。
+    """
+    return ValidationError(
+        code=ErrorCode.E003,
+        path=f"$.tasks[{index}].{field}",
+        message=(
+            f"task '{task_id}': {semantic}: {detail} "
+            "(design/design-binding-design.md sections 5/13)"
+        ),
+    )
+
+
+def _design_errors_for_task(
+    task: dict[str, Any], index: int
+) -> list[ValidationError]:
+    """单任务设计字段形状 + 跨字段约束（纯 Python，不依赖 jsonschema）。"""
+    errors: list[ValidationError] = []
+    task_id = str(task.get("id", ""))
+
+    def add(field: str, semantic: str, detail: str) -> None:
+        errors.append(
+            _design_field_error(index, task_id, field, semantic, detail)
+        )
+
+    kind = task.get("kind", "implementation")
+    if kind not in ("design", "implementation"):
+        add("kind", "design_meta_invalid", f"invalid kind {kind!r}")
+
+    if "design_id" in task:
+        design_id = task["design_id"]
+        if not isinstance(design_id, str) or not _DESIGN_ID_RE.fullmatch(
+            design_id
+        ):
+            add("design_id", "design_ref_invalid",
+                f"design_id must match ^[a-z0-9][a-z0-9-]*$ "
+                f"(got {design_id!r})")
+    if kind == "design":
+        card_id = task.get("design_id")
+        if not isinstance(card_id, str) or not card_id:
+            add("design_id", "design_card_missing",
+                "kind=design requires design_id")
+        elif task_id != f"task-{card_id}":
+            add("design_id", "design_ref_invalid",
+                f"design card id must be task-{card_id}")
+        if task.get("design_refs"):
+            add("design_refs", "design_ref_invalid",
+                "design card must not carry design_refs")
+
+    refs = task.get("design_refs")
+    if refs is not None:
+        if not isinstance(refs, list) or not refs:
+            add("design_refs", "design_ref_invalid",
+                "design_refs must be a non-empty array")
+        else:
+            seen: set[str] = set()
+            for j, ref in enumerate(refs):
+                field = f"design_refs[{j}]"
+                if not isinstance(ref, dict):
+                    add(field, "design_ref_invalid",
+                        "entry must be an object")
+                    continue
+                unknown = sorted(set(ref) - _DESIGN_REF_KEYS)
+                if unknown:
+                    add(field, "design_ref_invalid",
+                        f"unknown keys {unknown}")
+                ref_id = ref.get("design_id")
+                if (not isinstance(ref_id, str)
+                        or not _DESIGN_ID_RE.fullmatch(ref_id)):
+                    add(field + ".design_id", "design_ref_invalid",
+                        f"invalid design_id {ref_id!r}")
+                elif ref_id in seen:
+                    add(field + ".design_id", "design_ref_invalid",
+                        f"duplicate design_id {ref_id!r}")
+                else:
+                    seen.add(ref_id)
+                sections = ref.get("sections")
+                if (not isinstance(sections, list) or not sections
+                        or any(not isinstance(s, str) or not s.strip()
+                               for s in sections)):
+                    add(field + ".sections", "design_ref_invalid",
+                        "sections must be non-empty strings")
+                decisions = ref.get("decisions")
+                if decisions is not None and (
+                    not isinstance(decisions, list)
+                    or any(not isinstance(d, str)
+                           or not _DESIGN_DECISION_RE.fullmatch(d)
+                           for d in decisions)
+                ):
+                    add(field + ".decisions", "design_ref_invalid",
+                        "decisions must be D<n> ids")
+                version = ref.get("version")
+                if version is not None and (
+                    not isinstance(version, str)
+                    or not _DESIGN_VERSION_RE.fullmatch(version)
+                ):
+                    add(field + ".version", "design_ref_invalid",
+                        "version must be SemVer")
+                content_hash = ref.get("content_hash")
+                if content_hash is not None and (
+                    not isinstance(content_hash, str)
+                    or not _DESIGN_HASH_RE.fullmatch(content_hash)
+                ):
+                    add(field + ".content_hash", "design_ref_invalid",
+                        "content_hash must be sha256:<64 hex>")
+
+    note = task.get("design_note")
+    if note is not None:
+        if not isinstance(note, dict) or set(note) != _DESIGN_NOTE_KEYS:
+            add("design_note", "design_note_missing",
+                "note requires exactly problem/decision/"
+                "alternatives/rollback")
+        else:
+            for key in ("problem", "decision", "rollback"):
+                value = note[key]
+                if (not isinstance(value, str) or not value.strip()
+                        or len(value) > 800):
+                    add(f"design_note.{key}", "design_note_missing",
+                        f"{key} must be non-empty and <= 800 chars")
+            alternatives = note["alternatives"]
+            if isinstance(alternatives, str):
+                alt_ok = bool(alternatives.strip()) and len(alternatives) <= 800
+            elif isinstance(alternatives, list):
+                alt_ok = bool(alternatives) and all(
+                    isinstance(a, str) and bool(a.strip())
+                    for a in alternatives
+                )
+            else:
+                alt_ok = False
+            if not alt_ok:
+                add("design_note.alternatives", "design_note_missing",
+                    "alternatives must be non-empty")
+
+    flags = task.get("risk_flags")
+    if flags is not None and (
+        not isinstance(flags, list)
+        or any(not isinstance(f, str) or not f.strip() for f in flags)
+    ):
+        add("risk_flags", "design_meta_invalid",
+            "risk_flags must be an array of non-empty strings")
+
+    computed = task.get("design_tier_computed")
+    effective = task.get("design_tier_effective")
+    exception = task.get("design_exception")
+    for name in ("design_tier", "design_tier_computed",
+                 "design_tier_effective"):
+        if name in task and task[name] not in _DESIGN_TIERS:
+            add(name, "design_meta_invalid",
+                f"{name} must be L1/L2/L3 (got {task[name]!r})")
+    if kind != "design" and effective in _DESIGN_TIERS:
+        if effective in ("L2", "L3") and not refs:
+            add("design_refs", "design_card_missing",
+                f"{effective} implementation card requires design_refs")
+        elif (effective == "L1" and not refs and not note
+                and not exception):
+            # 降档证据可以是 note（四段）或 exception（五键）任一：exception
+            # 自带 reason/reviewer_fingerprint/approved_at，再要求 note 等于同一
+            # 事实写两遍（design §11.3 / D8）。
+            add("design_note", "design_note_missing",
+                "L1 implementation card requires design_note or design_exception")
+
+    if exception is not None:
+        if (not isinstance(exception, dict)
+                or set(exception) != _DESIGN_EXCEPTION_KEYS):
+            add("design_exception", "design_meta_invalid",
+                "exception requires exactly the five documented keys")
+        else:
+            reason = exception["reason"]
+            if not isinstance(reason, str) or not reason.strip():
+                add("design_exception.reason", "design_meta_invalid",
+                    "reason must be non-empty")
+            for key in ("requested_tier", "effective_tier"):
+                if exception[key] not in _DESIGN_TIERS:
+                    add(f"design_exception.{key}", "design_meta_invalid",
+                        "tier must be L1/L2/L3")
+            fingerprint = exception["reviewer_fingerprint"]
+            if (not isinstance(fingerprint, str)
+                    or not _DESIGN_FINGERPRINT_RE.fullmatch(fingerprint)):
+                add("design_exception.reviewer_fingerprint",
+                    "design_meta_invalid",
+                    "reviewer_fingerprint must be 12 lowercase hex chars")
+            approved = exception["approved_at"]
+            if not isinstance(approved, str) or not approved.strip():
+                add("design_exception.approved_at", "design_meta_invalid",
+                    "approved_at must be non-empty")
+            exc_tier = exception["effective_tier"]
+            if computed in _DESIGN_TIERS and exc_tier in _DESIGN_TIERS:
+                if _DESIGN_TIER_RANK[exc_tier] >= _DESIGN_TIER_RANK[computed]:
+                    add("design_exception.effective_tier",
+                        "design_tier_downgrade_requires_exception",
+                        "exception.effective_tier must be lower than computed")
+            else:
+                add("design_exception",
+                    "design_tier_downgrade_requires_exception",
+                    "exception requires design_tier_computed")
+            if (effective in _DESIGN_TIERS
+                    and exc_tier != effective):
+                add("design_tier_effective",
+                    "design_tier_downgrade_requires_exception",
+                    "effective tier must equal exception.effective_tier")
+    if (computed in _DESIGN_TIERS and effective in _DESIGN_TIERS
+            and _DESIGN_TIER_RANK[effective] < _DESIGN_TIER_RANK[computed]):
+        exc_effective = (
+            exception.get("effective_tier")
+            if isinstance(exception, dict) else None
+        )
+        valid = (
+            isinstance(exc_effective, str)
+            and exc_effective == effective
+            and _DESIGN_TIER_RANK.get(exc_effective, 0)
+            < _DESIGN_TIER_RANK[computed]
+        )
+        if not valid:
+            add("design_tier_effective",
+                "design_tier_downgrade_requires_exception",
+                "downgrade requires a valid design_exception")
+    return errors
+
+
+def _check_design_fields(master: Master) -> list[ValidationError]:
+    """设计绑定字段检查（加法式，validate_structure 子步骤）。
+
+    纯 Python 实现：schema 层缺 jsonschema 时整体降级跳过，故本检查在降级
+    与正常**两条路径均挂载**，保证非法设计字段在任一条路径下都被拦。
+    """
+    return [
+        error
+        for index, task in enumerate(master.tasks)
+        for error in _design_errors_for_task(task, index)
+    ]
+
+
 def validate_structure(
     master: Master,
     degraded_guards: list[dict[str, Any]] | None = None,
@@ -199,6 +465,11 @@ def validate_structure(
     加法式检查之二（task-phase-schema-field）：任务阶段字段值域（空串 /
     纯空白 / 控制字符）——schema 层在缺依赖时整体降级，故该检查在降级与
     正常**两条路径均挂载**（见函数体内两处调用），保证 fail-closed。
+
+    加法式检查之三（task-design-schema）：设计绑定字段的形状与跨字段约束
+    （kind/design_id/design_refs/design_note/tier/exception）——同样在两条
+    路径均挂载；E044-E059 的错误码枚举已由 task-design-gates 落地，本层统一
+    以 E003 + §13 语义标签结构化拒绝。
 
     缺依赖降级（task-spec-lazy-import-degrade）：jsonschema 缺失时跳过
     schema 校验（控制字符检查仍执行），返回其错误列表（通常为空）；
@@ -224,7 +495,11 @@ def validate_structure(
     except ImportError:
         if degraded_guards is not None:
             degraded_guards.append(spec_degraded_guard())
-        return _check_declared_path_control_chars(master) + _check_task_phase(master)
+        return (
+            _check_declared_path_control_chars(master)
+            + _check_task_phase(master)
+            + _check_design_fields(master)
+        )
     errors: list[ValidationError] = []
     for err in sorted(validator.iter_errors(master.raw),
                       key=lambda e: list(e.absolute_path)):
@@ -250,4 +525,6 @@ def validate_structure(
     errors.extend(_check_declared_path_control_chars(master))
     # 任务阶段字段值域检查（加法式，见 docstring）：两路径同挂载。
     errors.extend(_check_task_phase(master))
+    # 设计绑定字段检查（加法式，见 docstring）：两路径同挂载。
+    errors.extend(_check_design_fields(master))
     return errors

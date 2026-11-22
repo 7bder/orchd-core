@@ -16,6 +16,87 @@ from .branch import _task_branch_tip
 from .residual import _merge_diagnostic_action, _own_merge_residual, _own_residual_action
 
 
+def _finalize_gate_ok(
+    ts: Any, agent_id: str, review_type: str | None, allow_reclaimed: bool
+) -> bool:
+    """写完成事件前的状态门（与 precheck 的 ``allow_reclaimed`` 同源）。
+
+    - 状态必须是 ``in_review`` 且审查阶段匹配（防止 merge 期间状态被改写）；
+    - 认领记录必须是本 agent，**除非**调用方已证「分支已并入 trunk」（补记场景，
+      此时认领可能已被租约回收）。放宽仅限「认领记录存在性」，自审与 lineage
+      硬门在 precheck 已判过且逐字不变。
+    """
+    if ts is None or ts.status != "in_review" or ts.review_phase != review_type:
+        return False
+    if ts.review_claimed_by == agent_id:
+        return True
+    # 补记场景：认领记录**缺失**（被 retract / 租约回收）才放宽；
+    # 他人在册认领一律拒绝，防「冒领他人审查」借补记通道过关。
+    return bool(allow_reclaimed and ts.review_claimed_by is None)
+
+
+def _apply_recorded_after_merge(
+    event: dict[str, Any], result: dict[str, Any]
+) -> dict[str, Any]:
+    """把「补记」标记并入 REVIEW_SUBMITTED 事件（原地修改并返回）。
+
+    task-materialize-failure-diagnostics AC3/AC4：
+    - ``recorded_after_merge`` + ``merge_commit``：本次结论是 merge 已落地后才补记，
+      事后据此判定「审查对应哪棵树」；
+    - ``recorded_without_claim``：认领记录已被租约回收，本次为补记主体（lineage 仍
+      由 precheck 硬门校验），审计可区分「正常审查」与「补记」。
+
+    独立成函数是为了让字段契约可单元测试（事件级断言不依赖整个 finalize 流程）。
+    """
+    if result.get("recorded_after_merge"):
+        event["recorded_after_merge"] = True
+        if result.get("merge_commit"):
+            event["merge_commit"] = result["merge_commit"]
+    if result.get("claim_record_missing"):
+        event["recorded_without_claim"] = True
+    return event
+
+
+def _inline_audit_task(
+    audit_task_fn: Any,
+    store: Store,
+    tasks: list[dict[str, Any]],
+    task_id: str,
+    project_root: Path | None,
+) -> dict[str, Any]:
+    """单任务投影的 task_integrity_audit(scope=merged)，失败降级 skipped（不阻断）。
+
+    调用点固定在完成事件写盘后、worktree 回收/删分支之前，且用**任务 worktree**的
+    ``project_root``（此时任务已 completed、分支仍在）。``main_residual`` 由审计函数
+    内部解析 main 工作树，与 merge_audit 的 main root 不同是有意为之。
+    """
+    if audit_task_fn is None:
+        return {
+            "skipped": True, "scope": "merged", "task_id": task_id,
+            "reason": "audit_failed",
+        }
+    task_def = next(
+        (item for item in tasks
+         if isinstance(item, dict) and item.get("id") == task_id),
+        None,
+    )
+    if task_def is None:
+        return {
+            "skipped": True, "scope": "merged", "task_id": task_id,
+            "reason": "audit_failed",
+        }
+    try:
+        audit = audit_task_fn(store, [task_def], project_root, scope="merged")
+    except Exception:
+        audit = {"skipped": True, "reason": "audit_failed"}
+    if not isinstance(audit, dict):
+        audit = {"skipped": True, "reason": "audit_failed"}
+    result = dict(audit)
+    result.setdefault("scope", "merged")
+    result["task_id"] = task_id
+    return result
+
+
 def _review_submit_merge_finalize(
     *,
     result: dict[str, Any],
@@ -27,6 +108,7 @@ def _review_submit_merge_finalize(
     merge_lock: Any | None,
     main_wt: Path | None,
     _merge_audit_fn: Any,
+    _audit_task_fn: Any,
     pending_code_event: dict[str, Any],
     merge_result: dict[str, Any] | None,
     auto_resolved: bool,
@@ -114,12 +196,18 @@ def _review_submit_merge_finalize(
         try:
             state = store.replay()
             ts = state.get(task_id)
-            if (
-                not ts
-                or ts.status != "in_review"
-                or ts.review_claimed_by != agent_id
-                or ts.review_phase != review_type
-            ):
+            # task-materialize-failure-diagnostics（AC4）：补记场景的记账门必须与
+            # precheck 的 allow_reclaimed 同源。此前 precheck 已放行（分支已并入、
+            # 认领记录被租约回收），此处若仍判 review_claimed_by != agent_id，就会在
+            # merge + materialize **已落**之后才拒绝写事件——正是本卡要消灭的
+            # 「物化已落、账未落」，且错误码退化为 state_changed_during_merge。
+            allow_reclaimed = bool(result.get("allow_reclaimed"))
+            # AC4-2：补记标记以**实际**认领记录是否缺失为准，而非前置门的放宽事实——
+            # 正常重试（认领仍在本 agent 名下）不得被标成「补记」。
+            result["claim_record_missing"] = bool(
+                ts is not None and ts.review_claimed_by is None
+            )
+            if not _finalize_gate_ok(ts, agent_id, review_type, allow_reclaimed):
                 result["task_status"] = ts.status if ts else "unknown"
                 result["merged"] = False
                 result["reason"] = "state_changed_during_merge"
@@ -129,6 +217,9 @@ def _review_submit_merge_finalize(
                     f"请人工核对状态与 main 分支后处理"
                 )
             else:
+                # task-materialize-failure-diagnostics：补记标记并入事件
+                # （recorded_after_merge / merge_commit / recorded_without_claim）。
+                _apply_recorded_after_merge(pending_code_event, result)
                 store.append_event(pending_code_event)
                 new_state = store.replay()
                 store.update_checkpoint(new_state)
@@ -140,6 +231,14 @@ def _review_submit_merge_finalize(
         finally:
             if not reuse_write:
                 store.release_lock()
+        # task-audit-task-inline（AC4）：完成事件已写盘、worktree 尚未回收/分支未删，
+        # 用任务 worktree root 跑单任务 merged 审计并缓存到响应；任何降级都不改变
+        # merge / completed 语义，也不影响后续回收。
+        if (result.get("task_status") == "completed"
+                and result.get("reason") != "state_changed_during_merge"):
+            result["audit_task"] = _inline_audit_task(
+                _audit_task_fn, store, tasks, task_id, project_root
+            )
         if result.get("reason") != "state_changed_during_merge":
             if merge_result is None:
                 # 无 git 上下文（project_root=None，单元测试/无仓库）best-effort：

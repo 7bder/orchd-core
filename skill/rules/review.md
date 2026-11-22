@@ -32,7 +32,7 @@ guide:
   - 实现指纹 == 审查指纹 ⇒ claim 与 submit 均 `E016 self_review_blocked`；**不存在降级档**，config 级与任务级开关已从引擎删除。
   - request 候选与 review_priority 恒排除自审任务（`excluded_self_review` 可见），不再标注成可领候选。
   - submit 侧在 in_review / 阶段 / 认领三重门之后复判自审，防「claim 被旁路或状态被篡改」。
-- **Review 优先调度（自动执行时为硬默认，2026-09-20 用户裁定）**：implementer 请求任务时，若存在该 agent 可认领的 in_review 任务，引擎返回 `next_action: "review_first"` + `review_priority` 提示先领取审查；**无人值守 / 连续自动跑圈时必须先把可领审查做完（claim review → `review` 提交结论 → 尚有 code 阶段则到 merged）再领实现**，且**不得用 `claim --task <pending-id>` 点名绕过本闸门**——`claim` 只按该任务自身状态分流、不查全局审查积压（2026-09-20 实测：3 个 in_review 因此积压数小时未被领）。详见 rules/session.md「工作优先级」
+- **Review 优先调度（自动执行时为硬默认，2026-09-20 用户裁定）**：implementer 请求任务时，若存在该 agent 可认领的 in_review 任务，引擎返回 `next_action: "review_first"` + `review_priority` 提示先领取审查；**无人值守 / 连续自动跑圈时必须先把可领审查做完（claim review → `review` 提交结论 → 尚有 code 阶段则到 merged）再领实现**，且**不得用 `claim --task <pending-id>` 点名绕过本闸门**——`claim` 只按该任务自身状态分流、不查全局审查积压（2026-09-20 实测：3 个 in_review 因此积压数小时未被领）。详见 rules/session.md「工作优先级」。**包内豁免（2026-11-10 修订 2026-09-20 裁定）**：同 source 多卡任务包存在可领的下一张时，实现优先于清审查——引擎不返回 `review_first`，以 `review_deferred`（`reason: "package_priority"`）留痕；无此类候选时维持上述硬默认。
 - 领审查前两项自查（决策权在人，此为可见性辅助）：
   - `python .orchd/__main__.py status` 中不存在本 session 实现 ID 名下的 claimed 任务（busy 检查按 ID 判定，换 ID 即可绕过，故须自查）
   - 读取目标任务实现侧 `claimed_by`，与本 session 实现 ID 相同 → 自审，恒被 `E016 self_review_blocked` 拒绝（无降级档）
@@ -86,3 +86,18 @@ diff 命中「新增或修改门禁、守卫、覆盖判定、hook、CI / pre-pu
   归档任务同样可读，无意见返回空列表。
 - 与 `--verdict` 互斥（同时提供直接拒绝）；只读不写任何事件、不改任务状态、
   不要求会话身份；`--type` 在回看模式下不作过滤。
+<!-- BEGIN GENERATED: rework-transaction -->
+| 状态 | 可认领角色 | 可 amend 字段面 |
+|------|------------|-----------------|
+| cancelled | - | - |
+| claimed | - | exempt_files, files_to_edit, files_to_read, reviewers, verify_command, verify_timeout |
+| completed | - | - |
+| in_review | reviewer | - |
+| pending | implementer | acceptance_criteria, brief, depends_on, exempt_files, files_to_edit, files_to_read, name, reviewers, verify_command, verify_timeout |
+
+- 返工入口：`orchd/onboard/lifecycle/rework.py::rework_transaction`；锁内先落 `REVIEW_SUBMITTED` 再落 `DECLARATION_REWORK`，失败整笔回滚。
+- 声明窗口只允许改审查点名路径；窗口事件记录 before/after、锚点与操作者指纹。
+- 写集冲突不阻断返工：返工窗口只校验 `review_points` 点名范围，写集重叠的口径统一交给 amend 事中门（`parallel-face` 块）判定。
+- `claim --as impl|reviewer` 显式区分角色；审查者仍强制 lineage，自审恒 E016。
+- 证据：`tests/test_rework_transaction.py`、`tests/contract/test_engine_defect_host_inherit.py`。
+<!-- END GENERATED: rework-transaction -->

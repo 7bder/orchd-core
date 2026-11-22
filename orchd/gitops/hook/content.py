@@ -204,6 +204,59 @@ def ref_tx_hook_content(
     )
 
 
+def _engine_version() -> str:
+    """引擎版本（hook 头部标注用；不可解析时退化为 dev 标记，不抛异常）。"""
+    try:
+        from orchd import __version__
+
+        return str(__version__ or "0.0.0.dev0")
+    except Exception:  # noqa: BLE001 - 版本只作标注，失败不阻断烘焙
+        return "0.0.0.dev0"
+
+
+def template_fingerprint() -> str:
+    """pre-commit 模板内容哈希（task-hook-e039-preflight AC1 单一真源）。
+
+    对「模板源 + 全部插值常量」求 sha256 前 16 位：模板或任一常量内容变化即变，
+    与渲染结果解耦（无自引用循环）。安装的 hook 头部烘焙该值与引擎版本，
+    :func:`orchd.gitops.hook.install.ensure_hook_current` 在 claim/done/merge
+    前置比较并按 owner-aware 规则重烘焙。
+    """
+    import hashlib
+
+    payload = "\n".join((
+        _PRE_COMMIT_HOOK_TEMPLATE,
+        _HOOK_MARKER,
+        _HOOK_PY_RESOLVER,
+        _PRE_COMMIT_HOOK_PY_MERGE_STATE,
+        _HOOK_PY_LEDGER_STATE,
+        _e020_hook_escape_block(),
+        ORCHD_HOME_ENV,
+        _manifest_docs_patterns(),
+    ))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def baked_template_hash(hook_content: str) -> str | None:
+    """从已安装 hook 内容提取烘焙的模板哈希（无该行 → None）。"""
+    import re
+
+    match = re.search(r"^# orchd-template-hash:\s*([0-9a-f]+)\s*\|", hook_content, re.M)
+    return match.group(1) if match else None
+
+
+def _inject_template_hash(content: str) -> str:
+    """在归属标记行后插入模板哈希 + 引擎版本行（幂等：已存在即不重复）。"""
+    if baked_template_hash(content) is not None:
+        return content
+    needle = f"{_HOOK_MARKER} (auto-generated, do not edit)\n"
+    line = (f"# orchd-template-hash: {template_fingerprint()}"
+            f" | engine: {_engine_version()}\n")
+    if needle not in content:
+        return content
+    return content.replace(needle, needle + line, 1)
+
+
 def _precommit_hook_content(
     *,
     task_id: str,
@@ -227,7 +280,7 @@ def _precommit_hook_content(
     渲染结果需与起点 blob 的 f-string 渲染**逐字节相等**（守卫
     ``tests/test_hook_template_external.py`` 以基线 AST 就地 eval 机判）。
     """
-    return _PRE_COMMIT_HOOK_TEMPLATE.format(
+    rendered = _PRE_COMMIT_HOOK_TEMPLATE.format(
         TASK_ID=task_id,
         FILES_LIST=files_list,
         LEDGER_Q=ledger_q,
@@ -249,7 +302,47 @@ def _precommit_hook_content(
         ORCHD_HOME_ENV=ORCHD_HOME_ENV,
         MANIFEST_DOCS_PATTERNS=_manifest_docs_patterns(),
     )
+    return _inject_template_hash(rendered)
 
+
+
+def normalize_scope_declarations(
+    project_root: Path,
+    task_id: str,
+    files_to_edit: list[str],
+    exempt: list[str],
+) -> tuple[list[str], list[str]]:
+    """bound 静态允许面的片段归一（task-fragment-scope-consistency）。
+
+    与 dynamic resolver 同一真源 ``orchd.surfaces.hook_fragment_scope``：剔除片段
+    目录内的一切声明（目录式 / 他人片段 / 装配主文件），追加注册表为本任务现算的
+    精确片段路径。放在 ``_precommit_hook_params`` **之外**是刻意的——后者受
+    ``tests/test_hook_template_external.py`` 的「搬移语句级等价」守卫约束（语句
+    数与基线逐条相等），新增判定不得破坏该零回归契约。
+
+    不这样做时：非 ``task/`` 分支（SCOPE_MODE=bound）仍会因安装期快照不含片段
+    而判 E020；而目录式声明 ``changelog.d/`` 会把整个片段目录前缀放行（含他人
+    任务片段，AC3 负控对象）。
+    """
+    from orchd.surfaces import hook_fragment_scope
+
+    prefixes, allowed, assembled = hook_fragment_scope(project_root, task_id)
+    if not prefixes:
+        return list(files_to_edit), list(exempt)
+
+    def _frag_decl(path: str) -> bool:
+        return (
+            any(path == pre.rstrip("/") or path.startswith(pre) for pre in prefixes)
+            or path in assembled
+        )
+
+    normalized_files = list(dict.fromkeys(
+        [p for p in files_to_edit if p and not _frag_decl(p)] + list(allowed)
+    ))
+    normalized_exempt = list(dict.fromkeys(
+        [p for p in exempt if p and not _frag_decl(p)]
+    ))
+    return normalized_files, normalized_exempt
 
 
 def _precommit_hook_params(

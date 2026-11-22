@@ -10,7 +10,9 @@ from typing import Any
 import json
 from .common import _validate_module_id
 
-def init(orchd_dir: Path, master: Master) -> dict[str, Any]:
+def init(
+    orchd_dir: Path, master: Master, *, snapshots_only: bool = False,
+) -> dict[str, Any]:
     """从 _master.json 生成 mod-*/spec.json + 空 ledger + 初始 checkpoint。
 
     前置：master 通过 validate；ledger 不存在或为空（全新项目）。否则报错。
@@ -47,12 +49,13 @@ def init(orchd_dir: Path, master: Master) -> dict[str, Any]:
     created_files: list[str] = []
     store.acquire_lock()
     try:
-        # 幂等检查（锁内 check-then-act）
-        if store.ledger_exists() and store.ledger_line_count() > 0:
+        # 幂等检查（锁内 check-then-act）。--snapshots-only 是受管自愈通道：
+        # 只按 master 重写派生快照，绝不触碰账本/checkpoint（否则会清空状态）。
+        if not snapshots_only and store.ledger_exists() and store.ledger_line_count() > 0:
             raise OrchdError(
                 ErrorCode.E007,
                 "invalid_state: ledger is not empty, cannot re-init (use amend instead)",
-                [{"path": str(store.ledger_path)}],
+                [{"reason": "invalid_state", "path": str(store.ledger_path)}],
             )
 
         # 为每个 module 生成 spec.json（目录名 = module_id，如 mod-foundation/）
@@ -88,16 +91,21 @@ def init(orchd_dir: Path, master: Master) -> dict[str, Any]:
             )
             created_files.append(spec_path.relative_to(store_root).as_posix())
 
-        # 创建空 ledger（若不存在）——走后端端口，避免在 sqlite 后端下产出幽灵 jsonl
-        if not store.ledger_exists():
-            created = store.backend.create_empty_ledger()
-            if created:
-                created_files.append(created)
+        if not snapshots_only:
+            # 创建空 ledger（若不存在）——走后端端口，避免在 sqlite 后端下产出幽灵 jsonl
+            if not store.ledger_exists():
+                created = store.backend.create_empty_ledger()
+                if created:
+                    created_files.append(created)
 
-        # 写初始 checkpoint
-        store.update_checkpoint({})
-        created_files.append("_checkpoint.json")
+            # 写初始 checkpoint
+            store.update_checkpoint({})
+            created_files.append("_checkpoint.json")
     finally:
         store.release_lock()
 
-    return {"initialized": True, "created_files": created_files}
+    return {
+        "initialized": not snapshots_only,
+        "snapshots_only": snapshots_only,
+        "created_files": created_files,
+    }

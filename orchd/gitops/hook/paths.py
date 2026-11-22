@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from orchd.gitops._run import _run_git
+from orchd.names import HOOK_DEGRADED_FILE, HOOK_LOCK_FILE
 
 
 
@@ -344,6 +345,28 @@ def _get_ref_tx_hook_path(project_root: Path) -> Path:
 
 
 
+def _runtime_project_root(project_root: Path) -> Path:
+    """运行时目录解析基准：linked worktree 一律改用其**主工作树**根。
+
+    任务 worktree 是可回收的一次性目录。hook.lock / ledger 若落在其中，回收时
+    打开的句柄会让 ``git worktree remove`` / rename / rmtree 恒失败（Windows
+    ``WinError 32``），并让残留目录因 ``.orchd/hook.lock`` 被判为「有内容」而
+    只能人工处置。容器布局下主工作树根即 ``<容器>/main``，运行时落在
+    ``<容器>/.orchd-runtime``；flat 布局保持原行为。
+    """
+    try:
+        from orchd.gitops.query.worktree import is_task_worktree, main_worktree_root
+
+        root = Path(project_root)
+        if is_task_worktree(root):
+            main = Path(main_worktree_root(root))
+            if main.resolve() != root.resolve():
+                return main
+    except Exception:  # noqa: BLE001 - git 不可用 / 非仓库 → 保持原解析
+        pass
+    return Path(project_root)
+
+
 def _resolve_ledger_path(project_root: Path) -> str:
     """共享账本根的 ledger 路径（与 :func:`orchd.ledger.resolve_store_dir` 同源）。
 
@@ -354,22 +377,22 @@ def _resolve_ledger_path(project_root: Path) -> str:
     try:
         from orchd.ledger import resolve_store_dir
 
-        root = resolve_store_dir(Path(project_root) / ".orchd")
+        root = resolve_store_dir(_runtime_project_root(project_root) / ".orchd")
         return str(Path(root) / "_ledger.jsonl").replace("\\", "/")
     except Exception:  # noqa: BLE001 - 解析失败退回相对默认（运行时兜底）
         return ".orchd/_ledger.jsonl"
 
 
-_HOOK_LOCK_FILENAME = "hook.lock"
-_HOOK_DEGRADED_FILENAME = "hook_runtime_degraded.json"
+_HOOK_LOCK_FILENAME = HOOK_LOCK_FILE
+_HOOK_DEGRADED_FILENAME = HOOK_DEGRADED_FILE
 _HOOK_RUNTIME_TIMEOUT_S = 10.0
 
 
 def _hook_runtime_root(project_root: Path) -> Path:
-    """hook 运行时目录：与账本根同源（container → .orchd-runtime）。"""
+    """hook 运行时目录：与账本根同源（container → .orchd-runtime，task → 主工作树）。"""
     from orchd.ledger import resolve_store_dir
 
-    return resolve_store_dir(Path(project_root) / ".orchd")
+    return resolve_store_dir(_runtime_project_root(project_root) / ".orchd")
 
 
 def hook_lock_path(project_root: Path) -> Path:

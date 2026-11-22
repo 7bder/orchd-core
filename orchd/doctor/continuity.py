@@ -174,6 +174,12 @@ def _active_reference_tokens(project_root: Path) -> set[str] | None:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
+            if not isinstance(data, dict):
+                # 形状守卫（task-doctor-residue-safety AC4）：sessions/*.json 内容为
+                # 字符串 / 数组 / null 等「JSON 合法但非会话对象」的形态直接跳过
+                # ——旧实现直接 data.get 抛 AttributeError，整条 stale_runtime_logs
+                # 检测降级 detection_unavailable（结果不可信、可能漏报）。
+                continue
             if data.get("active"):
                 fingerprint = data.get("fingerprint")
                 if isinstance(fingerprint, str) and fingerprint:

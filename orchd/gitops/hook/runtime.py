@@ -27,6 +27,7 @@ from .paths import (
     _HOOK_FILENAME,
     _acquire_hook_lock,
     clear_hook_runtime_degraded,
+    read_hook_runtime_degraded,
 )
 from .templates import _HOOK_MARKER, _HOOK_MARKER_SCAN_LINES, _HOOK_SHEBANG
 
@@ -64,6 +65,57 @@ def _write_runtime_gate(
     result = _runtime_unavailable_result(probe, path=hook_path)
     _log_hook_skip("install_rejected_runtime_unavailable", result)
     return result
+
+
+def hook_runtime_preflight(project_root: Path | None = None) -> dict[str, Any] | None:
+    """done / 受管 commit 前的 hook 运行时预检（task-exec-capability-preflight）。
+
+    claim 侧已由 ``onboard/claim/precheck.py`` fail-closed（E007 / degraded 放行留痕），
+    但「claim 后 sh 消失」（设计 §7 实测形态：msys 0xC0000022）或 degraded 放行后，
+    done 自动提交与受管 commit 仍会在 hook 静默 fail-open 的状态下落盘——此时 git
+    跳过 pre-commit，E020 越界校验等于未启用，却没有任何显式信号。本预检把该状态
+    结构化返回给调用方（done 挂 ``degraded_guards``、受管 commit 写 stderr 留痕），
+    使「E020 静默 fail-open」变为显式 degraded。
+
+    判据两路（复用本域既有单一真源，不另立探测）：
+
+    - :func:`probe_hook_runtime` 探测失败（无 sh / sh -c 不通过）→ ``source="probe"``；
+    - 探测通过但存在 degraded 认领记录（hook 未重装重烘焙）→ ``source="degraded_record"``。
+
+    Args:
+        project_root: 仓库根（``.orchd`` 所在层）；degraded 记录按此定位，None 时只探测。
+
+    Returns:
+        None = hook 运行时可用且无 degraded 残留；否则 ``{"source", "ok": False,
+        "error", "hint"}`` 结构化载荷（不抛异常）。
+    """
+    probe = probe_hook_runtime()
+    if not probe.get("ok"):
+        return {
+            "source": "probe",
+            "ok": False,
+            "error": probe.get("error", ""),
+            "hint": (
+                "hook 运行时不可用：本次提交的 L3 越界校验（E020）等于 fail-open；"
+                "安装 sh / Git Bash 或设置 ORCHD_HOOK_SHELL 后重新 claim 重烘焙"
+            ),
+        }
+    if project_root is not None:
+        degraded = read_hook_runtime_degraded(project_root)
+        if degraded is not None:
+            hint = (
+                "存在 degraded 认领记录（task=%s，recorded_at=%s）：hook 未在运行时"
+                "恢复后重装重烘焙，L3 越界校验（E020）仍 fail-open；重新 claim 任意"
+                "任务即重烘焙并清除记录"
+                % (degraded.get("task_id"), degraded.get("recorded_at"))
+            )
+            return {
+                "source": "degraded_record",
+                "ok": False,
+                "error": degraded.get("error", ""),
+                "hint": hint,
+            }
+    return None
 
 
 def _is_orchd_hook(hook_path: Path) -> bool:

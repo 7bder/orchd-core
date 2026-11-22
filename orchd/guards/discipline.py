@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchd.guards import GuardEvalContext, GuardFinding, load_guards_config
+from orchd.guards import MODE_OFF, GuardEvalContext, GuardFinding, load_guards_config
 
 __all__ = (
     "DEFAULT_TESTS_DIR",
@@ -263,11 +263,23 @@ def scan_discipline(project_root: Path, policy: DisciplinePolicy) -> list[str]:
     )
 
 
+def _effective_mode(project_root: Path) -> str:
+    """AC2 接线：取 policy 套用后的生效档位（缺省 policy 时 == entry.mode）。"""
+    config = load_guards_config(project_root)
+    entry = next(
+        (entry for entry in config.entries if entry.name == "discipline"), None
+    )
+    requested = entry.mode if entry is not None else MODE_OFF
+    return config.effective_mode("discipline", requested)["effective_mode"]
+
+
 def _configured_policy(project_root: Path) -> DisciplinePolicy:
     config = load_guards_config(project_root)
     entry = next(
         (entry for entry in config.entries if entry.name == "discipline"), None
     )
+    # AC2 接线点：取得 entry.mode 即走统一套用入口（off 由 evaluate 早退执行）。
+    config.effective_mode("discipline", entry.mode if entry is not None else MODE_OFF)
     return parse_policy(entry.options if entry is not None else None)
 
 

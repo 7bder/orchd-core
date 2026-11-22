@@ -23,6 +23,7 @@ from .declarations import (
     _surface_hit,
     _surface_refresh_gate,
 )
+from .invariants import attribute_preexisting_red
 
 
 _MIGRATION_MARKERS = (
@@ -70,6 +71,121 @@ _E028_HINT_BY_CLASS = {
         "--verify-command-file 传参"
     ),
 }
+
+
+def _decl_key(text: str) -> str:
+    key = text.strip().replace("\\", "/")
+    while key.startswith("./"):
+        key = key[2:]
+    return key.strip("/")
+
+
+def _reroute_legacy_deps_declaration(
+    master, changed: list[str], *, deps_rel: str
+) -> list[dict[str, str]]:
+    """把「声明整份 deps.json」改写为「声明本任务增量」（D11 兼容 defer）。
+
+    L1 在声明层对快照路径硬拒（``snapshot_path_blocked``）；历史任务卡仍按旧口径
+    声明整文件。此处进入面准入前改写写集：去掉整份快照、补上
+    ``deps.d/<task>.json``，使注册放行且不再产生多写者路径。
+
+    Returns:
+        弃用告警列表（task-design-amend-single-source AC4：不再静默——每条含
+        task_id / original / replaced_with / reason），调用方并入响应 warnings。
+    """
+    warnings: list[dict[str, str]] = []
+    delta_rel = (Path(deps_rel).parent / "deps.d").as_posix()
+    snapshot_key = _decl_key(deps_rel)
+    task_map = {t.get("id", ""): t for t in master.tasks}
+    for tid in changed:
+        task = task_map.get(tid)
+        if not task:
+            continue
+        files = task.get("files_to_edit")
+        if not isinstance(files, list):
+            continue
+        normalized = {_decl_key(str(item)) for item in files}
+        if snapshot_key not in normalized:
+            continue
+        kept = [item for item in files if _decl_key(str(item)) != snapshot_key]
+        delta_path = f"{delta_rel}/{tid}.json"
+        if delta_path not in normalized:
+            kept.append(delta_path)
+        task["files_to_edit"] = kept
+        warnings.append({
+            "type": "deps_declaration_reroute",
+            "task_id": tid,
+            "original": deps_rel,
+            "replaced_with": delta_path,
+            "reason": ("deps.json 属 snapshot 快照面：任务分支只写增量，"
+                       "整份声明已按兼容口径自动改写为增量声明（D11 defer）"),
+        })
+    return warnings
+
+
+def _task_changes_root(project_root: Path, task_id: str) -> Path | None:
+    """定位该任务改动所在树：当前分支即任务分支，或该分支的 linked worktree。"""
+    from orchd.gitops._run import _run_git
+    from orchd.gitops.query import get_current_branch
+
+    branch = f"task/{task_id}"
+    if get_current_branch(project_root) == branch:
+        return project_root
+    proc = _run_git(project_root, ["worktree", "list", "--porcelain"])
+    if proc.returncode != 0:
+        return None
+    root: Path | None = None
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            root = Path(line[len("worktree "):].strip())
+        elif root is not None and line.strip() == f"branch refs/heads/{branch}":
+            return root
+    return None
+
+
+def _auto_derive_delta(
+    project_root: Path, policy, task_id: str,
+    missing: dict[str, tuple[str, ...]],
+) -> bool:
+    """未登记边 → 自动派生 ``deps.d/<task>.json``；定位不到任务改动返回 False。
+
+    边的 hard/delayed 归属按任务树 AST 真源判定（未知边兜底 hard）；写盘经
+    ``derive_delta``（幂等、LF 原子写），失败则退回 E042 结构化阻断。
+    """
+    task_root = _task_changes_root(project_root, task_id)
+    if task_root is None:
+        return False
+    from orchd.surfaces_delta import DeltaError, face_config, partition_ast_edges
+    from orchd.surfaces_delta_materialize import derive_delta
+
+    cfg = face_config(
+        task_root, "deps", snapshot=policy.deps_rel,
+        root_dir=policy.root, package=policy.package,
+    )
+    try:
+        hard, delayed = partition_ast_edges(
+            _deps.ast_edges(root=cfg.root_dir, package=cfg.package))
+        delayed_edges = {
+            (owner, target)
+            for owner, targets in delayed.items() for target in targets
+        }
+        added_hard: dict[str, list[str]] = {}
+        added_delayed: dict[str, list[str]] = {}
+        for owner, edges in missing.items():
+            for target in edges:
+                table = (
+                    added_delayed if (owner, target) in delayed_edges
+                    else added_hard
+                )
+                table.setdefault(owner, []).append(target)
+        derive_delta(
+            task_root, task_id,
+            added_hard=added_hard, added_delayed=added_delayed,
+            reason=f"注册期自动派生：{task_id} 引入未登记 AST 边", config=cfg,
+        )
+    except (OSError, ValueError, DeltaError):
+        return False
+    return True
 
 
 def _register_precheck_warnings(
@@ -122,12 +238,15 @@ def _register_precheck_warnings(
             ),
         })
     root_prefix = Path(policy.root).as_posix().rstrip("/") + "/"
+    delta_rel = (Path(policy.deps_rel).parent / "deps.d").as_posix()
     task_map = {t.get("id", ""): t for t in master.tasks}
     blocking: list[dict[str, Any]] = []
     for tid in changed:
         task = task_map.get(tid) or {}
         files = [str(f) for f in (task.get("files_to_edit") or [])]
         exempt = [str(f) for f in (task.get("exempt_files") or [])]
+        delta_path = f"{delta_rel}/{tid}.json"
+
         new_modules = [
             f for f in files
             if Path(f).as_posix().startswith(root_prefix) and f.endswith(".py")
@@ -138,8 +257,21 @@ def _register_precheck_warnings(
                 new_modules, project_root=project_root, graph=graph,
                 exclude=exempt, root=policy.root, package=policy.package,
             )
+            auto_derived = False
+            # AC1 生产调用点：只要存在未登记边就先派生/合并增量（幂等），不能因
+            # deps.d/<tid>.json 已落盘或已声明而跳过——否则已有增量的任务新增边
+            # 会被漏合并却按「已登记」deferred 放行。
+            if missing:
+                auto_derived = _auto_derive_delta(project_root, policy, tid, missing)
+            if auto_derived or (not missing and (project_root / delta_path).is_file()):
+                # 逃逸口改道（D11）：派生成功或任务已落盘增量时补进写集。
+                if delta_path not in files:
+                    files.append(delta_path)
+                    declared = task.setdefault("files_to_edit", [])
+                    if isinstance(declared, list):
+                        declared.append(delta_path)
             deferred = any(
-                Path(f).as_posix() == policy.deps_rel for f in files
+                Path(f).as_posix() in (policy.deps_rel, delta_path) for f in files
             )
             for owner, edges in sorted(missing.items()):
                 edge_list = [f"{owner} -> {edge}" for edge in edges]
@@ -150,9 +282,18 @@ def _register_precheck_warnings(
                         "module": owner,
                         "count": len(edges),
                         "edges": edge_list,
+                        "delta": delta_path,
+                        "auto_derived": auto_derived,
                         "message": (
-                            f"任务 {tid} 声明了 {policy.deps_rel}："
-                            f"{owner} 的 {len(edges)} 条边由本任务提交登记，注册期放行"
+                            f"任务 {tid} 引入的 {owner} 的 {len(edges)} 条未登记边已"
+                            f"自动派生到 {delta_path}：注册期放行，已自动派生增量，"
+                            "勿手写 deps.json"
+                            if auto_derived
+                            else (
+                                f"任务 {tid} 声明了 {policy.deps_rel} 或 "
+                                f"{delta_path}：{owner} 的 {len(edges)} 条边由本任务"
+                                "提交登记，注册期放行"
+                            )
                         ),
                     })
                     continue
@@ -180,10 +321,10 @@ def _register_precheck_warnings(
                         f"{owner} -> {edges[0]} 等；注册已阻断（未写入 snapshot）"
                     ),
                     "hint": (
-                        f"在 {policy.deps_rel} 的 hard/delayed 登记这些边"
-                        "（顶层 import 归 hard、函数内延迟 import 归 delayed），"
-                        "并把该文件声明进本任务 files_to_edit；"
-                        "或把不属本任务的路径加入 exempt_files"
+                        f"写增量 {delta_path}（added.hard 记顶层 import、"
+                        "added.delayed 记函数内延迟 import），并把该文件声明进本任务 "
+                        "files_to_edit；.orchd/shared/deps.json 由 merge 点 materialize 单写，"
+                        "不再手改整份快照；或把不属本任务的路径加入 exempt_files"
                     ),
                 })
         migration = [
@@ -216,9 +357,12 @@ def _register_precheck_warnings(
 
 def _amend_register_gate(
     *, orchd_dir: Path, master, store, project_root: Path,
-    revise_terminal: str | None, scope_task: str | None = None,
+    revise_terminal: str | None,
+    scope_task: Any = None,
+    scope: Any = None,
     allow_shared_write: list[str] | None = None,
     surface_reason: str | None = None,
+    companion: bool | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], list[str], list[dict[str, Any]]]:
     """amend 注册门禁段：变更集预计算 + 无快照 fail-fast + dry-run + 质量门禁（原 L823-1036）。
 
@@ -234,6 +378,8 @@ def _amend_register_gate(
 
     from orchd.ledger import resolve_store_dir
     from orchd.split import is_text_only_spec_revision
+    from orchd.split.amend_persist import AmendScope, normalize_scope
+    from orchd.split.amend_admission import snapshot_health
 
     # task-e028-dryrun-exit4-priority：dry-run 前置到写入/提交之前。
     # 原实现先 amend()（写 snapshot + amend 自动 commit）再 dry-run，E028 阻断时
@@ -254,16 +400,23 @@ def _amend_register_gate(
         snapshot = _json.loads(spec_path.read_text(encoding="utf-8"))
         for t in snapshot.get("tasks", []):
             existing_tasks[t.get("id", "")] = t
-    changed = [
-        t.get("id", "") for t in master.tasks
-        if t.get("id", "") not in existing_tasks
-        or existing_tasks.get(t.get("id", "")) != t
-    ]
     # task-feedback-amend-scope：--task 补丁路径只对目标任务做 dry-run /
     # E024/E027 质量门。scope 外任务的 snapshot 漂移不应触发它们的 verify
     # （否则无关终态卡的坏 verify_command 仍会阻断本次补登）。
-    if scope_task is not None:
-        changed = [tid for tid in changed if tid == scope_task]
+    # 唯一变更集真源：有 scope 时直接取 scope.ids，不再按 master/snapshot
+    # 差异二次推断（AC1）；scope=None 才保留全量差异语义（裸 amend 兼容）。
+    _scope = scope if scope is not None else normalize_scope(scope_task)
+    if _scope is not None:
+        changed = [
+            str(t.get("id", "")) for t in master.tasks
+            if _scope.allows(str(t.get("id", "")))
+        ]
+    else:
+        changed = [
+            t.get("id", "") for t in master.tasks
+            if t.get("id", "") not in existing_tasks
+            or existing_tasks.get(t.get("id", "")) != t
+        ]
 
     # N1（task-latent-f7f8n1）：无快照 amend fail-fast。快照（mod-*/spec.json）
     # 是 gitignored 派生数据，不随 clone 走；无快照时全量任务被判新并逐个
@@ -286,9 +439,10 @@ def _amend_register_gate(
                     "reason": "missing_snapshot",
                     "store_root": str(store_root),
                     "ledger_lines": _ledger_lines,
-                    "hint": ("快照为派生数据但账本有状态，不可 init 覆盖；"
-                             "请按 rules/recovery.md 上报处置（doctor 诊断），"
-                             "不要手动重建快照"),
+                    "hint": ("快照为派生数据但账本有状态；不要直接 init（会清空"
+                             "checkpoint），改用受管自愈命令 "
+                             "python .orchd/__main__.py init --snapshots-only "
+                             "按 master 重建 mod-*/spec.json（不动账本与 checkpoint）"),
                 }],
             )
         raise OrchdError(
@@ -305,17 +459,73 @@ def _amend_register_gate(
             }],
         )
 
+    # 快照覆盖率：零 spec 已有上方 fail-fast；“只剩夹具/部分模块”必须单独阻断，
+    # 否则注册门禁会按残缺 existing_tasks 把存量卡全判新卡并逐个 dry-run。
+    # 新注册卡在本次 amend 落盘前不可能有快照；覆盖率只对“本次不新增”的
+    # 存量任务计算，否则小项目（2 存量 + 3 新卡）会被误判为覆盖率不足。
+    _health_tasks = (
+        [t for t in master.tasks if not _scope.allows(str(t.get("id", "")))]
+        if _scope is not None and _scope.channel == "register"
+        else master.tasks
+    )
+    _health = snapshot_health(store_root, _health_tasks, master.modules)
+    if (master.tasks and _health["degraded"]
+            and _scope is not None and _scope.channel == "register"):
+        raise OrchdError(
+            ErrorCode.E007,
+            "snapshot_coverage_gap: mod-*/spec.json 覆盖率不足，amend 已阻断",
+            [{
+                "reason": "snapshot_coverage_gap",
+                "semantic_label": "snapshot_untrusted",
+                "store_root": str(store_root),
+                "task_count": len(master.tasks),
+                "covered_tasks": _health.get("covered_tasks", 0),
+                "spec_count": _health.get("spec_count", 0),
+                "coverage": _health.get("coverage", 0.0),
+                "min_coverage": _health.get("coverage_min", 0.5),
+                "hint": ("快照为派生数据但当前覆盖率不足（可能被删/只剩测试夹具）。"
+                         "请执行 python .orchd/__main__.py init --snapshots-only "
+                         "按 master 重建快照后重试；该命令不动账本与 checkpoint。"),
+            }],
+        )
+
+    reroute_warnings = _reroute_legacy_deps_declaration(
+        master, changed, deps_rel=decide_gate(project_root).policy.deps_rel
+    )
     surface_warnings = _surface_admission_gate(
         master=master, existing_tasks=existing_tasks,
         project_root=project_root, store=store,
         allow_shared_write=allow_shared_write,
-        surface_reason=surface_reason, scope_task=scope_task,
+        surface_reason=surface_reason, scope=_scope,
         # 注册期 exempt_files 是「越界提交豁免」而写集声明只在 files_to_edit：
         # serial_order 信封必须原样透传 optional 字段，不能被当成整份片段面声明。
         exempt_policy="amend_only",
+        companion=companion,
     )
+    surface_warnings = reroute_warnings + surface_warnings
+    # task-hook-e039-preflight AC2：amend 前置共享入口覆盖预检（warning，不阻断）
+    try:
+        from orchd.guards.e039_preflight import (
+            preflight_warning,
+            shared_entry_preflight,
+        )
+
+        for tid in changed:
+            task = next((t for t in master.tasks if t.get("id") == tid), None)
+            if not isinstance(task, dict):
+                continue
+            warning = preflight_warning(
+                shared_entry_preflight(
+                    project_root, task.get("files_to_edit") or [],
+                    task.get("verify_command") or ""),
+                tid,
+            )
+            if warning:
+                surface_warnings.append(warning)
+    except Exception:  # noqa: BLE001 - 预检增强项失败不阻断 amend
+        pass
     surface_warnings += _surface_refresh_gate(
-        master=master, project_root=project_root, scope_task=scope_task)
+        master=master, project_root=project_root, scope=_scope)
 
     # task-terminal-spec-revision-channel：纯文本修订不改 verify_command → 重跑 dry-run
     # 无信息量；且目标任务的**存量** E024/E027（历史定义缺 --basetemp / 含不安全段）
@@ -369,7 +579,18 @@ def _amend_register_gate(
         failure_class = _preview.get("classification")
         if _preview.get("ok"):
             failure_class = None
+        preexisting_red: dict[str, Any] | None = None
         if failure_class in BLOCKING_FAILURE_CLASSES:
+            # 现状跑批已发生（preview 真实执行）；失败落点若由别的任务 files_to_edit
+            # 持有，则归属为既有红、登记 warning 后放行——新引入失败（无主）仍 E028。
+            preexisting_red = attribute_preexisting_red(
+                task_id=tid,
+                verify_command=str(verify_cmd),
+                preview=_preview,
+                tasks=master.tasks,
+                project_root=project_root,
+            )
+        if failure_class in BLOCKING_FAILURE_CLASSES and preexisting_red is None:
             # task-feedback-verify-win-shell：rc=4 纯 usage error 与
             # bash syntax error 不再伪装成「断言不匹配」，各自给专属文案。
             _msg28 = _E028_MESSAGE_BY_CLASS[failure_class]
@@ -435,6 +656,8 @@ def _amend_register_gate(
             failure_class,
             "reason":
             _preview.get("reason"),
+            "preexisting_red":
+            preexisting_red,
             "stderr":
             _preview.get("stderr", ""),
             # task-debug-dryrun-classify-order：stdout 必须与 stderr 同批回显
@@ -488,4 +711,8 @@ def _amend_register_gate(
 
     register_warnings = surface_warnings + _register_precheck_warnings(
         master, changed, project_root)
+    # 既有红按归属放行后仍要留痕（谁欠这条红 + 失败断言摘要），供 done/审查审计。
+    register_warnings.extend(
+        result["preexisting_red"] for result in dry_run_results
+        if result.get("preexisting_red"))
     return changed, dry_run_results, dry_run_skipped, register_warnings

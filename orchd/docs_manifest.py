@@ -7,6 +7,7 @@ drift_closure、``orchd docs`` 命令与后续宿主文档通道共用本清单�
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,18 +17,25 @@ from typing import Callable, Iterable
 __all__ = (
     "DOC_ARTIFACTS",
     "DocArtifact",
+    "PACKAGE_PLAN_RELPATH",
     "SYNC_POINTS",
+    "TIER_ORDER",
     "artifacts",
     "by_id",
+    "cross_check_closure",
+    "cross_check_package_plan",
     "done_entries",
+    "done_sync_document_paths",
     "edges",
     "generator_for",
     "generators_map",
     "matches_changed",
     "matches_sources",
     "merge_entries",
+    "read_package_plan",
     "resolve_manifest",
     "sync_point",
+    "tier_for_path",
     "validate",
 )
 
@@ -36,6 +44,8 @@ GATES = frozenset({"hard", "warn"})
 HOSTS = frozenset({"engine-only", "host-optional", "host-required"})
 #: 同步点（单一写入点）：``done`` = 实现完成时（done 门禁比对/声明）；``merge`` = 合并入口；
 #: ``manual`` = 仅人工显式写入。每份产物**只允许一个**同步点，避免多写路径互相覆盖。
+#: D12（task-snapshot-merge-materialize）：``docs/_generated/`` 整文件快照全部收口到
+#: ``merge``，由 merge 点 materialize 单写；done 只校验任务自管产物。
 SYNC_POINTS = frozenset({"done", "merge", "manual"})
 
 #: 生成块协议标记（``kind=block`` 时用于定位/替换产物中的生成区段）。
@@ -64,27 +74,27 @@ DOC_ARTIFACTS: tuple[DocArtifact, ...] = (
     DocArtifact(
         "error-codes", "file", "docs/_generated/error-codes.md",
         "gen_error_codes_md", ("orchd/errors.py",),
-        ("done",), "hard", "host-optional",
+        ("merge",), "hard", "host-optional",
     ),
     DocArtifact(
         "commands", "file", "docs/_generated/commands.md",
         "gen_commands_md", ("orchd/cli/parser.py",),
-        ("done",), "hard", "host-optional",
+        ("merge",), "hard", "host-optional",
     ),
     DocArtifact(
         "fields", "file", "docs/_generated/fields.md",
         "gen_fields_md", ("schema/_master.schema.json",),
-        ("done",), "hard", "host-optional",
+        ("merge",), "hard", "host-optional",
     ),
     DocArtifact(
         "events", "file", "docs/_generated/events.md",
         "gen_events_md", ("orchd/contracts/events.py",),
-        ("done",), "hard", "host-optional",
+        ("merge",), "hard", "host-optional",
     ),
     DocArtifact(
         "statemachine", "file", "docs/_generated/statemachine.md",
         "gen_statemachine_md", ("orchd/contracts/events.py",),
-        ("done",), "hard", "host-optional",
+        ("merge",), "hard", "host-optional",
     ),
     DocArtifact(
         "dependency-graph", "file", "docs/_generated/dependency-graph.md",
@@ -128,12 +138,64 @@ DOC_ARTIFACTS: tuple[DocArtifact, ...] = (
     DocArtifact(
         "deps-conventions", "block", ".orchd/shared/conventions.md",
         "gen_deps_summary_md", (".orchd/shared/deps.json",),
-        ("done",), "hard", "engine-only",
+        ("merge",), "hard", "engine-only",
     ),
     DocArtifact(
         "drift-matrix", "file", "docs/contract-drift-matrix.md",
         "gen_drift_matrix_md", ("orchd/docs_manifest.py",),
         ("done",), "hard", "host-optional",
+    ),
+    # P8（task-efficiency-metrics-report）：效率对照报表——当前值 / 目标值 / 达标 + 未达标
+    # 暂停结论行。当前值只来自 facts 投影（唯一事实生产入口），阈值表在
+    # ``orchd/docsgen/generators.py::EFFICIENCY_TARGETS``；行键集合与 facts.metrics 键集合
+    # 集合相等，由 ``tests/contract/test_efficiency_report.py`` 锁定。
+    DocArtifact(
+        "efficiency-report", "file", "docs/_generated/efficiency-report.md",
+        "gen_efficiency_report_md", ("orchd/facts.py",),
+        ("merge",), "hard", "host-optional",
+    ),
+    # task-policy-limits-registry：策略阈值表正文生成块。真源 = orchd/policy/limits.py
+    # 的 LIMITS 注册表；与 ``policy show --markdown`` 同源渲染，落盘块由
+    # tests/test_policy_limits.py 与注册表逐行比对（防「只断言内存渲染」的假绿）。
+    DocArtifact(
+        "limits-runtime-spec", "block", "docs/runtime-spec.md",
+        "gen_limits_md", ("orchd/policy/limits.py",),
+        ("done",), "hard", "host-optional",
+    ),
+    # task-surface-snapshot-face-model（AC5）：snapshot 正式面的宿主能力登记。
+    # 收口卡消费该 id 下发/校验宿主档；本卡只登记 + 最小断言，不改 parity 注册表。
+    DocArtifact(
+        "snapshot-face", "block", ".orchd/rules/surfaces.md",
+        "gen_surfaces_rule_md", ("orchd/surfaces.py",),
+        ("done",), "hard", "host-required",
+    ),
+    # task-engine-defect-host-inherit-closeout（AC1）：树变更守卫与返工事务的
+    # 宿主规则面。块内容由 docsgen 从实现派生，避免三张卡各手写一份映射。
+    DocArtifact(
+        "tree-mutation-guard", "block", ".orchd/rules/git.md",
+        "gen_tree_mutation_guard_md",
+        ("orchd/surfaces.py", "orchd/gitops/hook/precommit_template.py"),
+        ("done",), "hard", "host-required",
+    ),
+    DocArtifact(
+        "rework-transaction", "block", ".orchd/rules/review.md",
+        "gen_rework_transaction_md",
+        ("orchd/ledger/transitions.py", "orchd/onboard/lifecycle/rework.py"),
+        ("done",), "hard", "host-required",
+    ),
+    # task-write-conflict-a5-host-inherit（AC1）：并行写冲突判据与租约心跳的宿主面。
+    # 两块内容全部由 docsgen 从实现常量/policy 现算（生成器是唯一真源），宿主
+    # ``--update`` 后与引擎仓拿到同一份文本；块数 3→5（见 tests/contract/
+    # test_generated_docs.py 与 test_engine_defect_host_inherit.py 的 ARTIFACTS）。
+    DocArtifact(
+        "parallel-face", "block", ".orchd/rules/intake.md",
+        "gen_parallel_face_md", ("orchd/parallel_face.py",),
+        ("done",), "hard", "host-required",
+    ),
+    DocArtifact(
+        "claim-lease", "block", ".orchd/rules/session.md",
+        "gen_claim_lease_md", ("orchd/ledger/lease.py",),
+        ("done",), "hard", "host-required",
     ),
 )
 
@@ -156,6 +218,23 @@ def sync_point(entry: DocArtifact) -> str:
 def done_entries() -> tuple[DocArtifact, ...]:
     """同步点 = ``done`` 的产物（done 期比对/声明面）。"""
     return tuple(entry for entry in DOC_ARTIFACTS if sync_point(entry) == "done")
+
+
+def done_sync_document_paths() -> tuple[str, ...]:
+    """docs done 产物宿主文档路径全集（去重排序；task-docs-engine-managed-landing AC3）。
+
+    :func:`done_entries` 中 block 型产物的**宿主文档路径**——这些文件由 done 链内
+    ``docs write --changed <真源>``（引擎自生成）落盘，受管身份等同 fragments /
+    generated 面。单一真源，四处消费：done 自动提交（commit_files）、E010/E039
+    预检豁免、merge materialize 受管写集、越界守卫放行。
+
+    消费方需再剔除已注册 serial/snapshot 落地面的路径，避免两套注册表对同一
+    路径各执一词。``deps-conventions`` 已改为 ``sync=merge``（随 deps 面同事务
+    物化），不在本集合内。
+    """
+    return tuple(sorted({
+        str(entry.artifact) for entry in done_entries() if entry.kind == "block"
+    }))
 
 
 def merge_entries() -> tuple[DocArtifact, ...]:
@@ -291,6 +370,85 @@ def matches_changed(entry: DocArtifact, changed: Iterable[str]) -> bool:
 def resolve_manifest() -> tuple[list[DocArtifact], list[str]]:
     """返回 ``(产物列表, 配置问题)``。"""
     return list(DOC_ARTIFACTS), validate()
+
+# ── 分发 planned 单一真源交叉校验（task-distribution-plan-truth / 设计 §4.1）──────
+#: planned 集合唯一真源（引擎仓 = ``.orchd/shared/package-plan.json``）。
+PACKAGE_PLAN_RELPATH = ".orchd/shared/package-plan.json"
+#: 三档顺序（与 :data:`HOSTS` 同一词表）：缺任一一档一律显式失败，不允许静默。
+TIER_ORDER = ("host-required", "host-optional", "engine-only")
+
+
+def read_package_plan(root: str | Path) -> tuple[dict | None, list[str]]:
+    """读 package-plan → ``(plan, 问题列表)``；缺失/损坏/非对象都是显式问题。"""
+    path = Path(root) / PACKAGE_PLAN_RELPATH
+    if not path.is_file():
+        return None, [f"缺少 package-plan：{path.as_posix()}"]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, [f"package-plan 不可读：{path.as_posix()}（{exc}）"]
+    if not isinstance(data, dict):
+        return None, [f"package-plan 非 JSON 对象：{path.as_posix()}"]
+    return data, []
+
+
+def tier_for_path(path: str, plan: dict) -> str | None:
+    """路径 tier：``tier_overrides`` 精确优先，其次最具体（字面最长）的模式命中。"""
+    rel = str(path).replace("\\", "/").removeprefix("./")
+    overrides = plan.get("tier_overrides") or {}
+    if rel in overrides:
+        return str(overrides[rel])
+    best: str | None = None
+    best_score = -1
+    tiers = plan.get("tiers") or {}
+    for tier in TIER_ORDER:
+        for pattern in tiers.get(tier) or ():
+            if _glob_match(str(pattern), rel):
+                score = len(str(pattern).replace("*", "").replace("?", ""))
+                if score > best_score:
+                    best, best_score = tier, score
+    return best
+
+
+def cross_check_closure(plan: dict, closure: dict) -> list[str]:
+    """生成物清单 × 静态闭包交叉校验（H1/H3，消除 §4.1 漂移面①）。
+
+    ``kind=file`` 产物必须被闭包覆盖（生成入口不可达即死产物），且闭包判定的 tier
+    必须等于 ``DocArtifact.host``。只按入参比对，不反向 import 闭包模块。
+    """
+    problems: list[str] = []
+    closure_set = set(closure.get("closure") or ())
+    for entry in DOC_ARTIFACTS:
+        if entry.kind != "file":
+            continue
+        if entry.artifact not in closure_set:
+            problems.append(f"{entry.id}: {entry.artifact} 不在静态闭包内（生成入口不可达）")
+            continue
+        actual = tier_for_path(entry.artifact, plan)
+        if actual is not None and actual != entry.host:
+            problems.append(
+                f"{entry.id}: 闭包判定 tier={actual} 与 docs_manifest host={entry.host} 不一致"
+            )
+    return problems
+
+
+def cross_check_package_plan(plan: dict) -> list[str]:
+    """``HOSTS`` 档位 ↔ package-plan tier 交叉校验（不一致即失败）。"""
+    problems: list[str] = []
+    tiers = plan.get("tiers") or {}
+    for tier in TIER_ORDER:
+        if not tiers.get(tier):
+            problems.append(f"package-plan 缺少 tier 档或为空：{tier}（三档必须显式登记）")
+    for entry in DOC_ARTIFACTS:
+        actual = tier_for_path(entry.artifact, plan)
+        if actual is None:
+            problems.append(f"{entry.id}: {entry.artifact} 未在 package-plan 分档（untiered）")
+        elif actual != entry.host:
+            problems.append(
+                f"{entry.id}: docs_manifest host={entry.host} 与 package-plan "
+                f"tier={actual} 不一致（{entry.artifact}）"
+            )
+    return problems
 
 # ── 正文生成块与生成文件数据登记（task-docsgen-migrate-2）──────────
 # 三张契约表与漂移矩阵的机器登记本：文档侧只保留生成块，改表先改这里。

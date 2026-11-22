@@ -15,32 +15,53 @@
 纪律：只读（不写盘、不起子进程）；基线缺失视为「尚未登记棘轮」，返回空
 （``not_applicable``）不误红；扫描 / 解析异常降级留痕、不阻断 done。写基线默认只许
 收紧，调高 / 新增大文件须显式 ``force_raise``。
+
+增量双读（``design/shared-surface-snapshot-design.md`` §4.3）：门禁输入 = 基线
+``policy.baseline_rel`` **∪** ``<delta_dir>/*.json``。增量每任务一个 disjoint 新文件
+（引擎仓为 ``.orchd/shared/census.d/<task>.json``，本卡新增写入面），任务分支不再整文件
+重写基线。增量只能**登记新文件**（``added_files``）或**摘下已登记文件**（``removed_files``）：
+调高既有文件配额仍只能走 ``write_baseline(force_raise=True)``；坏增量以结构化
+``CensusDeltaProblem`` 返回（同 E039 档，由 guard/CLI 呈现，不抛裸栈），删除增量后
+行为与旧版逐字等价。
 """
 
 from __future__ import annotations
 
 import ast
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from orchd import policy
 from orchd.guards import (
+    MODE_OFF,
     GuardEvalContext,
     GuardFinding,
     load_guards_config,
     register_guard_evaluator,
 )
+from orchd.ledger import _write_text_atomic
+from orchd.lockfile import ExclusiveFileLock
+from orchd.surface_writer import CENSUS_JSON, write_json_surface
 
 # 基线 schema 版本、默认普查目录 / 只降不升目录 / 阈值 / 基线路径，均与引擎同构。
+# task-policy-limits-wire：三条体量阈值真源 = ``orchd/policy`` 注册表
+# （``census.*_max_lines``），本域保留同名常量供策略构造按名取用。
 SCHEMA_VERSION = 1
 DEFAULT_ROOTS = ("orchd", "tests", "scripts")
 DEFAULT_RATCHET_ROOTS = ("orchd", "scripts")
-DEFAULT_FILE_MAX = 500
-DEFAULT_FUNCTION_MAX = 300
-DEFAULT_CLASS_MAX = 500
+DEFAULT_FILE_MAX = int(policy.value("census.file_max_lines"))
+DEFAULT_FUNCTION_MAX = int(policy.value("census.function_max_lines"))
+DEFAULT_CLASS_MAX = int(policy.value("census.class_max_lines"))
 DEFAULT_BASELINE_REL = "file-census-baseline.json"
+#: census 增量目录（相对项目根；每任务一个 ``<task>.json``，merge 点物化后删除）。
+DEFAULT_DELTA_DIR_REL = ".orchd/shared/census.d"
+CENSUS_FACE = "census"
+#: 任务标识：与增量文件名同口径（小写 kebab-case）。
+_TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 # 配置选项键（未知键视为配置错误，避免拼写造成静默漏跑）。
 OPTION_ROOTS = "roots"
@@ -49,10 +70,11 @@ OPTION_FILE_MAX = "file_max"
 OPTION_FUNCTION_MAX = "function_max"
 OPTION_CLASS_MAX = "class_max"
 OPTION_BASELINE = "baseline"
+OPTION_DELTA_DIR = "delta_dir"
 
 KNOWN_OPTIONS = frozenset(
     {OPTION_ROOTS, OPTION_RATCHET_ROOTS, OPTION_FILE_MAX,
-     OPTION_FUNCTION_MAX, OPTION_CLASS_MAX, OPTION_BASELINE}
+     OPTION_FUNCTION_MAX, OPTION_CLASS_MAX, OPTION_BASELINE, OPTION_DELTA_DIR}
 )
 
 
@@ -79,6 +101,7 @@ class CensusPolicy:
     function_max: int = DEFAULT_FUNCTION_MAX
     class_max: int = DEFAULT_CLASS_MAX
     baseline_rel: str = DEFAULT_BASELINE_REL
+    delta_dir: str = DEFAULT_DELTA_DIR_REL
 
     def as_baseline_policy(self) -> dict[str, Any]:
         """转成基线 ``policy`` 段（与引擎基线同构）。"""
@@ -174,6 +197,11 @@ def parse_policy(options: Mapping[str, Any] | None) -> CensusPolicy:
         if OPTION_BASELINE in options
         else DEFAULT_BASELINE_REL
     )
+    delta_dir = (
+        _normalize_rel_path(options[OPTION_DELTA_DIR], field=OPTION_DELTA_DIR)
+        if OPTION_DELTA_DIR in options
+        else DEFAULT_DELTA_DIR_REL
+    )
     return CensusPolicy(
         roots=roots,
         ratchet_roots=ratchet_roots,
@@ -181,6 +209,7 @@ def parse_policy(options: Mapping[str, Any] | None) -> CensusPolicy:
         function_max=function_max,
         class_max=class_max,
         baseline_rel=baseline_rel,
+        delta_dir=delta_dir,
     )
 
 
@@ -266,11 +295,309 @@ def load_baseline_file(path: Path) -> dict[str, Any]:
 
 
 def dump_baseline_file(baseline: Mapping[str, Any], path: Path) -> None:
-    """写基线 JSON（与引擎同格式：``indent=2``、键序保持、末尾换行）。"""
-    path.write_text(
-        json.dumps(baseline, ensure_ascii=False, indent=2, sort_keys=False) + "\n",
-        encoding="utf-8",
+    """写基线 JSON（surface_writer 契约 + 原子写：半截写会让棘轮读侧误判）。
+
+    序列化形态、LF 与尾换行由 :data:`orchd.surface_writer.CENSUS_JSON` 固定；
+    内容未变时不写盘（幂等）。原子写仍用本模块的 ``_write_text_atomic`` 符号，
+    既有契约测试按模块 monkeypatch 该补丁点。
+    """
+    write_json_surface(path, baseline, format=CENSUS_JSON, writer=_write_text_atomic)
+
+
+# ---------------------------------------------------------------- 增量（census.d）
+
+
+@dataclass(frozen=True)
+class CensusDeltaProblem:
+    """增量不可用的一条结构化问题（``reason`` 供门禁分档消费，不抛裸栈）。"""
+
+    reason: str
+    message: str
+    path: str = ""
+    task_id: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": "E039",
+            "reason": self.reason,
+            "message": self.message,
+        }
+        if self.path:
+            payload["path"] = self.path
+        if self.task_id:
+            payload["task_id"] = self.task_id
+        return payload
+
+
+@dataclass(frozen=True)
+class CensusDelta:
+    """一个已校验的增量文件。"""
+
+    path: Path
+    task_id: str
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class CensusDeltaLoad:
+    """全部增量的读取结果：坏文件进 ``problems``，不打断其它增量。"""
+
+    deltas: tuple[CensusDelta, ...]
+    problems: tuple[CensusDeltaProblem, ...]
+
+
+@dataclass(frozen=True)
+class MergedBaseline:
+    """``基线 ∪ 增量`` 的读时视图。"""
+
+    baseline: dict[str, Any]
+    task_ids: tuple[str, ...]
+    problems: tuple[CensusDeltaProblem, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``object_pairs_hook``：同名重复键是错误（后写覆盖会让登记面不可审计）。"""
+    seen: set[str] = set()
+    for key, _value in pairs:
+        if key in seen:
+            raise ValueError(f"重复键：{key}")
+        seen.add(key)
+    return dict(pairs)
+
+
+def validate_delta(
+    path: str | Path, *, file_max: int | None = None
+) -> list[CensusDeltaProblem]:
+    """校验单个 census 增量；返回结构化问题列表（空列表 = 合法，不抛栈）。"""
+    file_path = Path(path)
+    shown = file_path.as_posix()
+    try:
+        raw = json.loads(
+            file_path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return [CensusDeltaProblem("bad_delta_json", f"增量不可读：{exc}", shown, file_path.stem)]
+    if not isinstance(raw, dict):
+        return [
+            CensusDeltaProblem("bad_delta_schema", "增量顶层必须是对象", shown, file_path.stem)
+        ]
+
+    task_id = raw.get("task_id")
+    tid = task_id if isinstance(task_id, str) else ""
+    problems: list[CensusDeltaProblem] = []
+
+    def add(reason: str, message: str) -> None:
+        problems.append(CensusDeltaProblem(reason, message, shown, tid or file_path.stem))
+
+    if raw.get("schema_version") != SCHEMA_VERSION:
+        add("bad_delta_schema", f"schema_version 必须是 {SCHEMA_VERSION}")
+    if not tid or not _TASK_ID_RE.match(tid):
+        add("bad_delta_task_id", f"task_id 非法：{task_id!r}")
+    elif tid != file_path.stem:
+        add("bad_delta_task_id", f"task_id 必须与文件名一致（{tid} != {file_path.stem}）")
+    if raw.get("face") != CENSUS_FACE:
+        add("bad_delta_face", f"face 必须是 {CENSUS_FACE!r}，实际 {raw.get('face')!r}")
+
+    added: dict[str, int] = {}
+    for name in ("added_files", "removed_files"):
+        table = raw.get(name)
+        if not isinstance(table, dict):
+            add("bad_delta_schema", f"{name} 必须是对象")
+            continue
+        for rel, meta in table.items():
+            try:
+                normalized = _normalize_rel_path(rel, field=name)
+            except CensusGuardConfigError as exc:
+                add("bad_delta_schema", f"{name} 路径非法：{exc}")
+                continue
+            if not isinstance(meta, dict):
+                add("bad_delta_schema", f"{name}[{normalized}] 必须是对象")
+                continue
+            lines = meta.get("lines")
+            if name == "added_files":
+                if isinstance(lines, bool) or not isinstance(lines, int) or lines < 0:
+                    add("bad_delta_schema", f"{name}[{normalized}].lines 必须是非负整数")
+                    continue
+                added[normalized] = lines
+                if file_max is not None and lines > file_max:
+                    add(
+                        "delta_ratchet_raise",
+                        f"{normalized}: {lines} > file_max {file_max}（登记即放宽棘轮）",
+                    )
+            elif lines is not None and (
+                isinstance(lines, bool) or not isinstance(lines, int) or lines < 0
+            ):
+                add("bad_delta_schema", f"{name}[{normalized}].lines 必须是非负整数")
+    removed = raw.get("removed_files")
+    if not added and not (isinstance(removed, dict) and removed):
+        add("bad_delta_empty", "added_files / removed_files 至少一侧非空")
+    reason = raw.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        add("bad_delta_schema", "reason 必须是非空字符串")
+    return problems
+
+
+def load_deltas(
+    project_root: str | Path,
+    delta_dir: str | None = None,
+    *,
+    file_max: int | None = None,
+) -> CensusDeltaLoad:
+    """读 ``<delta_dir>/*.json``；坏文件只记录结构化问题，不打断其它增量。"""
+    directory = Path(project_root) / (delta_dir or DEFAULT_DELTA_DIR_REL)
+    if not directory.is_dir():
+        return CensusDeltaLoad((), ())
+    deltas: list[CensusDelta] = []
+    problems: list[CensusDeltaProblem] = []
+    for path in sorted(directory.glob("*.json")):
+        found = validate_delta(path, file_max=file_max)
+        if found:
+            problems.extend(found)
+            continue
+        document = json.loads(path.read_text(encoding="utf-8"))
+        deltas.append(CensusDelta(path, path.stem, document))
+    return CensusDeltaLoad(
+        tuple(sorted(deltas, key=lambda item: item.task_id)), tuple(problems)
     )
+
+
+#: 与 ``surfaces assemble`` / deps ``materialize`` 同一把仓库级锁（merge 点物化互斥）。
+SURFACE_ASSEMBLE_LOCK_REL = ".orchd/.surface-assemble.lock"
+
+
+def absorb_deltas(
+    project_root: str | Path,
+    delta_dir: str | None = None,
+    *,
+    lock_rel: str = SURFACE_ASSEMBLE_LOCK_REL,
+) -> tuple[tuple[str, ...], tuple[CensusDeltaProblem, ...]]:
+    """全量重写基线后删除**已吸收**的增量（幂等、持锁）。
+
+    只删校验通过的增量：坏文件没有进入基线，删掉等于抹掉一条待修信号，故保留并
+    随返回值一并报出。目录不存在时直接返回空（重复调用幂等）。
+    """
+    root = Path(project_root)
+    directory = root / (delta_dir or DEFAULT_DELTA_DIR_REL)
+    if not directory.is_dir():
+        return (), ()
+    lock_path = root / lock_rel
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = ExclusiveFileLock(lock_path)
+    lock.acquire(blocking=True, timeout_s=30.0)
+    try:
+        loaded = load_deltas(root, delta_dir)
+        deleted: list[str] = []
+        for delta in loaded.deltas:
+            try:
+                delta.path.unlink()
+            except FileNotFoundError:
+                pass
+            try:
+                deleted.append(delta.path.relative_to(root).as_posix())
+            except ValueError:
+                deleted.append(delta.path.as_posix())
+        return tuple(deleted), loaded.problems
+    finally:
+        lock.release()
+
+
+def merged_baseline(
+    baseline: Mapping[str, Any],
+    loaded: CensusDeltaLoad,
+    *,
+    census: Mapping[str, Any] | None = None,
+) -> MergedBaseline:
+    """把增量叠加到基线；冲突 / 放宽棘轮以结构化问题返回（不修改传入对象）。"""
+    policy = baseline.get("policy") or {}
+    file_max = int(policy.get("file_max", DEFAULT_FILE_MAX))
+    ratchet_roots = tuple(policy.get("ratchet_roots") or DEFAULT_RATCHET_ROOTS)
+    files = dict(baseline.get("files") or {})
+    functions = dict(baseline.get("functions") or {})
+    totals = dict(baseline.get("totals") or {})
+    scanned = dict((census or {}).get("files") or {})
+    problems: list[CensusDeltaProblem] = list(loaded.problems)
+
+    added: dict[str, int] = {}
+    removed: set[str] = set()
+    for delta in loaded.deltas:
+        shown = delta.path.as_posix()
+        for rel, meta in (delta.document.get("added_files") or {}).items():
+            if rel in added:
+                problems.append(CensusDeltaProblem(
+                    "delta_conflict", f"跨任务重复登记新文件：{rel}", shown, delta.task_id))
+                continue
+            added[rel] = int((meta or {}).get("lines", 0))
+        for rel in delta.document.get("removed_files") or {}:
+            if rel in removed:
+                problems.append(CensusDeltaProblem(
+                    "delta_conflict", f"跨任务重复删除登记：{rel}", shown, delta.task_id))
+                continue
+            removed.add(rel)
+    overlap = sorted(set(added) & removed)
+    if overlap:
+        problems.append(CensusDeltaProblem(
+            "delta_conflict", "同一路径同时 added/removed：" + ", ".join(overlap)))
+
+    for rel, declared in sorted(added.items()):
+        if rel in files:
+            problems.append(CensusDeltaProblem(
+                "delta_ratchet_raise",
+                f"{rel} 已在基线：增量只能登记新文件（调高既有配额须 force_raise）",
+            ))
+            continue
+        if census is not None and rel not in scanned:
+            continue  # 非普查范围（.md 等）的登记不参与 .py 棘轮
+        lines = scanned.get(rel, declared)
+        if lines > file_max:
+            problems.append(CensusDeltaProblem(
+                "delta_ratchet_raise", f"新文件 {rel}: {lines} > file_max {file_max}"))
+            continue
+        files[rel] = lines
+        for root in ratchet_roots:
+            if root in totals and rel.startswith(f"{root}/"):
+                totals[root] += lines
+
+    for rel in sorted(removed - set(added)):
+        if rel not in files:
+            problems.append(CensusDeltaProblem(
+                "bad_delta_schema", f"removed_files 含未登记的文件：{rel}"))
+            continue
+        freed = files.pop(rel)
+        # 与 added 的追加对称：删档必须把该文件占用的总量预算还给棘轮根，
+        # 否则合并视图的总量只增不减，成为「先删后涨」的放宽通道。回收量取基线登记
+        # 值（即当初计入 totals 的那笔预算），而非当前磁盘行数。
+        for root in ratchet_roots:
+            if root in totals and rel.startswith(f"{root}/"):
+                totals[root] = max(0, totals[root] - freed)
+        prefix = rel + "::"
+        for key in [key for key in functions if key.startswith(prefix)]:
+            functions.pop(key)
+
+    merged = dict(baseline)
+    merged["files"] = dict(sorted(files.items()))
+    merged["functions"] = dict(sorted(functions.items()))
+    if totals:
+        merged["totals"] = dict(sorted(totals.items()))
+    return MergedBaseline(
+        merged, tuple(delta.task_id for delta in loaded.deltas), tuple(problems)
+    )
+
+
+def merged_check_baseline(
+    project_root: str | Path,
+    baseline: Mapping[str, Any],
+    census: Mapping[str, Any] | None = None,
+    *,
+    delta_dir: str | None = None,
+) -> MergedBaseline:
+    """``--check`` / guard 的统一入口：先「基线 ∪ 增量」，再判棘轮。"""
+    file_max = int((baseline.get("policy") or {}).get("file_max", DEFAULT_FILE_MAX))
+    loaded = load_deltas(project_root, delta_dir, file_max=file_max)
+    return merged_baseline(baseline, loaded, census=census)
 
 
 def check_census(
@@ -390,6 +717,56 @@ def _raise_plan(
     return raised, new_over
 
 
+def baseline_delta(
+    previous: Mapping[str, Any],
+    fresh: Mapping[str, Any],
+    policy: CensusPolicy,
+) -> dict[str, Any]:
+    """合并后基线相对 pre-merge 基线的差异报告（纯函数，不读盘不写盘）。
+
+    返回 ``added`` / ``removed`` / ``changed`` 逐文件明细与 ``totals`` 总量变化；
+    ``requires_waiver`` 只登记「新文件跨过 ``file_max``」的放宽——既有文件在棘轮
+    根内被调高仍记入 ``raised`` 供审计，但合并物化按合并后树整体重算，单纯体量
+    增长不是有人在放宽配额（引擎仓基线本就低于实测总量，沿用严格棘轮会让每次
+    merge 都被拒）。
+    """
+    previous_files = {
+        key: int(value) for key, value in (previous.get("files") or {}).items()
+    }
+    fresh_files = {
+        key: int(value) for key, value in (fresh.get("files") or {}).items()
+    }
+    added = {key: fresh_files[key] for key in sorted(fresh_files) if key not in previous_files}
+    removed = sorted(key for key in previous_files if key not in fresh_files)
+    changed = {
+        key: {"before": previous_files[key], "after": fresh_files[key]}
+        for key in sorted(previous_files.keys() & fresh_files.keys())
+        if previous_files[key] != fresh_files[key]
+    }
+    previous_totals = {
+        key: int(value) for key, value in (previous.get("totals") or {}).items()
+    }
+    totals = {
+        key: {"before": previous_totals.get(key), "after": int(value)}
+        for key, value in sorted((fresh.get("totals") or {}).items())
+        if previous_totals.get(key) != int(value)
+    }
+    raised, new_over = _raise_plan(previous, fresh, policy)
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "totals": totals,
+        "raised": raised,
+        "new_over": new_over,
+        "requires_waiver": list(new_over),
+        "summary": (
+            f"新增 {len(added)} / 删除 {len(removed)} / 变更 {len(changed)} 个文件"
+            + (f"；{len(new_over)} 项新文件超阈值需 waiver" if new_over else "")
+        ),
+    }
+
+
 def write_baseline(
     project_root: Path,
     policy: CensusPolicy,
@@ -446,7 +823,10 @@ def evaluate(context: GuardEvalContext) -> tuple[GuardFinding, ...]:
     root = Path(project_root)
     config = load_guards_config(root)
     entry = next((item for item in config.entries if item.name == "census"), None)
-    if entry is None or not entry.enabled:
+    if entry is None:
+        return ()
+    # AC2 接线：policy 只能把档位向下调（off/warn）；缺省 policy 时 effective == entry.mode。
+    if config.effective_mode("census", entry.mode)["effective_mode"] == MODE_OFF:
         return ()
     if not entry.options:
         return ()  # 无配置项 ⇒ not_applicable（宿主未声明棘轮策略）
@@ -459,9 +839,26 @@ def evaluate(context: GuardEvalContext) -> tuple[GuardFinding, ...]:
         return ()  # 基线缺失 ⇒ 尚未登记棘轮，not_applicable
     baseline = load_baseline_file(baseline_path)
     census = scan_python(root, policy)
+    merged = merged_check_baseline(root, baseline, census, delta_dir=policy.delta_dir)
+    if not merged.ok:
+        # 坏增量与坏 deps 图同档：返回结构化 finding，由 _record_host_guards 按档位
+        # 记 degraded / E039；抛 RuntimeError 会被通用异常捕获降级为 failed（形同放行）。
+        return tuple(
+            GuardFinding(
+                guard="census",
+                message=f"census 增量不可用：{problem.message}",
+                context={
+                    "kind": "census_delta_unavailable",
+                    "reason": problem.reason,
+                    "path": problem.path,
+                    "task_id": problem.task_id,
+                },
+            )
+            for problem in merged.problems
+        )
     violations = check_census(
         census,
-        baseline,
+        merged.baseline,
         file_max=policy.file_max,
         ratchet_roots=policy.ratchet_roots,
     )
@@ -479,11 +876,15 @@ def register() -> None:
 register()
 
 __all__ = (
+    "CENSUS_FACE", "CensusDelta", "CensusDeltaLoad", "CensusDeltaProblem",
     "CensusGuardConfigError", "CensusPolicy", "CensusWriteBlocked", "DEFAULT_BASELINE_REL",
-    "DEFAULT_CLASS_MAX", "DEFAULT_FILE_MAX", "DEFAULT_FUNCTION_MAX", "DEFAULT_RATCHET_ROOTS",
-    "DEFAULT_ROOTS", "ENGINE_POLICY", "KNOWN_OPTIONS", "OPTION_BASELINE", "OPTION_CLASS_MAX",
+    "DEFAULT_CLASS_MAX", "DEFAULT_DELTA_DIR_REL", "DEFAULT_FILE_MAX", "DEFAULT_FUNCTION_MAX",
+    "DEFAULT_RATCHET_ROOTS", "DEFAULT_ROOTS", "ENGINE_POLICY", "KNOWN_OPTIONS",
+    "MergedBaseline", "OPTION_BASELINE", "OPTION_CLASS_MAX", "OPTION_DELTA_DIR",
     "OPTION_FILE_MAX", "OPTION_FUNCTION_MAX", "OPTION_RATCHET_ROOTS", "OPTION_ROOTS",
-    "SCHEMA_VERSION", "build_baseline", "check_census", "dump_baseline_file", "evaluate",
-    "function_warnings", "in_ratchet", "load_baseline_file", "parse_policy", "register",
-    "root_totals", "scan_python", "write_baseline",
+    "SCHEMA_VERSION", "SURFACE_ASSEMBLE_LOCK_REL", "absorb_deltas", "build_baseline",
+    "check_census", "dump_baseline_file", "evaluate",
+    "function_warnings", "in_ratchet", "load_baseline_file", "load_deltas", "merged_baseline",
+    "merged_check_baseline", "parse_policy", "register", "root_totals", "scan_python",
+    "validate_delta", "write_baseline",
 )

@@ -10,6 +10,16 @@
 - required: （无）
 - optional: files_claimed, role
 
+## DECLARATION_REWORK
+
+- required: target_status
+- optional: attempt_count, comments, declarations, implementer_agent_id, implementer_session_id, operator_fingerprint, previous_status, reason, review_anchor, review_points, review_type, verdict
+
+## DEGRADED_OVERRIDE
+
+- required: guard
+- optional: allowed_by, command, context, error, evidence, guard_status, reason
+
 ## DONE
 
 - required: （无）
@@ -18,7 +28,12 @@
 ## FORCE_STATUS
 
 - required: （无）
-- optional: assignee, evidence_sha, reason, target_status, test_data
+- optional: assignee, cascade_event_ids, evidence_sha, previous_state, reason, superseded_by, target_status, test_data
+
+## FORCE_STATUS_CORRECTION
+
+- required: correction_of, reason
+- optional: previous_status, restored_state
 
 ## RETRACT
 
@@ -38,4 +53,14 @@
 ## REVIEW_SUBMITTED
 
 - required: verdict
-- optional: comments, is_self_review, merge_pending, merge_warning, review_type, rework_scope
+- optional: comments, is_self_review, merge_pending, merge_warning, review_points, review_type, rework_scope
+
+## WAIVER_GRANTED
+
+- required: kind, waiver_id
+- optional: approver, evidence, expires_at, new, old, reason, target
+
+## WAIVER_REVOKED
+
+- required: waiver_id
+- optional: reason

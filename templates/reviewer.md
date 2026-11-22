@@ -20,6 +20,17 @@ guide_template:
 - **判定必须是勾选清单 + 证据**：每条验收标准逐项勾选，且必须引用证据（验收标准编号 + verify 状态 / 定向测试结果 / diff 比对），不允许无证据的自由裁量结论。
 - **unified 模式无 --type 参数**：单阶段审查不区分 spec/code，`python .orchd/__main__.py review` 命令不传 `--type`（事件不带 review_type）。
 
+## 增量模式（`review_scope.mode=incremental`）
+
+- handoff 的 `review_scope` 是**阅读范围提示**：只读 `baseline..current_head` 的增量 diff，不整份重读。
+- **必须逐条复核 `prior_findings`**，并在本次 comments 中按 `- prior#<event_id>: resolved|open|waived — <证据>` 逐条声明；未声明视为 `open`。`waived` 仅是本次审查的处置标签，不依赖 policy waiver 类型。
+- **增量只减少阅读面，不降低审查标准**：verdict / 状态机 / 自审门 / lineage 门逐字不变。
+
+## 全量 fallback（`review_scope.mode=full`）
+
+- 首审、无 baseline、baseline 不是 current_head 祖先、git 不可用时，handoff 明确 `mode=full` 与 `fallback_reason`：按本模板全量取证，不缩面。
+- 载荷超预算时 handoff 只给 `ref#id`：先按引用二次取回完整范围（`python .orchd/__main__.py status --ref <ref>`），不得据此缩面。
+
 ## 工作流程
 
 1. **认领审查**：`python .orchd/__main__.py request` 获取候选（有 in_review 任务时引擎优先返回审查候选 / `review_priority` 提示）→ `python .orchd/__main__.py claim --task {id}`（审查角色由引擎按任务状态自动分流，无需指定 --agent/--role）

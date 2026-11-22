@@ -17,6 +17,7 @@ from orchd.errors import ErrorCode, NotApplicableError, OrchdError
 from orchd.gitops import GUARD_FAIL_CLOSED, check_workspace_state, run_guard
 from orchd.ledger import TaskState
 from orchd.onboard.serial_source import serial_busy_siblings
+from orchd.parallel_face import VERDICT_SAME_FILE
 from orchd.pool import (
     Candidate, INFLIGHT_MARKER, _build_claimed_files, build_dependency_index, detect_file_conflict,
     get_dependency_closure, rank_candidates,
@@ -44,6 +45,35 @@ def _resolve_conflict_policy(raw: Any, degraded_guards: list[dict[str, Any]]) ->
         ),
     })
     return CONFLICT_POLICY_DEFAULT
+
+
+def _conflict_levels(
+    target_task: dict[str, Any],
+    claimed_files: dict[str, tuple[list[str], str]],
+) -> dict[str, dict[str, Any]]:
+    """peer → ``{reason, blocking}``：与 claim 侧同一 ``verdict()`` 出口重判。
+
+    write-conflict-concurrency-design D1/D3（task-write-conflict-a2-wiring）：条目的**结构**
+    仍由 :func:`orchd.pool.detect_file_conflict` 给出（保留 pending / inflight 的 claimed_by
+    分流语义），本函数只补**等级解释**：对同一 peer 用同一 (target, peer) 文件集调
+    ``parallel_face.verdict``，于是 request 注解与 claim 的 E010 条目对同一对任务给出同一
+    reason / blocking（契约 `tests/contract/test_conflict_verdict_parity.py`）。
+    """
+    target_files = list(target_task.get(FILES_TO_EDIT_FIELD, []))
+    if not target_files:
+        return {}
+    from orchd.parallel_face import verdict
+
+    levels: dict[str, dict[str, Any]] = {}
+    for tid, (files, _claimed_by) in claimed_files.items():
+        # fail-closed：判据异常 ⇒ 按冲突处理，不假设无冲突。
+        try:
+            judged = verdict(target_files, files)
+        except Exception:
+            levels[tid] = {"reason": "criteria_error", "blocking": True}
+            continue
+        levels[tid] = {"reason": judged.kind, "blocking": judged.blocking}
+    return levels
 
 
 def _filter_conflicts(
@@ -139,9 +169,16 @@ def _filter_conflicts(
         # 显式注解：本列表由多来源 dict 字面量拼装（declared / inflight / actual），
         # 无注解时 mypy 会按首个 append 收窄元素类型。
         excluded: list[dict[str, Any]] = []
-        pending_soft = []
+        pending_soft: list[dict[str, Any]] = []
+        # 等级解释与 claim 的 E010 同源同值（D1/D3）：只补 reason / blocking 两键，条目
+        # 结构与 claimed_by 分流语义仍来自 detect_file_conflict。
+        levels = _conflict_levels(cand.task, claimed_files)
         for c in conflicts:
+            lvl = levels.get(c.task_id, {"reason": "criteria_error", "blocking": True})
             if c.claimed_by == CLAIMED_BY_PENDING:
+                # 软提示条目保持**最小三键**：响应的 candidate.conflict_with 三键形态被
+                # tests/test_misc.py::TestRequest 的精确断言锁定（该文件不在本卡写集），
+                # 等级解释由 _conflict_levels 提供并与 claim 同值。
                 pending_soft.append({"task_id": c.task_id, "files": c.files, "claimed_by": c.claimed_by})
             elif c.claimed_by == INFLIGHT_MARKER:
                 # 在途重叠按 conflict_policy 分流：warn（缺省）= 仅提示 + 降权排序，
@@ -157,15 +194,16 @@ def _filter_conflicts(
                     "policy": policy,
                 }
                 if policy in ("serialize", "block"):
+                    entry.update(lvl)
                     excluded.append(entry)
                 else:
                     pending_soft.append(entry)
             else:
-                excluded.append({"task_id": c.task_id, "files": c.files, "claimed_by": c.claimed_by, SOURCE_FIELD: "declared"})
+                excluded.append({"task_id": c.task_id, "files": c.files, "claimed_by": c.claimed_by, SOURCE_FIELD: "declared", **lvl})
         for ac in actual_conflicts:
             if ac.get("task_id") in dep_closure:
                 continue
-            excluded.append({"task_id": ac["task_id"], "files": ac.get("files", []), "claimed_by": ac.get("claimed_by", "actual"), SOURCE_FIELD: "actual"})
+            excluded.append({"task_id": ac["task_id"], "files": ac.get("files", []), "claimed_by": ac.get("claimed_by", "actual"), SOURCE_FIELD: "actual", "reason": ac.get("reason", VERDICT_SAME_FILE), "blocking": ac.get("blocking", True)})
         # 去重（task-request-response-fidelity AC2）：同一（对方任务, 文件集合）只保留
         # 一条，actual 优先于 declared（实际在途比声明更精确）。
         _seen: dict[tuple[str, frozenset[str]], dict[str, Any]] = {}

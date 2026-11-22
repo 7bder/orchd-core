@@ -9,14 +9,33 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from orchd import __version__
 from orchd.cli.commands import register as _register_commands
+from orchd.cli.envelope import UsageError
 from orchd.cli.manifest import command_names
 from orchd.cli._util import (
     _flatten_nargs,
     _resolve_text_arg,
 )
+
+
+class _OrchdArgumentParser(argparse.ArgumentParser):
+    """argparse 子类：用法错误分流为 UsageError（task-cli-contract-envelope AC2）。
+
+    ``error()`` 仍把 usage 原文与 ``prog: error: …`` 写入 stderr（人读与既有
+    测试口径不变），随后抛 :class:`orchd.cli.envelope.UsageError`，由 CLI 入口
+    细分为 unknown_flag / unknown_value / missing_required 并附修复建议。
+    """
+
+    #: 本次解析的 argv（直调 ``main([...])`` 时 sys.argv 是宿主进程的）
+    orchd_argv: list[str] = []
+
+    def error(self, message: str) -> None:  # noqa: D401 - argparse 钩子
+        self.print_usage(sys.stderr)
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise UsageError(message, argv=self.orchd_argv or list(sys.argv[1:]))
 
 
 def _resolve_version() -> str:
@@ -47,9 +66,10 @@ def _build_parser() -> argparse.ArgumentParser:
     23 个顶层命令 + 3 个二级子命令组。
 
     Returns:
-        配置完毕的 ArgumentParser 实例。
+        配置完毕的 ArgumentParser 实例（``_OrchdArgumentParser`` 子类，
+        用法错误以 :class:`orchd.cli.envelope.UsageError` 分流）。
     """
-    parser = argparse.ArgumentParser(
+    parser = _OrchdArgumentParser(
         prog="orchd",
         description="Cross-agent-platform task distribution CLI",
         epilog=(

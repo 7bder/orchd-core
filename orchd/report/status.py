@@ -11,10 +11,11 @@ from typing import Any
 
 from orchd.contracts.task_schema import (
     ACCEPTANCE_CRITERIA_FIELD, BRIEF_FIELD, DEPENDS_ON_FIELD, EXEMPT_FILES_FIELD,
-    FILES_TO_EDIT_FIELD, ID_FIELD, IMPORTANCE_FIELD, MODULE_FIELD, NAME_FIELD,
-    REVIEWERS_FIELD, SOURCE_FIELD, VERIFY_COMMAND_FIELD,
+    FILES_TO_EDIT_FIELD, ID_FIELD, IMPORTANCE_FIELD, KIND_FIELD, MODULE_FIELD,
+    NAME_FIELD, REVIEWERS_FIELD, SOURCE_FIELD, VERIFY_COMMAND_FIELD,
 )
 from orchd.contracts.events import (
+    EVENT_FORCE_STATUS, EVENT_RETRACT,
     STATUS_CANCELLED, STATUS_CLAIMED, STATUS_COMPLETED, STATUS_DONE,
     STATUS_IN_REVIEW, STATUS_PENDING, TERMINAL_STATUSES,
 )
@@ -61,6 +62,27 @@ def _ac_item_text(item: Any) -> str:
         value = item.get("text") or item.get(ID_FIELD)
         return str(value) if value is not None else str(item)
     return str(item)
+
+
+def _fold_auto_clean(ac: dict[str, Any],
+                     project_root: Path | None) -> dict[str, Any]:
+    """status 的 auto_clean 视图：残留明细折叠 + 全量明细落盘（体积预算）。
+
+    task-design-card-flow-cost：1312 卡仓一次 status 的 ``deferred_items`` 可达数百条，
+    逐条内联会把 stdout 顶到 164 KB。折叠只影响 JSON/stdout 展示面，
+    文本面仍渲染逐条明细（见 :func:`_format_auto_clean_text` 的调用点）。
+    """
+    from orchd.doctor.fix.autoclean import _collapse_report_items
+
+    folded = dict(ac)
+    folded["manual_notice"] = _collapse_report_items(
+        list(ac.get("manual_notice") or []),
+        project_root=project_root, label="notice")
+    if ac.get("deferred_items"):
+        folded["deferred_items"] = _collapse_report_items(
+            list(ac.get("deferred_items") or []),
+            project_root=project_root, label="deferred")
+    return folded
 
 
 def _task_resume_block(
@@ -197,6 +219,122 @@ def _task_resume_block(
 
 
 
+def _task_worktree_mutation(store: Store, task_id: str) -> dict[str, Any] | None:
+    """最近一条带 ``details.worktree_mutation`` 的 RETRACT/FORCE_STATUS（未撤回）。
+
+    task-worktree-mutation-guard AC4：工作树变更门的审计留痕可从 status 查询
+    （只读派生，不落盘；无记录返回 None，字段省略）。
+    """
+    try:
+        events = store._read_ledger_lines(from_line=1)
+        retracted = store._collect_retracted_event_ids()
+    except Exception:
+        return None
+    latest: dict[str, Any] | None = None
+    for ev in events:
+        if ev.get("task_id") != task_id:
+            continue
+        if ev.get("event_id") in retracted:
+            continue
+        if ev.get("type") not in (EVENT_RETRACT, EVENT_FORCE_STATUS):
+            continue
+        record = (ev.get("details") or {}).get("worktree_mutation")
+        if not isinstance(record, dict):
+            continue
+        latest = {
+            "event_id": ev.get("event_id"),
+            "event_type": ev.get("type"),
+            "at": ev.get("timestamp"),
+            "action": record.get("action"),
+            "decision": record.get("decision"),
+            "reason": record.get("reason"),
+            "discarded": record.get("discarded"),
+            "backup": record.get("backup"),
+            "changes": record.get("changes"),
+        }
+    return latest
+
+
+def _fold_surface_materialize(sm: dict[str, Any],
+                              project_root: Path | None) -> dict[str, Any]:
+    """merge 物化记录折叠：records 只留头字段，changed 清单限幅 + 全量落盘。
+
+    单条 record 内联 ~16 个 surface（约 2 KB），5 条就能顶满 status 的 stdout
+    预算；折叠后每条只剩 head/task_id 与两个计数，changed 条目只留定位字段
+    （face/artifact/written/deleted 计数），全量原文写 ``.orchd-runtime/reports/``。
+    """
+    records = sm.get("records")
+    if not isinstance(records, list) or not records:
+        return sm
+
+    def _is_changed(surface: dict[str, Any]) -> bool:
+        return bool(surface.get("changed") or surface.get("deleted")
+                    or surface.get("written"))
+
+    changed_overall: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    for record in records:
+        surfaces = [s for s in (record.get("surfaces") or []) if isinstance(s, dict)]
+        changed = [s for s in surfaces if _is_changed(s)]
+        changed_overall.extend({
+            "head": record.get("head"),
+            "task_id": record.get("task_id"),
+            "face": s.get("face"),
+            "artifact": s.get("artifact"),
+            "written": len(s.get("written") or []),
+            "deleted": len(s.get("deleted") or []),
+        } for s in changed)
+        rows.append({
+            "head": record.get("head"),
+            "task_id": record.get("task_id"),
+            "surfaces_total": len(surfaces),
+            "surfaces_changed": len(changed),
+        })
+    if not changed_overall:
+        return sm
+
+    from orchd.doctor.fix.autoclean import _write_report_detail
+
+    detail_path, detail_error = _write_report_detail(
+        project_root, "surface-materialize", sm)
+    folded: dict[str, Any] = {
+        "records_count": len(records),
+        "records": rows,
+        "changed_count": len(changed_overall),
+        "changed": changed_overall[:5],
+    }
+    if detail_path:
+        folded["detail_path"] = detail_path
+    if detail_error:
+        folded["detail_error"] = detail_error
+    return folded
+
+
+def _surface_materialize(project_root: Path | None) -> dict[str, Any] | None:
+    """最近几次 merge 物化结果（task-baseline-materialize-refresh AC3）。
+
+    读账本根下的 ``surface-materialize.json``（merge 写、gitignored 运行态）；
+    缺失/损坏返回 None，status 保持零回归。
+    """
+    if project_root is None:
+        return None
+    try:
+        import json
+
+        from orchd.ledger import resolve_store_dir
+
+        path = Path(resolve_store_dir(project_root / ".orchd")) / "surface-materialize.json"
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - 审计面不可读不阻断 status
+        return None
+    records = [item for item in (data.get("records") or []) if isinstance(item, dict)]
+    if not records:
+        return None
+    return {"records": records[-5:]}
+
+
 def status(
     store: Store,
     tasks: list[dict[str, Any]],
@@ -242,6 +380,10 @@ def status(
     task_map = {t.get(ID_FIELD, ""): t for t in tasks}
 
     if task_id is not None:
+        # 单卡纯读（task-runtime-cli-contracts AC3）：``--task`` 视图在本分支
+        # 提前返回，全局巡检面（worktree prune / auto_clean / surface_materialize
+        # / stale 租约视图，见函数尾部全局路径）全部不执行——单卡消费者拿到的
+        # 是纯任务事实，读路径零副作用。
         task_def = task_map.get(task_id)
         if task_def is None:
             raise OrchdError(
@@ -280,6 +422,11 @@ def status(
             detail["attempt_count"] = ts.attempt_count
             if task_id in revive_by_task:
                 detail["revive_marker"] = revive_by_task[task_id]
+        # task-worktree-mutation-guard AC4：工作树变更门审计（最近 RETRACT /
+        # FORCE_STATUS 的 details.worktree_mutation，只读派生；无记录省略字段）。
+        _wt_mutation = _task_worktree_mutation(store, task_id)
+        if _wt_mutation is not None:
+            detail["worktree_mutation"] = _wt_mutation
         # task-cont-show-resume：事件派生时间面（claimed_at / review_claimed_at /
         # updated_at / latest_review；无对应事件为 null，不覆盖既有字段）。
         _facts = _task_event_facts(store, task_id)
@@ -367,6 +514,7 @@ def status(
         ),
         **counts,
     }
+    raw_auto_clean: dict[str, Any] | None = None
     result: dict[str, Any] = {
         "project": dict(project) if project else {},
         "tasks": task_statuses,
@@ -376,6 +524,12 @@ def status(
     _degraded = _hook_runtime_degraded_guards(state, project_root)
     if _degraded:
         result["degraded_guards"] = _degraded
+
+    # task-baseline-materialize-refresh AC3：merge 物化结果（surface/delta/head）。
+    _materialize = _surface_materialize(project_root)
+    if _materialize:
+        result["surface_materialize"] = _fold_surface_materialize(
+            _materialize, project_root)
 
     # task-14-worktree-lifecycle（AC5）：孤儿 worktree 惰性清理（best-effort，
     # 绑定任务已终态但 worktree 仍在 → 回收；无独立 worktree 场景零操作）。
@@ -395,15 +549,31 @@ def status(
                 emit_stderr=_auto_clean_emit_stderr(project_root),
             )
             if ac.get("auto_cleaned") or ac.get("auto_moved") or ac.get("manual_notice"):
-                result["auto_clean"] = ac
-        except Exception:
-            pass
+                # task-design-card-flow-cost：JSON 面只留折叠计数，全量明细落盘
+                raw_auto_clean = ac
+                result["auto_clean"] = _fold_auto_clean(ac, project_root)
+        except Exception as exc:  # task-worktree-recycle-handle AC3：不再静默吞掉
+            result["auto_clean_warning"] = {
+                KIND_FIELD: "auto_clean_unavailable",
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+                "hint": (
+                    "读路径自动清洁 best-effort 失败已留痕；运行 "
+                    "python .orchd/__main__.py doctor --fix 手动清理残留"
+                ),
+            }
 
     if text:
         result["_text"] = _format_text(result)
         ac_text: Any = result.get("auto_clean")
         if ac_text:
-            result["_text"] += _format_auto_clean_text(ac_text)
+            # 文本面仍渲染逐条明细（折叠只针对 JSON/stdout 体积）
+            result["_text"] += _format_auto_clean_text(
+                raw_auto_clean if raw_auto_clean is not None else ac_text)
+        _ac_warning: Any = result.get("auto_clean_warning")
+        if _ac_warning:
+            result["_text"] += (
+                f"\nauto_clean: 失败（{_ac_warning['error']}）— "
+                "doctor --fix 可手动清理")
         if _degraded:
             result["_text"] += _format_degraded_text(_degraded)
 

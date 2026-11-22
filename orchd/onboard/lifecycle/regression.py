@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from orchd import policy
 from orchd.errors import ErrorCode, OrchdError
 from orchd.gitops_ops import (
     decode_subprocess_output as _decode_subprocess_output,
@@ -29,7 +30,11 @@ from orchd.worktree import resolve_master_path as _master_path
 # （超时表现为「假红」，比慢更伤门禁可信度）；600s ≈ 最差观测的 1.7x，且与 amend 预算通道
 # 的上界一致（>10 分钟视为阻塞过久）。耗时另落盘（见 _record_done_run），便于「该抬上限 or
 # 该优化」用数据判断而非等超时。
-_FULL_REGRESSION_TIMEOUT = 600
+# task-policy-limits-wire：数值真源改为 ``policy`` 注册表（本域保留同名绑定）。
+_FULL_REGRESSION_TIMEOUT = int(policy.value("regression.full_timeout_s"))
+
+#: 超时诊断里的标准输出预览长度（展示面截断，不是执行预算）。
+_PREVIEW_STDOUT_BYTES = 300
 
 
 def _full_regression_enabled(store: Store) -> bool:
@@ -119,7 +124,8 @@ def _maybe_full_regression(
     except subprocess.TimeoutExpired as exc:
         reg_elapsed = round(time.monotonic() - reg_started, 1)
         partial_out = _decode_subprocess_output(
-            (exc.stdout or b"")[:300] if hasattr(exc, "stdout") else b""
+            (exc.stdout or b"")[:_PREVIEW_STDOUT_BYTES]
+            if hasattr(exc, "stdout") else b""
         )
         _record_done_run(store, {
             "status": "timeout",

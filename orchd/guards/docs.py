@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from orchd.guards import (
+    MODE_OFF,
     GuardEvalContext,
     GuardFinding,
     GuardsConfigError,
@@ -129,16 +130,28 @@ def parse_policy(options: Mapping[str, Any] | None) -> DocsPolicy:
     )
 
 
-def _configured_policy(project_root: Path) -> DocsPolicy:
-    """从宿主管 guard 配置里取 ``docs`` 选项（缺失时用缺省口径）。"""
+def _effective_mode(project_root: Path) -> str:
+    """AC2 接线：取 policy 套用后的生效档位（缺省 policy 时 == entry.mode）。"""
     try:
         config = load_guards_config(project_root)
     except GuardsConfigError as exc:
         raise RuntimeError(f"docs guard 配置非法：{exc}") from exc
-    for entry in config.entries:
-        if entry.name == "docs":
-            return parse_policy(entry.options)
-    return DocsPolicy()
+    entry = next((item for item in config.entries if item.name == "docs"), None)
+    return config.effective_mode(
+        "docs", entry.mode if entry is not None else MODE_OFF
+    )["effective_mode"]
+
+
+def _configured_policy(project_root: Path) -> DocsPolicy:
+    """从宿主管 guard 配置里取 ``docs`` 选项（缺失时用缺省口径）。"""
+    # AC2 接线点：取得 entry.mode 即走统一套用入口（off 由 evaluate 早退执行）。
+    _effective_mode(project_root)
+    try:
+        config = load_guards_config(project_root)
+    except GuardsConfigError as exc:
+        raise RuntimeError(f"docs guard 配置非法：{exc}") from exc
+    entry = next((item for item in config.entries if item.name == "docs"), None)
+    return parse_policy(entry.options if entry is not None else None)
 
 
 def _degradation_message(reason: str, detail: str) -> str:

@@ -4,6 +4,7 @@
 - build_pool：就绪池构建，按状态→依赖→能力→排除的管线过滤出可执行候选任务。
 - rank_candidates / sort_candidates：候选任务排序唯一真源（importance 等维度 + 软冲突惩罚键）。
 - detect_file_conflict：文件级写冲突检测，识别目标任务与活跃 claimed 任务之间的文件重叠。
+  判定单一真源 = ``orchd/parallel_face.verdict``（三档等级），本模块只做 Verdict → Conflict 映射。
 - compute_downstream_blocked：统计每个任务被多少 pending 任务依赖，用于自动推导 importance。
 
 依赖方向：pool.py → ledger.py / spec.py（不导入 onboard / cli）。
@@ -31,8 +32,11 @@ _IMPORTANCE_WEIGHT = {"critical": 4, "high": 3, "normal": 2, "low": 1}
 
 # 共享核心面与子域级并行面已抽到 ``orchd/parallel_face.py``（W7-C）：pool.py 只保留消费方，
 # 避免本文件因承载两张登记表继续变长（尺寸棘轮禁止）。
-# W7-Z1 接线后 detect_file_conflict 另经 ``orchd.pool.parallel_face`` 模块引用晚期绑定
-# 调用 parallel_safe / subdomain_overlap（不走 from 导入，保 monkeypatch 可达）。
+# write-conflict-concurrency-design D1（task-write-conflict-a1-verdict-core）：冲突判定单一
+# 真源上移为 ``parallel_face.verdict``（三档等级 + 粒度参数）。本模块经 ``orchd.pool.
+# parallel_face`` 模块属性晚期绑定调用（不走 from 导入，保 monkeypatch 可达），且**不再自行
+# 拼集合**——路径精确重叠与相撞单元都由 Verdict 带回。``_is_path_covered`` / ``_prefix_overlap``
+# 保留为同名薄转发（done 期 out_of_scope、worktree 诊断、report 巡检等既有消费方零改动）。
 from orchd import parallel_face
 from orchd.parallel_face import SHARED_CORE_FILES
 
@@ -235,20 +239,16 @@ def sort_candidates(
 
 
 def _is_path_covered(declared: str, target: str) -> bool:
-    """目录式声明覆盖判定（内联自 task-decl-dir-notation-guard，避免跨任务依赖）。
+    """目录式声明覆盖判定（薄转发到 :func:`parallel_face.declaration_covers`）。
 
     目录式声明（orchd/cli/）覆盖其下所有文件（orchd/cli/foo.py），
     但不误覆盖同前缀兄弟目录（orchd/cli/ 不覆盖 orchd/cli_extra.py）。
+
+    真源落 ``parallel_face``（并行面不能反向 import pool），本函数名保既有消费方
+    （``onboard/lifecycle/guards.py``、``onboard/claim/scope.py``、``worktree/diagnosis.py``
+    等 done 期 out_of_scope 判据）零改动。
     """
-    if not isinstance(declared, str) or not isinstance(target, str):
-        return False
-    d = declared.rstrip("/")
-    t = target.rstrip("/")
-    if d == t:
-        return True
-    if declared.endswith("/") and t.startswith(d + "/"):
-        return True
-    return False
+    return parallel_face.declaration_covers(declared, target)
 
 
 # B3（task-gate-cleanup-batch）：目录串不能直接交集——双目录对撞返回
@@ -269,27 +269,13 @@ def _overlap_is_shared_core(overlap: list[str] | set[str]) -> bool:
 
 def _prefix_overlap(files_a: list[str] | set[str],
                     files_b: list[str] | set[str]) -> list[str]:
-    """目录式声明感知的文件重叠计算（task-decl-dir-match-conflict）。
+    """目录式声明感知的文件重叠（薄转发到 :func:`parallel_face.overlapping_targets`）。
 
-    精确集合交集对目录式声明（orchd/cli/）永不命中（目录名 ≠ 文件名）。
-    本函数双向应用 _is_path_covered，优先返回具体文件（非目录式声明）。
+    精确集合交集对目录式声明（orchd/cli/）永不命中（目录名 ≠ 文件名）。真源落
+    ``parallel_face``，本函数只保 ``worktree/diagnosis.py`` / ``report/checks.py`` 等
+    展示细节消费方的既有签名（返回 list，具体文件优先）。
     """
-    a_list = list(files_a)
-    b_list = list(files_b)
-    overlap_files: set[str] = set()
-    overlap_dirs: set[str] = set()
-    for a in a_list:
-        for b in b_list:
-            if _is_path_covered(a, b) or _is_path_covered(b, a):
-                if not a.endswith("/"):
-                    overlap_files.add(a)
-                elif not b.endswith("/"):
-                    overlap_files.add(b)
-                else:
-                    overlap_dirs.add(a)
-                    overlap_dirs.add(b)
-    result = overlap_files if overlap_files else overlap_dirs
-    return sorted(result)
+    return list(parallel_face.overlapping_targets(files_a, files_b))
 
 
 def detect_file_conflict(
@@ -329,26 +315,19 @@ def detect_file_conflict(
     for tid, (files, claimed_by) in sorted(claimed_files.items()):
         if tid == target_id:
             continue
-        # W7-Z1 接线（task-split2-w7-d-parallel-face-wiring）：冲突判定单一真源化为
-        # 子域并行面 parallel_safe（fail-closed：判据抛异常 ⇒ 按冲突处理，不假设无冲突）。
+        # 判定单一真源 = parallel_face.verdict（write-conflict-concurrency-design D1）：
+        # 本函数不再自行拼集合（旧实现先 parallel_safe、再 _prefix_overlap、空则
+        # subdomain_overlap 三段各自成判），只把 Verdict 映射成 Conflict。
         # 经模块属性晚期绑定调用（orchd.pool.parallel_face），monkeypatch 可达。
-        # 与旧判据（_prefix_overlap 路径精确）的关系：严格收紧——旧判据命中的形态
-        # （同文件 / 目录覆盖）在子域判据下全部判撞，增量仅两处（无尾斜杠目录覆盖其下
-        # 声明、非 orchd 目录前缀覆盖），其余场景逐条一致。
+        # fail-closed：判据抛异常 ⇒ 按冲突处理，不假设无冲突（细节留空）。
         try:
-            collide = not parallel_face.parallel_safe(target_files, files)
+            judged = parallel_face.verdict(target_files, files)
         except Exception:
-            collide = True
-        if not collide:
+            conflicts.append(Conflict(task_id=tid, files=[], claimed_by=claimed_by))
             continue
-        overlap = _prefix_overlap(target_files, files)
-        if not overlap:
-            # 收紧增量的细节回退：路径判据给不出重叠时，报子域判据的相撞单元
-            # （如无尾斜杠目录声明 ⇒ 报该目录 stem；非 orchd 前缀覆盖 ⇒ 报被覆盖文件）。
-            try:
-                overlap = parallel_face.subdomain_overlap(target_files, files)
-            except Exception:
-                overlap = []
+        if not judged.blocking:
+            continue
+        overlap = list(judged.files) or list(judged.units)
         conflicts.append(
             Conflict(
                 task_id=tid,

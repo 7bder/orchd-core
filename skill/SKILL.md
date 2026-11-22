@@ -1,7 +1,6 @@
 # Orchid Agent
 > agent 工作流协议（引擎自判阶段与纪律）；使用手册见 [docs/user-manual.md](../docs/user-manual.md)。
-> 宿主根 `AGENTS.md` 顶部为 6 行常驻契约卡（入口/status/红线/exit_type/E033/审查）；本文件是详细入口协议。
-> 体积口径：字符（本文件 ≤7200 字符，逼近时外置细则至 rules/，仅留协议概览与索引链接）。
+> 宿主根 `AGENTS.md` 顶部 6 行常驻契约卡（入口/status/红线/exit_type/E033/审查）；体积口径：字符（≤7200，逼近即外置 rules/）。
 
 ## 入口协议（MUST，每 session 首读）
 1. 读 `.orchd/SKILL.md`（本文件；纪律红线优先级最高，见下）。
@@ -17,8 +16,8 @@
 
 ## 日常阶段（已有项目）
 - **零根入口**：统一 `python .orchd/__main__.py <命令>`，宿主根零额外文件免安装。
-- **无感引导**：JSON 响应自动附加 `guidance`，逐层导航 request/claim/done/review。其中 `read`/`template` 是知识+方法路由，闭环为「读规则 → 加载模板 → 执行 `command`」；引擎只吐实际存在的路径，不存在的剔除并打 `degraded` 标记，缺字段/空数组一律不阻塞（无害降级，可跳过）。
-- **多 worktree 并行**：生命周期引擎自动管理；merge 在主工作树执行（见 rules/git.md）。
+- **无感引导**：响应自动附加 `guidance`，逐层导航 request/claim/done/review；`read`/`template` 是知识+方法路由闭环（读规则 → 模板 → `command`）。引擎只吐实际存在路径，缺失即剔除并打 `degraded`，缺字段/空数组不阻塞。
+- **多 worktree 并行**：生命周期引擎自动管理；merge 在主工作树（见 rules/git.md）。
 
 ## 纪律红线（MUST / MUST NOT，违反 = 事故；优先级最高）
 **MUST NOT**（禁止项；每条约满足条件 → 禁止动作 → 例外/出口）：
@@ -29,7 +28,7 @@
    - **自审恒阻断（不可配置）**：实现指纹 == 审查指纹时 claim 与 submit 均直接 `E016 self_review_blocked`——无 config 开关、无任务级开关、无降级档。
    - **审查会话 lineage 硬门**：审查者会话须 `kind=reviewer` 且 `parent_session_id` = 该任务最后一次 DONE 的会话 id；缺失/不符同样 E016（`details.reason` ∈ lineage_missing / kind_not_reviewer / lineage_mismatch），claim 与 submit 双侧校验。
    - **无 subagent 能力即中断**：`retract` 释放认领 → 停止并上报，等人工安排独立审查者；不得改用上述任一旁路。
-   - 审查 comments 首句写明 subagent 来源（`本审查由实现会话 <指纹> spawn 的独立 subagent 执行，审查指纹 <指纹>`）。细则见 rules/review.md「审查者身份约定」。
+   - 审查 comments 首句写明 subagent 来源（`本审查由实现会话 <指纹> spawn 的独立 subagent 执行，审查指纹 <指纹>`；细则见 rules/review.md）。
 5. **禁未提交即中断**：改动后必须提交（或报告未提交原因）才结束；session end 硬拦截，`--force` 可放行。
 6. **禁止自动摄入与自动写入**：intake 仅用户指定；灵感只 `idea propose` 记 study；confirm/close 仅用户可执行。
 7. **禁擅自 auto-claim**：`request --auto-claim` 默认拒绝（E032），仅 `config.allow_auto_claim: true` 时可调。
@@ -66,31 +65,33 @@
 | `await-external` | 查持有者 → 等待，**禁重试** | 否 | E009/E011/E012/E019 |
 | `continue` | 按原计划继续，不停下来 | **是**（准入：该码无通道 A） | 深层征兆 → lesson report |
 
-> `exit_type` 只回答「agent 接下来怎么行动」，**不回答「是否阻断」**：阻断性由通道 A
-> （`OrchdError` 构造点）决定，一码可同时是 B/C 通道的告警与 A 通道的硬阻断（E028/
-> E029/E030），此时 `exit_type` 一律不取 `continue`——判据见
-> `tests/test_guide.py::TestExitTypeContract`，五分法真源见 `orchd/guide.py::EXIT_TYPE_ACTION_MEANING`。
-> 四通道与码 → 通道登记见 [rules/recovery.md](rules/recovery.md)。
+> `exit_type` 只答「怎么行动」，不答「是否阻断」：阻断性由通道 A（`OrchdError` 构造点）
+> 决定，一码可为 B/C 告警 + A 硬阻断（E028/E029/E030），此时不取 `continue`——判据见
+> `tests/test_guide.py::TestExitTypeContract`，真源见 `orchd/guide.py::EXIT_TYPE_ACTION_MEANING`；
+> 四通道与码登记见 [rules/recovery.md](rules/recovery.md)。
 
 ## 身份约定（会话级指纹）
-- 身份 = `ORCHD_SESSION_ID` 派生 12 位 hex 指纹；同对话不变，不同对话不同。
-- 归属 / 忙度 / 自审 / 锁所有权以指纹为主键；同 agent 不同 session 可并行领不同任务。
-- 自审口径（恒阻断）与审查会话 lineage 硬门见红线 4 与 rules/review.md「审查者身份约定」。
+- 身份 = `ORCHD_SESSION_ID`（必需）+ 可选宿主对话码复合派生的 12 位 hex 指纹；无对话码退化为旧单源公式（`identity_scope=workspace`，宿主应按 rules/install.md 注入对话码）。
+- 派生：`session_id = sha256("orchd-session:" + ORCHD_SESSION_ID + suffix)`，`suffix = ":"+host_conv_id`（非空时），`fingerprint = session_id[:12]`；零回归夹具 `0123…cdef → 2b71cb2fb820`（得 `97161d36e1e1` 即恒拼冒号回归）。
+- 对话码优先级：`ORCHD_CONVERSATION_ID` > `CODEBUDDY_SESSION_ID` > `CLAUDE_SESSION_ID`（默认 allowlist，`ORCHD_HOST_CONV_ENVS` 可追加；不读任意 `*_SESSION_ID`）。
+- `session current` 输出 `identity_source` / `identity_scope` / `host_conversation_id`（脱敏）/ `legacy_token_fingerprint` + `warnings`。
+- 三档：`ORCHD_IDENTITY_DERIVE=auto`（默认）/ `host` / `legacy`；非法值按 auto 并报 `identity_derive_invalid`（`exit_type=continue`，不阻断）。
+- 归属 / 忙度 / 自审 / 锁所有权以指纹为主键；自审恒阻断与审查 lineage 硬门见红线 4 与 rules/review.md「审查者身份约定」。
 
 ## 摄入口令（统一管线）
 - 四句口令：先记下来 / 确认<slug> / 这条不做 / 拉出来先对一下再拆。
 - 对照卡：原文 / 现状 / 拆分 / 推断；confirm/close 仅用户可执行。
 - 三硬界限：假设被改先问；共享文件默认 `depends_on`；单任务一次做完一次审完。
 - 共享面硬界限：CHANGELOG.md 等共享面不再写进 files_to_edit/exempt_files——fragments 面 done 交 `--changelog-*`/`--surface-entry`，generated 面交给生成器，serial 面用 `depends_on`；确需并行才 `--allow-shared-write <path> --reason`（见 rules/surfaces.md）。
-- 共享面 → rules/surfaces.md（fragments 片段、生成物、串行面与发版检查）
 
 ## 规则目录（见 rules/README.md）
 - 会话/claim → rules/session.md · 摄入 → rules/intake.md · verify → rules/verify.md
 - 分支/merge/AC 修改窗口 → rules/git.md · 审查 → rules/review.md（模板 templates/spec-reviewer.md + templates/code-reviewer.md；语义变更三查；`review --show` 只读回看历史意见）
 - 测试纪律（复用 tests/conftest.py make_task/orchd_dir，参数化，不得另造副本）→ rules/testing.md
 - 安装 → rules/install.md · 恢复 → rules/recovery.md · lesson → [skill-lesson.md](skill-lesson.md)
+- 设计绑定 → rules/design.md（L2/L3 先设计卡再实现卡；design check/link/note/exception/sync 全在此）
 
 ## Rules
 - One task per session. Exit after `python .orchd/__main__.py done`.
 - 引擎语义变更同步：新增状态 / 流程 / 规则文件 / 命令时须同步引导层三查（step 词表登记 / read-template 路由完备 / hint 与命令一致），详见 rules/review.md。
-- 认领角色按状态自动分流，身份由 `ORCHD_SESSION_ID` 派生；自审见「禁绕过身份」红线。
+- 认领角色按状态自动分流，身份由 `ORCHD_SESSION_ID` 与可选宿主对话码复合派生；自审见「禁绕过身份」红线。

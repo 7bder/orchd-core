@@ -67,6 +67,11 @@ def register(sub):
     _p = session_sub.add_parser("current", help="显示当前会话")
     _p.set_defaults(func=_cmd_session_current)
 
+    _p = session_sub.add_parser(
+        "heartbeat",
+        help="刷新实现租约心跳（只写 runtime，不写账本事件）")
+    _p.set_defaults(func=_cmd_session_heartbeat)
+
     _p = session_sub.add_parser("end", help="结束当前会话")
     _p.add_argument("--force", action="store_true",
                 help="工作区存在未提交改动时强制放行（记录说明，审计可查）")
@@ -161,6 +166,18 @@ def _cmd_session_current(args) -> dict:
 
     orchd_dir = _find_orchd_dir()
     return session_current(orchd_dir)
+
+
+def _cmd_session_heartbeat(args) -> dict:
+    """刷新实现租约心跳（task-claim-lease-heartbeat）。
+
+    只更新 session runtime 的 ``heartbeat_at`` / ``last_seen``，**不写账本事件**；
+    租约派生据此判断 stale。审查侧心跳见 ``review --heartbeat``。
+    """
+    from orchd.ledger.session import session_heartbeat
+
+    orchd_dir = _find_orchd_dir()
+    return session_heartbeat(orchd_dir)
 
 def _claim_next_action(claimed_tasks: list[dict[str, Any]]) -> dict[str, str]:
     """把活跃认领翻译成可直接执行的下一步（命令用 task id，不留事件 id 占位符）。"""

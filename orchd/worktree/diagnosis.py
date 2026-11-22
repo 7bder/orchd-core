@@ -352,11 +352,18 @@ def actual_changes_conflict(
     tasks: list[dict[str, Any]],
     target_task: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """E010 增强（task-14-worktree-lifecycle AC7）：声明 ∪ 实际改动文件冲突。
+    """E010 增强：声明 ∪ 实际改动文件冲突（在途硬拦）。
 
-    claim 期额外比对活跃（claimed）任务的**分支实际改动**（``git diff --name-only
-    main...task/<id>``）与候选任务 ``files_to_edit`` 的重叠——未声明文件的重叠
-    编辑提前到 claim 期拦截（比 merge 期返工更早）。
+    write-conflict-concurrency-design D3（task-write-conflict-a2-wiring）：签名**不变**
+    （``(project_root, state, tasks, target_task)``，四参替身
+    ``tests/test_pool.py:657/761``、``tests/test_misc.py:352`` 照旧可用），函数内改为复用
+    ``orchd/onboard/request/gitinfo._inflight_files`` 的**批量探测**（2 次 ``for-each-ref``
+    + O(在途数) 次 diff，与候选数无关），覆盖 done / in_review / force-status 悬空态——
+    旧实现只比对 claimed 状态且逐任务取 diff，是「后来者只能在 merge 期才撞上」的盲区成因。
+
+    判定只经 :func:`orchd.parallel_face.verdict`，且**只在 ``same_file`` 等级硬拦**：
+    在途输入是 git 给出的**实际文件集**，跨文件（``cross_unit``）与粗粒度单元
+    （``same_unit_coarse``）都不构成「同一文件写冲突」的事实，粒度回滚不影响本门口径。
 
     Args:
         project_root: 主工作树根（None / 非 git → 空结果，best-effort）。
@@ -365,33 +372,59 @@ def actual_changes_conflict(
         target_task: 候选目标任务。
 
     Returns:
-        实际改动冲突列表：``[{"task_id", "files", "claimed_by", SOURCE_FIELD: "actual"}]``。
+        实际改动冲突列表：``[{"task_id", "files", "claimed_by", "reason", "blocking",
+        SOURCE_FIELD: "actual"}]``；条目与 claim / request 的等级口径同源。
     """
     if project_root is None:
         return []
-    try:
-        from orchd.pool import _build_claimed_files
-    except Exception:
-        return []
-    claimed_files = _build_claimed_files(state, tasks)
     target_files = set(target_task.get(FILES_TO_EDIT_FIELD, []))
     if not target_files:
         return []
-    conflicts: list[dict[str, Any]] = []
     target_id = target_task.get(ID_FIELD, "")
-    for tid, (_, claimed_by) in claimed_files.items():
+    # 该 import 必须留在函数内并登记为 **delayed**：``onboard._config`` /
+    # ``onboard.claim.execute`` / ``onboard.lifecycle.regression`` 等已 hard 依赖
+    # ``worktree``，顶层 import 会成硬边环（orchd/guards/deps.py 只报顶层边环）。
+    # 边增量落 ``.orchd/shared/deps.d/task-write-conflict-a2-wiring.json``。
+    from orchd.onboard.request.gitinfo import _inflight_files
+    from orchd.parallel_face import VERDICT_SAME_FILE, verdict
+    from orchd.pool import INFLIGHT_MARKER
+
+    inflight = _inflight_files(project_root, tasks)
+    conflicts: list[dict[str, Any]] = []
+    for tid, actual in sorted(inflight.items()):
         if tid == target_id:
             continue
-        # task-rename-declaration-deadlock-fix：在途冲突按展开口径（删+增），
-        # 重命名两端皆可参与冲突判定（折叠只见新路径会漏旧路径冲突）
-        actual = _git_diff_names(project_root, tid, no_renames=True)
-        from orchd.pool import _prefix_overlap
-        overlap = _prefix_overlap(target_files, actual)
-        if overlap:
+        # task-rename-declaration-deadlock-fix：在途冲突保持**展开口径**（删+增），重命名
+        # 两端皆参与判定（折叠只见新路径会漏旧路径冲突）。批量探测已定出「哪些任务有改动」，
+        # 逐任务展开只对在途数 M 取 diff（与旧实现同阶，不随候选数增长）。
+        actual = _git_diff_names(project_root, tid, no_renames=True) or actual
+        # fail-closed：判据异常 ⇒ 按冲突处理（细节留空），不假设无冲突。
+        try:
+            judged = verdict(target_files, actual)
+        except Exception:
             conflicts.append({
                 "task_id": tid,
-                "files": overlap,
-                "claimed_by": claimed_by,
+                "files": [],
+                "claimed_by": _inflight_owner(state, tid, INFLIGHT_MARKER),
                 SOURCE_FIELD: "actual",
+                "reason": "criteria_error",
+                "blocking": True,
             })
+            continue
+        if judged.kind != VERDICT_SAME_FILE or not judged.blocking:
+            continue
+        conflicts.append({
+            "task_id": tid,
+            "files": list(judged.files),
+            "claimed_by": _inflight_owner(state, tid, INFLIGHT_MARKER),
+            SOURCE_FIELD: "actual",
+            "reason": judged.kind,
+            "blocking": True,
+        })
     return conflicts
+
+
+def _inflight_owner(state: dict[str, Any], task_id: str, fallback: str) -> str:
+    """在途任务的归属标识：账本有 claimed_by 就用它，否则退 ``inflight`` 标记。"""
+    claimed_by = getattr(state.get(task_id), "claimed_by", "") or ""
+    return claimed_by or fallback

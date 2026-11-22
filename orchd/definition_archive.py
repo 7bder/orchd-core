@@ -448,12 +448,18 @@ def run_master_archive(
     master = _load_master_dict(target)
     version = master.get("schema_version", 1)
     if not isinstance(version, int) or version < ARCHIVE_SCHEMA_VERSION:
+        upgrade_command = f"python .orchd/__main__.py upgrade --path {target}"
         raise OrchdError(
             ErrorCode.E007,
             f"master_archive_requires_v{ARCHIVE_SCHEMA_VERSION}: "
             f"当前 schema_version={version!r}",
-            [{"hint": f"先执行 orchd migrate（--path {target}）前移到 v"
-                      f"{ARCHIVE_SCHEMA_VERSION} 再归档"}],
+            [{
+                "kind": "requires_upgrade",
+                "current_version": version,
+                "required_version": ARCHIVE_SCHEMA_VERSION,
+                "command": upgrade_command,
+                "hint": f"先执行 {upgrade_command} 前移到 v{ARCHIVE_SCHEMA_VERSION} 再归档",
+            }],
         )
 
     orchd_dir = target.parent

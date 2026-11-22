@@ -15,29 +15,22 @@ from orchd.contracts.events import (
 
 
 
-# hook 归属标记（owner-aware 判定）：生成物首部注释行。宿主自有（husky / lint-staged
-# / 手写）的 pre-commit 不含该标记，引擎据此只覆盖 / 删除自己生成的 hook，
-# 绝不改写宿主文件（R2-3）。
+# hook 归属标记（owner-aware 判定）：宿主自有 hook 不含该标记，引擎只覆盖自己生成的。
 _HOOK_MARKER = "# orchd L3 pre-commit hook"
 
-# 生成物 shebang（自检项之一）：hook 由 git 交给 shell 解释器直接执行，首行缺失
-# shebang 会让 git 无法运行该 hook（事故形态：生成模板首行被误改 / 截断）。
+# 生成物 shebang：缺失会让 git 无法运行该 hook（事故形态：首行被误改 / 截断）。
 _HOOK_SHEBANG = "#!/bin/sh"
 
-# 归属标记只扫首部 N 行（生成物标记在第 2 行）：避免把正文里偶然提到标记串的
-# 宿主 hook 误判为本引擎生成物。
+# 归属标记只扫首部 N 行：避免把正文里偶然提到标记串的宿主 hook 误判。
 _HOOK_MARKER_SCAN_LINES = 5
 
-# 专属标记：归属判定仍复用 _HOOK_MARKER（owner-aware 语义与 pre-commit 一致），本标记
-# 供回读自检与人工辨识「这是强制层而非提交层」。
+# 专属标记：归属判定仍复用 _HOOK_MARKER，本标记供回读自检与人工辨识。
 _REF_TX_HOOK_MARKER = "# orchd ref-transaction hook (red line #1/#2 enforcement)"
 
 
 
-# 运行时动态解析任务定义的内嵌 python（task-precommit-hook-multitask）。
-# 由 hook 以 heredoc 方式调用：argv = [git_common_dir, task_id]，stdout 输出该任务
-# 的 files_to_edit ∪ exempt_files（每行一个）；失败写 stderr 并返回非零。
-# 用 % 格式化（而非 f-string），避免插入 hook 模板 f-string 时花括号被二次解析。
+# 动态解析任务写集的内嵌 python：argv = [git_common_dir, task_id]，stdout 每行一个
+# 路径。用 % 格式化（而非 f-string），避免插入 hook 模板时花括号被二次解析。
 _HOOK_PY_RESOLVER = """\
 import json
 import os
@@ -64,7 +57,25 @@ elif _common.endswith("/.git"):
     _root = _common[:-5] or "/"
 else:
     _root = os.path.dirname(_common) or "."
-_master = os.path.join(_root, ".orchd", "_master.json")
+# `_root` 来自 --git-common-dir：linked worktree（任务 worktree）下它指向**主工作树**
+# 根，而本地检出 / deps 增量 / 片段都是当前 worktree 的内容。两者混用会导致
+# task_engine_writes 在错误根下找不到 `.orchd/shared/deps.d/<task>.json`（E020 误报
+# 越界），并让 `git diff --cached` 读主工作树的索引。故单独解析当前 worktree 根。
+try:
+    _wt_proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True, encoding="utf-8", errors="replace",
+    )
+    _wt = (_wt_proc.stdout or "").strip() if _wt_proc.returncode == 0 else ""
+except Exception:
+    _wt = ""
+if not _wt:
+    _wt = os.getcwd()
+_wt = os.path.realpath(_wt)
+_master = os.path.join(_wt, ".orchd", "_master.json")
+if not os.path.isfile(_master):
+    # 任务 worktree 未必带 master（未跟踪 / 稀疏检出 / 回收中）；主工作树检出是权威兜底
+    _master = os.path.join(_root, ".orchd", "_master.json")
 
 
 def _load_tasks(_text):
@@ -75,11 +86,8 @@ def _load_tasks(_text):
     return _tbl
 
 
-# task-hook-flat-resolver：权威来源 = default 分支 blob（git show <ref>:.orchd/_master.json）。
-# flat 任务分支的物理 .orchd/_master.json 是 claim 时快照，main 上 amend 补登后陈旧，
-# 读它会把已补登的合法文件误判越界（E020）。与命令侧
-# orchd/worktree/layout.py::resolve_declaration_source 同源：blob 不可读 → 回退本地
-# 检出 + degraded 留痕（不静默，也不整体放行）。
+# task-hook-flat-resolver：权威来源 = default 分支 blob；本地检出是 claim 快照，
+# amend 补登后陈旧（会误判 E020）。blob 不可读 → 回退本地 + degraded 留痕。
 _tasks = None
 if _ref:
     try:
@@ -112,16 +120,83 @@ if not _match:
     print("[orchd E020] 动态解析失败：%s 中无任务 %s" % (_master, _task), file=sys.stderr)
     sys.exit(3)
 _def = _match[0]
-# task-surface-refresh-channel：generated 面受控刷新声明的路径必须进动态写集，
-# 否则生成物刷新会被 E020 判越界（表面登记见 schema 的 surface_refresh）。
-_refresh = [
-    _item.get("path")
-    for _item in (_def.get("surface_refresh") or [])
-    if isinstance(_item, dict) and _item.get("path")
-]
-for _p in (list(_def.get("files_to_edit") or [])
-           + list(_def.get("exempt_files") or [])
-           + _refresh):
+
+
+# task-snapshot-write-guard：禁写集合单一真源 orchd.surfaces.snapshot_blocked_paths
+# （与 done 自动提交、越界守卫同源）；引擎定位沿用候选链，失败保持原判定强度。
+_blocked = None
+_frag_prefixes, _frag_allowed, _frag_assembled = (), (), ()
+_task_writes = ()
+for _cand in (os.environ.get("ORCHD_SRC_DIR", ""), os.path.join(_wt, ".orchd"),
+              _wt, os.path.join(_root, ".orchd"), _root):
+    if not (_cand and os.path.isdir(os.path.join(_cand, "orchd"))):
+        continue
+    if _cand not in sys.path:
+        sys.path.insert(0, _cand)
+    try:
+        from orchd.surfaces import is_snapshot_blocked, snapshot_blocked_paths
+        _blocked = snapshot_blocked_paths(_wt)
+    except Exception as _exc:
+        print("[orchd E020] 快照禁写集合不可用：%s" % _exc, file=sys.stderr)
+    # task-fragment-scope-consistency：片段允许面由 surfaces 注册表按当前任务号
+    # 现算，不依赖 master 声明是否已落 default 分支（Phase 0 实测的时序倒置）。
+    try:
+        from orchd.surfaces import hook_fragment_scope
+        _frag_prefixes, _frag_allowed, _frag_assembled = hook_fragment_scope(_wt, _task)
+    except Exception as _exc:
+        print("[orchd E020] 片段允许面派生不可用：%s" % _exc, file=sys.stderr)
+    # task-gate-delta-selfconsistent：本任务引擎增量（精确 <delta_dir>/<task>.json）
+    # 由 done 自动提交，必须在允许面内；只放行本任务，不放行目录前缀/他任务增量。
+    try:
+        from orchd.surfaces import task_engine_writes
+        _task_writes = task_engine_writes(_wt, _task)
+    except Exception as _exc:
+        print("[orchd E020] 本任务引擎增量允许面派生不可用：%s" % _exc, file=sys.stderr)
+    break
+
+# 允许面 = files_to_edit ∪ surface_refresh；exempt_files 不免面（快照/serial 面照拦），
+# 其语义只是「测试等连带文件不受 E020 越界限制」。files_to_edit 与 surface_refresh
+# 分别过 register 面准入 / amend 申报矩阵；exempt_files 没有这道准入，若一并免面过滤，
+# 「exempt_files 塞 .orchd/shared/deps.json / conventions.md」就是绕过 E020 → done →
+# merge 的越权通道。故这里对 exempt_files 保留 is_snapshot_blocked 过滤。
+def _is_frag_decl(_p):
+    # 片段目录式声明（changelog.d/）、他人片段显式声明、装配主文件（CHANGELOG.md）
+    # 一律从允许面剔除；本任务片段改由 _frag_allowed 精确放行（AC3 负控）。
+    return bool(_frag_prefixes) and (
+        any(_p == _pre.rstrip("/") or _p.startswith(_pre) for _pre in _frag_prefixes)
+        or _p in _frag_assembled
+    )
+
+_fte = [p for p in (_def.get("files_to_edit") or []) if p and not _is_frag_decl(p)]
+_exempt = [p for p in (_def.get("exempt_files") or []) if p and not _is_frag_decl(p)]
+# task-surface-refresh-channel：generated 面刷新声明的路径必须进动态写集（否则
+# 生成物刷新被 E020 判越界），surface_refresh 单独放行。
+_refresh = [_item.get("path") for _item in (_def.get("surface_refresh") or [])
+            if isinstance(_item, dict) and _item.get("path")
+            and not _is_frag_decl(_item.get("path"))]
+_surface_allowed = (_fte + [p for p in _refresh if p] + list(_frag_allowed)
+                    + list(_task_writes))
+_exempt_allowed = list(_exempt)
+if _blocked:
+    _exempt_allowed = [p for p in _exempt if not is_snapshot_blocked(p, _blocked)]
+    _staged = []
+    try:
+        _proc = subprocess.run(
+            ["git", "-C", _wt, "diff", "--cached", "--name-only", "--no-renames", "-z"],
+            capture_output=True, encoding="utf-8", errors="replace",
+        )
+        if _proc.returncode == 0:
+            _staged = [x for x in (_proc.stdout or "").split(chr(0)) if x]
+    except Exception:
+        _staged = []
+    for _p in _fte + _exempt + _surface_allowed + _staged:
+        # 只提示不在允许面内的 snapshot/serial 路径（exempt_files 不免面）。
+        if _p and is_snapshot_blocked(_p, _blocked) and _p not in _surface_allowed:
+            print("[orchd E020] 快照/serial/证据面禁写路径被拒绝提交：%s；请改写为增量 "
+                  ".orchd/shared/deps.d/%s.json 或 .orchd/shared/census.d/%s.json，"
+                  "serial 面用 depends_on 串行，刷新走 surface_refresh，"
+                  "证据文件只允许 release 点写" % (_p, _task, _task), file=sys.stderr)
+for _p in dict.fromkeys(_surface_allowed + _exempt_allowed):
     if _p:
         print(_p)
 """
@@ -129,19 +204,10 @@ for _p in (list(_def.get("files_to_edit") or [])
 
 
 # 无 jsonl 时查任务态/审查态的内嵌 python（task-hook-sqlite-python-fallback）。
-# 由 hook 以 heredoc 方式调用：argv = [task_id, engine_dir]，stdout 输出两行
-# （任务态 / 审查态，取值为事件类型、EMPTY 或 NO_LEDGER）；失败写 stderr 并
-# 返回非零，shell 侧落回既有保守分支。file 部署走 grep 快路径，不经过此处。
-# 三态语义（task-hook-no-ledger-triage，根因：EMPTY 与"无账本"不可混同——旧
-# 实现无载体即保守拦截，回退若一律报 EMPTY 会把该保证冲成放行）：
-# - 事件类型：载体中有该任务的最新相关事件；
-# - EMPTY：载体存在但该任务无相关事件（非活跃 → 放行，与 grep 无命中同语义）；
-# - NO_LEDGER：账本根无任何载体（jsonl / sqlite 库 / 归档均缺失；查询前判定，
-#   不构造 Store、不建库）→ shell 保守按活跃处理（与旧无-ledger 分支同语义）。
+# argv = [task_id, engine_dir]；stdout 两行（任务态 / 审查态）或 EMPTY / NO_LEDGER。
 # 约束（与 _HOOK_PY_RESOLVER 同源）：经 hook 模板 f-string 插入，故体内不得含
 # 花括号（用 % 格式化）；TASK_ID 只经 argv 传递，不做模板插值（注入面）。
-# 引擎导入不依赖 hook cwd（含 orchd 包与否）：先把安装期烘入的 engine_dir 插到
-# sys.path 首位再 import（目录搬移/缺失则导入失败 → 非零退出 → 保守分支）。
+# 引擎导入不依赖 hook cwd：先把安装期烘入的 engine_dir 插到 sys.path 再 import。
 _HOOK_PY_LEDGER_STATE = """\
 import sys
 for _stream in (sys.stdout, sys.stderr):
@@ -149,17 +215,9 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", newline="\\n")
     except Exception:
         pass
-# task-precommit-hook-bake-guard：引擎定位改为**候选链 + 存在性判**（与 ref-tx 同构）——
-# shell 侧已解析 ORCHD_SRC（显式 ORCHD_SRC_DIR → 当前仓 .orchd → 仓库根），经 argv[2]
-# 传入；此处再按候选链（传入值 → cwd/.orchd → cwd）判「含 orchd 包的目录」，烘焙/传入
-# 路径仅作候选之一，**不再单点依赖**。定位失败不再 exit(4)（那会被 shell 解释成
-# 「任务活跃」并用已完结卡白名单误拦 main 提交），改为输出 NO_ENGINE 标记 + exit 0。
+# 引擎定位：候选链 + orchd/ 目录存在性判；定位失败输出 NO_ENGINE + exit 0。
 from pathlib import Path as _OrchdPath
-# 判定口径与既有「烘焙值直接插 sys.path」语义对齐：候选目录**含 orchd/ 子目录**即命中
-# （不要求 orchd/__init__.py 存在——烘焙值可能是包的父目录或 .orchd 载体）；
-# 有意与 shell（precommit_template）及 doctor（residue）的 `orchd/__init__.py` 严格判据
-# 不同：本处宽松判 `orchd/` 目录，避免因烘焙值形态差异漏定位
-# （task-hook-degrade-hint-truth）。
+
 _src_root = ""
 for _c in [str(a).strip().strip('"').strip("'")
            for a in (sys.argv[2] if len(sys.argv) > 2 else "", ".orchd", ".") if a]:
@@ -242,14 +300,8 @@ _HOOK_PY_LEDGER_STATE = _HOOK_PY_LEDGER_STATE.replace(
 )
 
 
-# merge 操作状态 / 父侧带入集（task-engine-defect-fix-unified-u6）：pre-commit 的
-# E020 越界判定此前只看 staged 集合，把 merge 父侧带入的任务范围外文件判越界；
-# 这里**直接内联 import 引擎实现**（orchd/gitops/commit.py::merge_in_progress /
-# _merge_parent_side_paths），与 commit 层共用同一操作状态判定，不另起一套
-# MERGE_HEAD 逻辑（单一真源）。由 hook 以 heredoc 方式调用，argv =
-# [engine_src, flag_path, list_path]：flag 写 "yes"/"no"；list 写入父侧带入
-# 路径（逐行）；stdout 输出 NUL 分隔路径。任何异常都降级为「非 merge、无带入」，
-# 即回到原判定强度（fail-closed，不误放行）。
+# merge 操作状态 / 父侧带入集：内联 import orchd.gitops.commit 的实现（单一真源）。
+# argv = [engine_src, flag_path, list_path]；异常降级为「非 merge、无带入」（fail-closed）。
 _PRE_COMMIT_HOOK_PY_MERGE_STATE = """\
 import os
 import subprocess
@@ -272,7 +324,8 @@ def _write_text(path, value):
     if not path:
         return
     try:
-        with open(path, "w", encoding="utf-8") as handle:
+        # 显式 newline：Windows 文本模式会把换行翻成 CRLF，逐行匹配失效（E020）。
+        with open(path, "w", encoding="utf-8", newline="\\n") as handle:
             handle.write(value)
     except Exception:
         pass

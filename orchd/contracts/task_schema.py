@@ -1,8 +1,8 @@
 """orchd/contracts/task_schema.py — 任务定义 schema 字段名单一真源（T6）。
 
 **定位（single-source-truth-convergence / Wave0 基座）**：集中登记任务定义
-（``tasks[]``）的 23 个 schema 字段名，供 ``spec.py`` / ``schema_policy.py`` /
-摄入与展示层共用。本模块只登记字段名字符串：不复制 schema 规则、不解析 JSON、
+（``tasks[]``）的全部 schema 字段名（含设计绑定字段面），供 ``spec.py`` /
+``schema_policy.py`` / 摄入与展示层共用。本模块只登记字段名字符串：不复制 schema 规则、不解析 JSON、
 不做校验、不导入任何 ``orchd`` 内部模块（叶子域）。
 
 **唯一真源**：字段集仍以 ``schema/_master.schema.json`` 的
@@ -44,6 +44,15 @@ SOURCE_FIELD = "source"
 SURFACE_REFRESH_FIELD = "surface_refresh"
 VERIFY_COMMAND_FIELD = "verify_command"
 VERIFY_TIMEOUT_SECONDS_FIELD = "verify_timeout_seconds"
+KIND_FIELD = "kind"
+DESIGN_ID_FIELD = "design_id"
+DESIGN_REFS_FIELD = "design_refs"
+DESIGN_NOTE_FIELD = "design_note"
+RISK_FLAGS_FIELD = "risk_flags"
+DESIGN_TIER_FIELD = "design_tier"
+DESIGN_TIER_COMPUTED_FIELD = "design_tier_computed"
+DESIGN_TIER_EFFECTIVE_FIELD = "design_tier_effective"
+DESIGN_EXCEPTION_FIELD = "design_exception"
 
 # 全量任务字段集（覆盖上方全部 *_FIELD 常量；与三份 schema JSON 直读对拍）
 TASK_FIELDS = frozenset({
@@ -71,4 +80,13 @@ TASK_FIELDS = frozenset({
     SURFACE_REFRESH_FIELD,
     VERIFY_COMMAND_FIELD,
     VERIFY_TIMEOUT_SECONDS_FIELD,
+    KIND_FIELD,
+    DESIGN_ID_FIELD,
+    DESIGN_REFS_FIELD,
+    DESIGN_NOTE_FIELD,
+    RISK_FLAGS_FIELD,
+    DESIGN_TIER_FIELD,
+    DESIGN_TIER_COMPUTED_FIELD,
+    DESIGN_TIER_EFFECTIVE_FIELD,
+    DESIGN_EXCEPTION_FIELD,
 })

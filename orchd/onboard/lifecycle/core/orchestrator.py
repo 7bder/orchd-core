@@ -51,6 +51,7 @@ def done(
     project_root: Path | None = None,
     skip_lesson_review: bool = False,
     surface_entries: list[dict[str, Any]] | None = None,
+    surface_collision: str = "error",
 ) -> dict[str, Any]:
     """报告任务完成（task-session-lock-lifecycle：异常路径也保证释放会话锁）。
 
@@ -62,7 +63,7 @@ def done(
     try:
         return _done_impl(
             store, tasks, agent_id, task_id, changes_description, concerns,
-            project_root, skip_lesson_review, surface_entries,
+            project_root, skip_lesson_review, surface_entries, surface_collision,
         )
     finally:
         if project_root:
@@ -79,6 +80,7 @@ def _done_impl(
     project_root: Path | None = None,
     skip_lesson_review: bool = False,
     surface_entries: list[dict[str, Any]] | None = None,
+    surface_collision: str = "error",
 ) -> dict[str, Any]:
     """报告任务完成。verify_command 锁外执行，锁内二次校验 + 写事件。
 
@@ -104,6 +106,7 @@ def _done_impl(
     #      使预检的 scan 能看到本任务片段（否则 E039「落地将不在册」会误拦）；
     #      新写路径随后并入 exempt_files，随本次 done 自动提交入库（不手改 CHANGELOG）。
     surface_created: list[str] = []
+    surface_rewritten: list[dict] = []
     surface_exempt: list[str] = []
     if surface_entries:
         if not project_root:
@@ -113,7 +116,11 @@ def _done_impl(
                 [{"rule": "surface_entry"}],
             )
         _prepared_entries = surfaces.prepare_entries(project_root, task_id, surface_entries)
-        surface_created = surfaces.write_entries(project_root, _prepared_entries)
+        _surface_report = surfaces.write_entries_with_report(
+            project_root, _prepared_entries, collision=surface_collision
+        )
+        surface_created = list(_surface_report["new_files"])
+        surface_rewritten = list(_surface_report["rewritten"])
         # 重试场景：片段在上一轮已写/已提交，本次 created 为空——仍须把该任务
         # 已有片段并入 exempt_files，否则 preflight 的越界/残留守卫会拦自己。
         surface_exempt = list(
@@ -139,12 +146,13 @@ def _done_impl(
         #      review 期才暴露 drift（E015）。此处先判 task 分支是否落后 main，落后即阻断，
         #      早发现避免 review 期 E015。仅判落后与否，不产生 git 写操作；与随后的
         #      reconcile 冲突对账互补互不冲突。
-        _check_base_freshness(project_root, task_id, degraded_guards)
+        base_probe = _check_base_freshness(project_root, task_id, degraded_guards)
 
         # 3) 与 main 对账（task-done-reconcile-main 挂载点 ①）：顺序约束——必须先对账、
         #     后 verify，否则 verify 跑在对账前的旧内容上。此处仅在 main 推进且触及本任务
         #     文件时检出冲突（2.5 已覆盖“未触及文件”的陈旧基线场景，二者互补）。
-        _reconcile_before_verify(project_root, task_id, degraded_guards)
+        _reconcile_before_verify(
+            project_root, task_id, degraded_guards, probe=base_probe)
 
         # 3.5) 共享入口 verify 覆盖门禁（task-shared-entry-verify-gate，E039）：改了被多个
         #      既有测试文件断言的共享入口（如 .githooks/pre-push、orchd/cli/__init__.py）时，
@@ -160,8 +168,9 @@ def _done_impl(
         # 4) verify_command 锁外执行（含超时/失败假消除；假失败消除命中时提前返回）
         verify_record, early_done = _run_verify(store, task_def, task_id, project_root)
         if early_done is not None:
-            if surface_created and project_root:
+            if project_root and (surface_created or surface_rewritten):
                 surfaces.discard_new_fragments(project_root, surface_created)
+                surfaces.restore_fragments(project_root, surface_rewritten)
             return early_done
 
         # 5) 自动提交 + 声明/残留/越界/干净完整性门禁（均 fail-closed）
@@ -171,11 +180,17 @@ def _done_impl(
         )
 
     except BaseException as exc:
-        if surface_created and project_root:
+        if project_root and (surface_created or surface_rewritten):
+            _landed = surfaces.commit_landed_from_error(exc)
             surfaces.discard_new_fragments(
                 project_root,
                 surface_created,
-                commit_landed=surfaces.commit_landed_from_error(exc),
+                commit_landed=_landed,
+            )
+            surfaces.restore_fragments(
+                project_root,
+                surface_rewritten,
+                commit_landed=_landed,
             )
         raise
 
@@ -233,6 +248,12 @@ def _done_impl(
         lessons_summary=lessons_summary,
         lessons_require_review=lessons_require_review,
     )
+
+    # task-verify-budget-unify AC1：done 响应带出本次 verify 的 plan 摘要
+    # （tier/targets/budget/reason/coverage_sha），与 DONE 存证同一份对象内容；
+    # 实现者与 reviewer 无需翻账本即可核对预算与覆盖面。
+    if verify_record and verify_record.get("plan"):
+        result["verify_plan"] = verify_record["plan"]
 
     # task-done-cwd-hook-hygiene AC1：post_done_cwd 须指向 canonical 主工作树，
     # 而非此处 project_root（已在上方 task-done-root-resolution 解析为任务 worktree）。

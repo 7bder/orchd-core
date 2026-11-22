@@ -56,6 +56,36 @@ MODE_OFF = "off"
 MODE_WARN = "warn"
 MODE_HARD = "hard"
 MODES: tuple[str, ...] = (MODE_OFF, MODE_WARN, MODE_HARD)
+_MODE_RANK: Mapping[str, int] = MappingProxyType(
+    {MODE_OFF: 0, MODE_WARN: 1, MODE_HARD: 2}
+)
+
+# 策略段（P7 编排下沉 AC2：「只降不升 / 先修后发 / 可选开关默认关」单一真源）。
+# 规则随 guards.json 一起声明、随 load_guard_policy 被门禁统一读取；
+# 门禁经 effective_guard_mode / release_policy_snapshot 自动套用，
+# 不再各自手写默认值。缺省全部为 True（不声明即安全侧）。
+POLICY_KEY = "policy"
+POLICY_ONLY_SHRINK = "only_shrink"
+POLICY_FIX_BEFORE_RELEASE = "fix_before_release"
+POLICY_OPTIONAL_SWITCHES_DEFAULT_OFF = "optional_switches_default_off"
+POLICY_GUARD_CEILING = "guard_ceiling"
+POLICY_BOOL_KEYS: tuple[str, ...] = (
+    POLICY_ONLY_SHRINK,
+    POLICY_FIX_BEFORE_RELEASE,
+    POLICY_OPTIONAL_SWITCHES_DEFAULT_OFF,
+)
+POLICY_KEYS: tuple[str, ...] = POLICY_BOOL_KEYS + (POLICY_GUARD_CEILING,)
+DEFAULT_POLICY: Mapping[str, Any] = MappingProxyType(
+    {
+        POLICY_ONLY_SHRINK: True,
+        POLICY_FIX_BEFORE_RELEASE: True,
+        POLICY_OPTIONAL_SWITCHES_DEFAULT_OFF: True,
+        POLICY_GUARD_CEILING: MappingProxyType({}),
+    }
+)
+# 「可选开关」类 guard：非安全硬门禁，未在配置中声明时受 optional_switches_default_off
+# 约束一律 off（已声明的 guard 不受影响）。
+OPTIONAL_SWITCH_GUARDS = frozenset({"drift", "perf", "pkg_contract", "lanes", "subdomain"})
 
 # 宿主 guard 注册表（单一真源）：新增 guard 必须先在此登记；配置里出现未登记
 # 名字一律结构化报错（防拼写错误被静默忽略成「off」）。
@@ -73,7 +103,7 @@ GUARD_NAMES: tuple[str, ...] = (
     "perf",
 )
 
-_TOP_LEVEL_KEYS = frozenset({"schema_version", "guards"})
+_TOP_LEVEL_KEYS = frozenset({"schema_version", "guards", "policy"})
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _EMPTY_OPTIONS: Mapping[str, Any] = MappingProxyType({})
 
@@ -128,11 +158,108 @@ class GuardsConfig:
     schema_version: int | None
     entries: tuple[GuardEntry, ...]
     declared: tuple[str, ...] = ()
+    policy: Mapping[str, Any] = DEFAULT_POLICY
+
+    def effective_mode(
+        self,
+        guard: str,
+        requested_mode: str,
+        *,
+        declared: bool | None = None,
+        ceiling: str | None = None,
+    ) -> dict[str, Any]:
+        """AC2 门禁自动套用：本配置对象的 policy 作用到 ``requested_mode``。
+
+        复用 :func:`apply_policy_mode`（同一实现）：缺省 policy 时
+        ``effective_mode == requested_mode``、``applied == []``（零回归）；
+        ``guard_ceiling`` 只能向下调档（只降不升）。
+        """
+        return apply_policy_mode(
+            self.policy,
+            requested_mode,
+            guard=guard,
+            declared=guard in self.declared if declared is None else declared,
+            ceiling=ceiling,
+        )
 
     @property
     def configured(self) -> bool:
         """是否声明了至少一个 guard（空文件 / ``{"guards": {}}`` 均为 False）。"""
         return bool(self.declared)
+
+
+def _validate_policy(value: Any, path: Path) -> Mapping[str, Any]:
+    """校验 ``policy`` 段并返回完整策略（未声明的规则取 :data:`DEFAULT_POLICY`）。
+
+    fail-closed：非对象 / 未知规则名 / 非布尔值 / 非法 ``guard_ceiling`` 一律
+    结构化报错，不静默降级。``guard_ceiling`` 是「只降不升」的唯一档位表达：
+    ``{guard: off|warn|hard}``，未列出的 guard 上限为 ``hard``（不降）。
+    """
+    if value is None:
+        return DEFAULT_POLICY
+    if not isinstance(value, dict):
+        raise GuardsConfigError(
+            [_error("invalid_policy", "policy 必须是 JSON 对象", path=path)]
+        )
+    errors: list[dict[str, str]] = []
+    merged: dict[str, Any] = dict(DEFAULT_POLICY)
+    ceilings: dict[str, str] = {}
+    for key, raw in value.items():
+        if key == POLICY_GUARD_CEILING:
+            if not isinstance(raw, dict):
+                errors.append(
+                    _error(
+                        "invalid_policy_ceiling",
+                        "policy.guard_ceiling 必须是 JSON 对象",
+                        path=path,
+                    )
+                )
+                continue
+            for guard, mode in raw.items():
+                if guard not in GUARD_NAMES:
+                    errors.append(
+                        _error(
+                            "unknown_policy_guard",
+                            f"guard_ceiling 含未知 guard：{guard!r}",
+                            path=path,
+                        )
+                    )
+                    continue
+                if not isinstance(mode, str) or mode not in MODES:
+                    errors.append(
+                        _error(
+                            "invalid_policy_ceiling",
+                            f"guard_ceiling.{guard} 必须是 {'/'.join(MODES)} 之一，"
+                            f"实际为 {mode!r}",
+                            path=path,
+                        )
+                    )
+                    continue
+                ceilings[guard] = mode
+            continue
+        if key not in POLICY_BOOL_KEYS:
+            errors.append(
+                _error(
+                    "unknown_policy_key",
+                    f"未知 policy 规则：{key}（已登记：{'、'.join(POLICY_KEYS)}）",
+                    path=path,
+                )
+            )
+            continue
+        if not isinstance(raw, bool):
+            errors.append(
+                _error(
+                    "invalid_policy_value",
+                    f"policy.{key} 必须是布尔值，实际为 {raw!r}",
+                    path=path,
+                )
+            )
+            continue
+        merged[key] = raw
+    if errors:
+        raise GuardsConfigError(errors)
+    merged[POLICY_GUARD_CEILING] = MappingProxyType(ceilings)
+    return MappingProxyType(merged)
 
 
 def _validate_mode(value: Any, guard: str, path: Path) -> str:
@@ -323,6 +450,12 @@ def parse_guards_config(data: Any, *, path: str | Path | None = None) -> GuardsC
         except GuardsConfigError as exc:
             errors.extend(exc.errors)
 
+    try:
+        policy = _validate_policy(data.get(POLICY_KEY), cfg_path)
+    except GuardsConfigError as exc:
+        errors.extend(exc.errors)
+        policy = DEFAULT_POLICY
+
     if errors:
         raise GuardsConfigError(errors)
 
@@ -332,6 +465,7 @@ def parse_guards_config(data: Any, *, path: str | Path | None = None) -> GuardsC
         schema_version=raw_version,
         entries=_off_entries(declared),
         declared=tuple(declared),
+        policy=policy,
     )
 
 
@@ -406,15 +540,140 @@ def _guard_payload(cfg: GuardsConfig, entry: GuardEntry) -> dict[str, Any]:
         reason = "disabled"
     else:
         reason = "not_configured"
+    effective = apply_policy_mode(
+        cfg.policy,
+        entry.mode,
+        guard=entry.name,
+        declared=entry.name in cfg.declared,
+    )
     payload: dict[str, Any] = {
         "name": entry.name,
         "enabled": entry.enabled,
         "mode": entry.mode,
+        "effective_mode": effective["effective_mode"],
         "reason": reason,
     }
+    if effective["applied"]:
+        payload["policy_applied"] = effective["applied"]
     if entry.options:
         payload["options"] = dict(entry.options)
     return payload
+
+
+def _policy_plain(policy: Mapping[str, Any]) -> dict[str, Any]:
+    """策略视图转纯 dict（嵌套 ``guard_ceiling`` 一并展开，供 JSON 序列化）。"""
+    out: dict[str, Any] = {}
+    for key, value in policy.items():
+        out[key] = dict(value) if isinstance(value, Mapping) else value
+    return out
+
+
+def load_guard_policy(project_root: str | Path) -> dict[str, Any]:
+    """门禁读取生效策略（缺省即 :data:`DEFAULT_POLICY`；配置非法抛结构化错误）。"""
+    return _policy_plain(load_guards_config(project_root).policy)
+
+
+def policy_enabled(project_root: str | Path, rule: str) -> bool:
+    """单条布尔策略开关读取（未知/非布尔规则名抛 ValueError）。"""
+    if rule not in POLICY_BOOL_KEYS:
+        raise ValueError(f"未知 policy 布尔规则：{rule!r}（已登记：{'、'.join(POLICY_BOOL_KEYS)}）")
+    return bool(load_guard_policy(project_root).get(rule, False))
+
+
+def policy_ceiling(policy: Mapping[str, Any], guard: str) -> str:
+    """取 ``policy.guard_ceiling`` 声明的该 guard 档位上限。
+
+    未声明 = ``hard``（不降）；值只能是 :data:`MODES` 之一，非法值按 ``hard``
+    处理（配置层已 fail-closed 校验，此处只做运行时防御）。
+    """
+    ceilings = policy.get(POLICY_GUARD_CEILING) or {}
+    if not isinstance(ceilings, Mapping):
+        return MODE_HARD
+    value = ceilings.get(guard)
+    return value if value in MODES else MODE_HARD
+
+
+def apply_policy_mode(
+    policy: Mapping[str, Any],
+    mode: str,
+    *,
+    guard: str,
+    declared: bool,
+    ceiling: str | None = None,
+) -> dict[str, Any]:
+    """纯函数：把 ``policy`` 套用到单个 guard 的请求 mode（门禁自动套用单一入口）。
+
+    - ``optional_switches_default_off``：可选开关未声明 → 强制 ``off``；
+    - ``only_shrink``：请求 mode 高于 ``ceiling`` 时只降到 ``ceiling``（只降不升）；
+      ``ceiling`` 缺省取 :func:`policy_ceiling`（即 ``policy.guard_ceiling``）。
+    """
+    if mode not in MODES:
+        raise ValueError(f"非法 guard mode：{mode!r}")
+    if ceiling is None:
+        ceiling = policy_ceiling(policy, guard)
+    if ceiling not in MODES:
+        raise ValueError(f"非法 mode 上限：{ceiling!r}")
+    applied: list[str] = []
+    effective = mode
+    if (
+        bool(policy.get(POLICY_OPTIONAL_SWITCHES_DEFAULT_OFF, True))
+        and not declared
+        and guard in OPTIONAL_SWITCH_GUARDS
+        and effective != MODE_OFF
+    ):
+        applied.append(POLICY_OPTIONAL_SWITCHES_DEFAULT_OFF)
+        effective = MODE_OFF
+    if (
+        bool(policy.get(POLICY_ONLY_SHRINK, True))
+        and _MODE_RANK[effective] > _MODE_RANK[ceiling]
+    ):
+        applied.append(POLICY_ONLY_SHRINK)
+        effective = ceiling
+    return {
+        "guard": guard,
+        "requested_mode": mode,
+        "effective_mode": effective,
+        "ceiling": ceiling,
+        "declared": declared,
+        "policy": _policy_plain(policy),
+        "applied": applied,
+    }
+
+
+def effective_guard_mode(
+    project_root: str | Path,
+    guard: str,
+    requested_mode: str,
+    *,
+    ceiling: str | None = None,
+    declared: bool | None = None,
+) -> dict[str, Any]:
+    """门禁自动套用入口：读一次配置，返回请求 mode 经策略约束后的生效 mode。
+
+    ``ceiling`` 缺省取 ``policy.guard_ceiling``（未声明 = hard，不改变原行为）；
+    ``declared`` 缺省由配置声明集判定；引擎内建 done 门禁（如 drift_closure）可显式
+    传 ``declared=True``，避免被 ``optional_switches_default_off`` 误关。
+    """
+    cfg = load_guards_config(project_root)
+    return apply_policy_mode(
+        cfg.policy,
+        requested_mode,
+        guard=guard,
+        declared=guard in cfg.declared if declared is None else declared,
+        ceiling=ceiling,
+    )
+
+
+def release_policy_snapshot(project_root: str | Path) -> dict[str, Any]:
+    """release 门禁的「先修后发」读取视图（fix 步骤必须排在 release 之前）。"""
+    policy = load_guard_policy(project_root)
+    fix_first = bool(policy.get(POLICY_FIX_BEFORE_RELEASE, True))
+    return {
+        "gate": "release",
+        "fix_before_release": fix_first,
+        "order": ["fix", "release"] if fix_first else ["release"],
+        "policy": _policy_plain(policy),
+    }
 
 
 def guards_list_payload(project_root: str | Path) -> dict[str, Any]:
@@ -434,6 +693,7 @@ def guards_list_payload(project_root: str | Path) -> dict[str, Any]:
         "present": cfg.present,
         "configured": cfg.configured,
         "schema_version": cfg.schema_version,
+        "policy": _policy_plain(cfg.policy),
         "guards": [_guard_payload(cfg, entry) for entry in cfg.entries],
     }
 

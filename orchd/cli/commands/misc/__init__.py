@@ -37,6 +37,7 @@ from .storage import (
     _cmd_storage_recutover,
     _cmd_storage_rollback,
     _cmd_migrate,
+    _cmd_upgrade,
     _cmd_layout_migrate,
 )
 from .commands import (
@@ -62,6 +63,7 @@ __all__ = [
     "_cmd_storage_recutover",
     "_cmd_storage_rollback",
     "_cmd_migrate",
+    "_cmd_upgrade",
     "_cmd_layout_migrate",
     "_cmd_intake",
     "_cmd_roadmap_land",

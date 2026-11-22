@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 from pathlib import Path
+import re
 
 from orchd.contracts.events import (
     EVENT_REVIEW_READY,
@@ -11,8 +12,85 @@ from orchd.contracts.events import (
 )
 from orchd.errors import ErrorCode
 from orchd.errors import OrchdError
-from orchd.ledger import Store
+from orchd.ledger import Store, resolve_store_dir
 from orchd.gitops_ops import make_event
+
+
+def _design_refs(store: Store, task_id: str) -> list[dict[str, Any]]:
+    """从账本快照取任务的 ``design_refs``（review 记录只读快照，不读 master）。
+
+    review 在任务 worktree 内执行，worktree 根没有 ``_master.json``；amend 后
+    重写的 ``mod-*/spec.json`` 是同一权威定义的派生视图，故以它为 checklist 源。
+    快照不可读时返回空（review 主流程不因派生视图缺失而中断）。
+    """
+    import json
+
+    try:
+        paths = sorted(resolve_store_dir(Path(store.orchd_dir)).glob("mod-*/spec.json"))
+    except OSError:
+        return []
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for task in data.get("tasks") or []:
+            if task.get("id") == task_id:
+                return [ref for ref in (task.get("design_refs") or [])
+                        if isinstance(ref, dict)]
+    return []
+
+
+_REVIEW_PATH_TOKEN_RE = re.compile(
+    r"(?<![\w.\-/])((?:docs|orchd|tests|schema|\.orchd)/[A-Za-z0-9_./\-]+)")
+_REVIEW_PATH_EXACT_TOKENS = ("file-census-baseline.json",)
+
+
+def _review_points_from_comments(
+    store: Store, task_id: str, comments: str | None,
+) -> list[str]:
+    """从审查意见中抽取**仓库相对路径 token**，作为返工窗口白名单（task-gate-preflight-bundle）。
+
+    旧口径把「当前声明（files_to_edit ∪ exempt_files）」与 comments 求交，于是
+    审查要求改一个**当时未声明**的文件时永远匹配不上，返工窗口必抛
+    ``rework_decl_outside_review``，理性选择只剩「关窗口重 claim」（无审计）。
+    现改为直接从意见文本抽取路径 token，不再自指当前声明：
+
+    - 只认限定前缀（``docs/`` ``orchd/`` ``tests/`` ``schema/`` ``.orchd/``）与
+      ``file-census-baseline.json``，其他形态一律丢弃（防凭文本放行任意路径）；
+    - 逐 token 做形态过滤（去引号/反引号/尾随标点、去 ``::case`` 后缀、拒绝对路径
+      与 ``..`` 越界）与**存在性过滤**（工作树里不存在的不入白名单）；
+    - 无任何合法 token → 返回空表，窗口保持 fail-closed（``rework_decl_outside_review``
+      照抛）；白名单只服务「删除/修改声明」的窗口校验，不放宽 E010/E020 越界门。
+    """
+    text = comments or ""
+    if not text:
+        return []
+    root = Path(store.orchd_dir).resolve().parent
+    points: list[str] = []
+    tokens: list[str] = []
+    for match in _REVIEW_PATH_TOKEN_RE.finditer(text):
+        tokens.append(match.group(1))
+    for exact in _REVIEW_PATH_EXACT_TOKENS:
+        if exact in text:
+            tokens.append(exact)
+    for raw in tokens:
+        candidate = raw.replace("\\", "/").strip()
+        candidate = candidate.split("::", 1)[0]
+        candidate = candidate.strip("`'\"()[]<>{},;:")
+        if not candidate or candidate.startswith("/") or "\\" in candidate:
+            continue
+        if ".." in candidate.split("/"):
+            continue
+        path = root / candidate
+        try:
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
+        if candidate not in points:
+            points.append(candidate)
+    return points
 
 
 def _review_submit_record(
@@ -64,6 +142,30 @@ def _review_submit_record(
         result["is_self_review"] = True
     if integrity_warnings:
         result["integrity_warnings"] = integrity_warnings
+
+    # 设计绑定 review 门禁（design §8.3）：实现卡 checklist 由 design_refs.decisions
+    # 生成，reviewer 必须在 comments 里逐条记录；未记录项进 gap 供 review 表标红。
+    from orchd.design.check import review_checklist
+
+    checklist = review_checklist(
+        {"design_refs": _design_refs(store, task_id)}, comments)
+    if checklist:
+        result["design_checklist"] = checklist
+        unrecorded = [item["decision"] for item in checklist if not item["recorded"]]
+        if unrecorded:
+            result["design_checklist_gap"] = unrecorded
+            # §8.3「reviewer 必须逐条记录」：APPROVED 但 checklist 有未记录项 →
+            # E050 design_review_required（与 L3 独立审查同码，details 用
+            # reason=checklist_unrecorded 区分场景）；CHANGES_REQUESTED 只留 gap。
+            if str(verdict).upper() == "APPROVED":
+                raise OrchdError(
+                    ErrorCode.E050,
+                    "review checklist 未逐条记录 design_refs.decisions，不得 APPROVED",
+                    [{"label": "checklist_unrecorded",
+                      "reason": "checklist_unrecorded",
+                      "decisions": unrecorded,
+                      "hint": "在 review comments 中逐条记录每个 decision 的检查结论后重提"}],
+                )
 
     if baseline_drift:
         assert baseline_sha is not None and current_sha is not None
@@ -117,11 +219,35 @@ def _review_submit_record(
             _compat = compat_checked_out_main(_rel)
             if _compat is not None:
                 result["checked_out_main"] = _compat
-        store.append_event(event)
-        result["task_status"] = "pending"
+        # task-rework-transaction：审查结论与返工事务同锁落账。REVIEW_SUBMITTED
+        # 负责状态回退，DECLARATION_REWORK 负责打开声明窗口、记录审查锚点与
+        # 实现 lineage；两步由 rework_transaction 原子提交，失败整笔回滚。
+        from orchd.onboard.lifecycle.rework import rework_transaction
+
+        review_points = _review_points_from_comments(store, task_id, comments)
+        if review_points:
+            event["review_points"] = review_points
+        rework = rework_transaction(
+            store,
+            task_id,
+            agent_id,
+            project_root=project_root,
+            reason="CHANGES_REQUESTED",
+            review_anchor=str(event.get("event_id") or ""),
+            review_points=review_points,
+            declaration_changes=(),
+            prior_events=(event,),
+            verdict=verdict,
+            comments=comments or "",
+            review_type=review_type,
+        )
+        result["task_status"] = rework["task_status"]
         result["back_to_pool"] = True
-        new_state = store.replay()
-        store.update_checkpoint(new_state)
+        result["rework_window"] = {
+            "event_id": rework["event"].get("event_id"),
+            "review_anchor": rework["event"].get("review_anchor"),
+            "review_points": list(rework["event"].get("review_points") or ()),
+        }
 
     else:
         # P2-5：未知 verdict / 不支持 review_type 组合不得静默无操作，

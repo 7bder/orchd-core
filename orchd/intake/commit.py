@@ -10,6 +10,7 @@ from __future__ import annotations
 from orchd.names import (
     IDEAS_ARCHIVE_FILE,
     IDEAS_FILE,
+    MASTER_ARCHIVE_FILE,
     MASTER_FILE,
 )
 
@@ -69,7 +70,11 @@ def intake_commit(
     # 3) 强制提交摄入产物（IDEAS.md + ROADMAP.md）—— 受准入写锁串行
     # （task-admission-lock-engine：D 项，与 amend 共用同一把 .intake.lock）
     orchd_dir = _resolve_lock_orchd_dir(project_root)
-    lk = intake_lock_acquire(orchd_dir, resolve_agent_id(orchd_dir))
+    # D10-2：摄入提交是幂等写（同一份产物重复提交只产生 no_changes），撞锁按
+    # ``idempotent`` 只自动重试一次；非幂等命令不得打开该开关（重复写会出第二份）。
+    lk = intake_lock_acquire(
+        orchd_dir, resolve_agent_id(orchd_dir), idempotent=True,
+    )
     try:
         # task-engine-cli-friction-fix：提交范围加入 _master.json（摄入产物），
         # 消除新任务注册后 _master.json 残留未提交态、agent 需人工 git commit 的摩擦。
@@ -83,6 +88,9 @@ def intake_commit(
             # 忽略时由 commit 层按既有 roadmap-untracked 逻辑剔除（不 fatal）。
             str(resolve_roadmap_path(project_root)),
             str(_resolve_lock_orchd_dir(project_root) / MASTER_FILE),
+            # task-master-archive-intake-commit：v3 归档件与 master 同族的摄入产物，
+            # master-archive 写了盘却不在提交清单里 ⇒ 归档永不入库（IDEAS-archive 同族第 2 例）。
+            str(_resolve_lock_orchd_dir(project_root) / MASTER_ARCHIVE_FILE),
         ]
         commit_message = message or "chore(intake): orchd intake — commit intake products"
         commit = ensure_committed(project_root, paths, commit_message)

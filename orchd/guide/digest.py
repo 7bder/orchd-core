@@ -44,6 +44,11 @@ NEXT_ACTION_SUBMIT_REVIEW: str = "submit_review"
 # task-feedback-request-review-priority-align：request 原实现先查全局 in_review，与
 # _classify 的 my_claimed 优先顺序打架，agent 按 review_first 去 claim 会被 E011 拒。
 NEXT_ACTION_DONE: str = "done"
+# design §7.3：设计绑定四类 next_action → step 的单一映射（task-design-cli-link）。
+NEXT_ACTION_DESIGN_LINK: str = "design_link"
+NEXT_ACTION_DESIGN_APPROVE: str = "design_approve"
+NEXT_ACTION_DESIGN_SYNC: str = "design_sync"
+NEXT_ACTION_DESIGN_SCAFFOLD: str = "design_scaffold"
 
 NEXT_ACTION_TO_STEP: dict[str, str] = {
     NEXT_ACTION_EXIT: "stop_wait",
@@ -55,6 +60,10 @@ NEXT_ACTION_TO_STEP: dict[str, str] = {
     NEXT_ACTION_AWAIT_REVIEW: "lesson_review",
     NEXT_ACTION_SUBMIT_REVIEW: "submit_review",
     NEXT_ACTION_DONE: "done",
+    NEXT_ACTION_DESIGN_LINK: "design_check",
+    NEXT_ACTION_DESIGN_APPROVE: "design_review",
+    NEXT_ACTION_DESIGN_SYNC: "design_stale",
+    NEXT_ACTION_DESIGN_SCAFFOLD: "design_check",
 }
 
 

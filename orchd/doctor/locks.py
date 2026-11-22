@@ -193,8 +193,9 @@ def _detect_zombie_sessions(runtime_dir: Path) -> list[dict[str, Any]]:
     1440 分钟相差 48 倍，实测后果：一个空闲超 30 分钟、账本仍判活的会话，其身份文件被
     自动清洁删除（``zombie_session`` ∈ ``_AUTO_CLEAN_TYPES``），随后引擎命令返回
     E033 ``session_identity_missing``，而账本里该 session 的 CLAIMED 事件仍在。
-    mtime **不再参与判死**：它只被写命令刷新（``_touch_session_last_seen``），长只读
-    阶段（跑全量测试、复核取证）会让活会话的 mtime 老化，是假信号。
+    mtime **不再参与判死**：它只被写命令刷新（``_touch_session_last_seen``，同轮
+    一并写 ``heartbeat_at`` 供租约判活），长只读阶段（跑全量测试、复核取证）会让
+    活会话的 mtime 老化，是假信号。
 
     活性判据（任一成立即非残留，顺序 = 信号强度）：
 

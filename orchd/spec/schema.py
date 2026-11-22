@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import orchd
-from orchd.errors import ErrorCode
+from orchd.errors import ErrorCode, OrchdError
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查，运行时惰性导入
     import jsonschema
@@ -47,11 +47,39 @@ def _resolve_schema_path(version: int) -> Path:
     return _DEFAULT_SCHEMA_PATH
 
 
+def _read_schema_file(schema_path: Path) -> dict[str, Any]:
+    """读取 schema 文件；缺失时给结构化 E001（fail-closed）。
+
+    不得让 FileNotFoundError 逃逸成 CLI 的 E999「unexpected_error」——
+    draft/validate/schema_policy 等所有入口共用本函数（单一读取路径）。
+    """
+    if not schema_path.is_file():
+        raise OrchdError(
+            ErrorCode.E001,
+            f"file not found: {schema_path}",
+            [{
+                "path": str(schema_path),
+                "hint": ("引擎 schema 缺失：恢复 schema/_master.schema.json "
+                         "（或重跑 release/install.py）后重试"),
+            }],
+        )
+    return json.loads(schema_path.read_text(encoding="utf-8"))
+
+
 @lru_cache(maxsize=8)
 def _load_schema(version: int) -> dict[str, Any]:
     """按版本缓存 schema 内容（P2b：避免每次 validate_structure 重复 json.loads）。"""
-    schema_path = _resolve_schema_path(version)
-    return json.loads(schema_path.read_text(encoding="utf-8"))
+    return _read_schema_file(_resolve_schema_path(version))
+
+
+@lru_cache(maxsize=1)
+def load_default_schema() -> dict[str, Any]:
+    """加载无版本回退 schema（``schema/_master.schema.json``）。
+
+    ``schema_policy`` 派生字段集时使用，与 ``validate_structure`` 共用同一
+    fail-closed 读取路径（缺文件 → E001，不再是裸 FileNotFoundError）。
+    """
+    return _read_schema_file(_DEFAULT_SCHEMA_PATH)
 
 
 @lru_cache(maxsize=8)

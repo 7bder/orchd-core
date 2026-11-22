@@ -131,11 +131,20 @@ def _proxy_commit(project_root: Path, args: list[str], cls: dict[str, Any]) -> d
                 "rule": "commit_requires_task_branch",
                 "hint": (
                     "主分支提交由引擎承担：实现内容由 orchd done 自动兜底提交，"
-                    "摄入产物（_master.json / IDEAS.md / ROADMAP.md）由 orchd intake / amend 提交；"
+                    "摄入产物（_master.json / IDEAS.md / ROADMAP.md）由 orchd intake / amend 提交，"
+                    "设计文档 meta 由 orchd design approve / revise / sync 提交；"
                     "任务分支内的细粒度提交请先 orchd claim 获得 task/* 分支"
                 ),
             }],
         )
+    # task-exec-capability-preflight：受管 commit 前置 hook 运行时预检——git 会静默
+    # 跳过不可执行的 pre-commit，E020 越界校验 fail-open；此处显式 stderr 留痕
+    # （不阻断：阻断属 claim 侧 E007 / degraded 放行职责，commit 中断只会卡收尾）。
+    from orchd.gitops.hook.runtime import _log_hook_skip, hook_runtime_preflight
+
+    payload = hook_runtime_preflight(project_root)
+    if payload is not None:
+        _log_hook_skip("proxy_commit_degraded", payload)
     return _execute_git(project_root, args, cls)
 
 
@@ -206,7 +215,8 @@ def _proxy_merge(project_root: Path, args: list[str], cls: dict[str, Any]) -> di
 def _merge_continue_declared_paths(
     project_root: Path, orchd_dir: Path | None,
 ) -> list[str]:
-    """解析绑定到本工作树任务的声明路径（files_to_edit ∪ exempt_files）。
+    """解析绑定到本工作树任务的声明路径
+    （files_to_edit ∪ exempt_files ∪ surface_refresh[].path）。
 
     受管收口只暂存声明范围：无法解析（无绑定任务 / 账本或 master 不可读）时
     fail-closed 拒绝，并指向「重跑 orchd done」这条同样受管的收口路径。
@@ -229,8 +239,16 @@ def _merge_continue_declared_paths(
         from orchd.spec import load_master
         from orchd.worktree import resolve_master_path_from_dir
 
-        root = resolve_store_dir(orchd_dir or (Path(project_root) / ".orchd"))
-        master = load_master(resolve_master_path_from_dir(root))
+        # task-merge-continue-canonical-master：container 布局下任务 worktree 本地
+        # master 副本被 sparse-checkout 抑制，真源在主工作树。resolve_master_path_from_dir
+        # 自带「本地优先 → canonical 主工作树回退」，故先走它；仍缺时才退 store 目录。
+        # 早先直接拿 resolve_store_dir 结果拼路径（容器根 .orchd，无 _master.json）
+        # 会抛 E001 并被包成 E007，受管收口在 container 布局下恒不可用。
+        master_path = resolve_master_path_from_dir(Path(project_root) / ".orchd")
+        if not master_path.is_file():
+            root = resolve_store_dir(orchd_dir or (Path(project_root) / ".orchd"))
+            master_path = resolve_master_path_from_dir(root)
+        master = load_master(master_path)
     except Exception as exc:  # 账本/master 不可读 → fail-closed 拒绝
         raise OrchdError(
             ErrorCode.E007,
@@ -246,15 +264,39 @@ def _merge_continue_declared_paths(
         for t in master.tasks
         if isinstance(t, dict) and t.get("id")
     }
+    try:
+        from orchd.surfaces import is_snapshot_blocked, snapshot_blocked_paths
+        blocked = snapshot_blocked_paths(project_root)
+    except Exception:
+        blocked = None
     declared: list[str] = []
     for tid in bound:
         task = by_id.get(tid)
         if not task:
             continue
-        for field in ("files_to_edit", "exempt_files"):
-            for p in task.get(field) or []:
-                if isinstance(p, str) and p and p not in declared:
-                    declared.append(p)
+        for p in task.get("files_to_edit") or []:
+            if isinstance(p, str) and p and p not in declared:
+                declared.append(p)
+        # 允许面 = files_to_edit ∪ surface_refresh；exempt_files 不免面（快照/serial
+        # 面照拦），其语义只是「测试等连带文件不受 E020 越界限制」。files_to_edit /
+        # surface_refresh 分别过 register 面准入 / amend 申报矩阵，exempt_files 没有
+        # 这道准入，故必须保留 is_snapshot_blocked 过滤。
+        for p in task.get("exempt_files") or []:
+            if not (isinstance(p, str) and p and p not in declared):
+                continue
+            if blocked is not None and is_snapshot_blocked(p, blocked):
+                continue
+            declared.append(p)
+        # task-merge-continue-declared-parity：三处声明面同源——pre-commit
+        # ALLOWED（E020）、done commit_files、本受管 merge 收口都认同一允许面。
+        # generated 面刷新只登记 surface_refresh，若收口不认它，merge-only 生成物
+        # 解决冲突后永远无法被 `git add -A -- <declared>` 暂存（unmerged 卡死收口）。
+        for item in task.get("surface_refresh") or []:
+            if not isinstance(item, dict):
+                continue
+            p = item.get("path")
+            if isinstance(p, str) and p and p not in declared:
+                declared.append(p)
     if not declared:
         raise OrchdError(
             ErrorCode.E007,

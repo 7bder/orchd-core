@@ -29,6 +29,9 @@ from orchd.ledger.identity import (
     _lineage_text,
     _parse_session_ts,
     _validate_parent_session_id,
+    pin_identity_to_minted_session,
+    resolve_identity_context,
+    resolve_identity_for_token,
     resolve_session_identity,
 )
 
@@ -118,11 +121,18 @@ def is_session_expired(data: dict[str, Any], now: datetime | None = None) -> boo
 
 
 def _touch_session_last_seen(orchd_dir: Path) -> None:
-    """刷新当前会话 runtime 的 ``last_seen``（best-effort，任何异常静默降级）。
+    """刷新当前会话 runtime 的 ``last_seen`` 与租约心跳（best-effort，异常静默降级）。
 
     写命令路径事件追加成功后调用（另见 :func:`session_current` 的活跃刷新）：
     仅当 runtime 文件存在且 active 时写入新时间戳。TTL 判定依赖该信号，
     但活性刷新自身不得阻塞写路径——失败只影响判活精度，不影响账本正确性。
+
+    task-write-conflict-a4-lease-heartbeat（设计 D5）：任一**成功写事件**即心跳——
+    同一次刷新同时写 ``heartbeat_at``（与 ``last_seen`` 同一时间戳），使
+    ``orchd.ledger.lease`` 的判活不再只依赖显式 ``session heartbeat``；只读命令
+    （``status`` / ``session current``）不经本路径，不构成续租。审查侧
+    ``review_heartbeat_at`` 仍由 ``session heartbeat`` 显式续（本路径不写它，
+    避免实现写事件替审查租约续命）。
     """
     from orchd.ledger import _write_text_atomic
     try:
@@ -137,7 +147,9 @@ def _touch_session_last_seen(orchd_dir: Path) -> None:
         # 降级，避免裸 AttributeError（json.loads 只兜 JSON 语法错，兜不住形态错）。
         if not isinstance(data, dict) or not data.get("active"):
             return
-        data["last_seen"] = datetime.now(timezone.utc).isoformat()
+        stamp = datetime.now(timezone.utc).isoformat()
+        data["last_seen"] = stamp
+        data["heartbeat_at"] = stamp
         _write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     except (OSError, ValueError, TypeError, AttributeError):
         # best-effort 活性刷新：形态/类型脏值（AttributeError/TypeError）同样静默
@@ -232,7 +244,8 @@ def session_start(
                     "command": "python .orchd/__main__.py session start",
                 }],
             )
-        identity = _derive_session_identity_from_token(token)
+        identity = pin_identity_to_minted_session(
+            resolve_identity_for_token(token), token, orchd_dir)
         path = _session_runtime_path(orchd_dir, identity["session_id"])
         if path.exists():
             try:
@@ -321,10 +334,15 @@ def session_start(
         fresh_doc: dict[str, Any] = {
             "session_id": identity["session_id"],
             "fingerprint": identity["fingerprint"],
+            "identity_source": identity["identity_source"],
+            "identity_scope": identity["identity_scope"],
+            "host_conversation_id": identity["host_conversation_id"],
+            "legacy_token_fingerprint": identity["legacy_token_fingerprint"],
             "session_token": token,
             "agent_name": agent_name or "",
             "kind": (kind or "").strip(),
             "parent_session_id": parent_session_id,
+            "session_origin": "adopt",
             "created_at": now,
             "last_seen": now,
             "active": _SESSION_RUNTIME_ACTIVE,
@@ -351,15 +369,21 @@ def session_start(
             },
         }
     token = uuid.uuid4().hex
-    identity = _derive_session_identity_from_token(token)
+    identity = resolve_identity_for_token(token)
     now = datetime.now(timezone.utc).isoformat()
     data: dict[str, Any] = {
         "session_id": identity["session_id"],
         "fingerprint": identity["fingerprint"],
+        "identity_source": identity["identity_source"],
+        "identity_scope": identity["identity_scope"],
+        "host_conversation_id": identity["host_conversation_id"],
+        "legacy_token_fingerprint": identity["legacy_token_fingerprint"],
         "session_token": token,
         "agent_name": agent_name or "",
         "kind": (kind or "").strip(),
         "parent_session_id": (parent_session_id or "").strip(),
+        # 引擎 mint 的 token 自带作用域：消费侧按 token 归一（identity.pin_...）。
+        "session_origin": "mint",
         "created_at": now,
         "last_seen": now,
         "active": _SESSION_RUNTIME_ACTIVE,
@@ -454,7 +478,10 @@ def require_session_runtime(orchd_dir: Path) -> dict[str, Any]:
                 "reason": "session_not_found",
                 "hint": (
                     "请先运行 'orchd session start' 开启会话，并将 session_token 注入 "
-                    "ORCHD_SESSION_ID；若已有活跃 session 可复用其 session_token，无需重复 start"
+                    "ORCHD_SESSION_ID；若已有活跃 session 可复用其 session_token，无需重复 start。"
+                    "token 来自 review_handoff 时不必清理宿主对话码变量：引擎按 runtime "
+                    "落盘的 session_token 自动归一（task-review-handoff-identity-pin）；"
+                    "仍报本错说明该 token 从未 mint 或 runtime 已被清理，请让实现会话重新取号"
                 ),
             }],
         )
@@ -724,6 +751,28 @@ def session_current(orchd_dir: Path) -> dict[str, Any]:
     # fingerprint；响应与回写都用 env 派生值补齐，避免「成功但缺字段」。
     data.setdefault("session_id", session_id)
     data.setdefault("fingerprint", identity["fingerprint"])
+    # task-identity-composite-derive：旧 runtime（复合身份上线前落盘）没有身份
+    # provenance 四键；按当前派生上下文补齐后回显，读取侧不必区分缺键与空值。
+    context = resolve_identity_context(orchd_dir)
+    for key in (
+        "identity_source",
+        "identity_scope",
+        "host_conversation_id",
+        "legacy_token_fingerprint",
+    ):
+        data.setdefault(key, context[key])
+    # task-review-handoff-identity-pin：钉定结果要能被看见——身份是「按 token 找回
+    # 已 mint 会话」而不是「按当前环境派生」，否则 identity_scope 的 workspace 会
+    # 被读成宿主未注入对话码。
+    data["identity_pinned"] = bool(context.get("identity_pinned"))
+    if context.get("identity_pinned"):
+        data["identity_pinned_from"] = context.get("identity_pinned_from")
+    warnings: list[str] = []
+    if data.get("identity_scope") == "workspace":
+        warnings.append("identity_scope_unscoped")
+    for code in context["warnings"]:
+        if code not in warnings:
+            warnings.append(code)
     path = _session_runtime_path(orchd_dir, session_id)
     now = datetime.now(timezone.utc).isoformat()
     data["last_seen"] = now
@@ -732,7 +781,52 @@ def session_current(orchd_dir: Path) -> dict[str, Any]:
     data.setdefault("kind", "")
     data.setdefault("parent_session_id", "")
     _write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    return {**data, "path": str(path), "current": True}
+    return {**data, "path": str(path), "current": True, "warnings": warnings}
+
+
+def session_heartbeat(
+    orchd_dir: Path,
+    *,
+    review: bool = False,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """刷新当前会话的租约心跳（task-claim-lease-heartbeat）。
+
+    **只更新 runtime 字段，不写账本事件**——实现侧续 ``heartbeat_at``，审查侧
+    续 ``review_heartbeat_at``；两者同时刷新 ``last_seen``（会话活性信号）。
+    租约派生（``orchd.ledger.lease``）把这些字段与认领事件时间戳取最大值作为
+    ``heartbeat_at``，因此长时间读文件只要按节奏续租就不会被判 stale。
+
+    runtime 缺失 / inactive / 过期 / 畸形一律沿用 :func:`require_session_runtime`
+    的 E033 语义（写命令共用同一判据）。
+    """
+    from orchd.ledger import _write_text_atomic
+    orchd_dir = Path(orchd_dir)
+    data = require_session_runtime(orchd_dir)
+    session_id = str(data.get("session_id") or "")
+    path = _session_runtime_path(orchd_dir, session_id)
+    stamped = now or datetime.now(timezone.utc).isoformat()
+    field = "review_heartbeat_at" if review else "heartbeat_at"
+    data[field] = stamped
+    data["last_seen"] = stamped
+    _write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return {
+        "session_id": session_id,
+        "fingerprint": data.get("fingerprint") or "",
+        "heartbeat_field": field,
+        "heartbeat_at": stamped,
+        "last_seen": stamped,
+        "active": bool(data.get("active")),
+        "ledger_events_written": 0,
+        "path": str(path),
+        "hint": (
+            "审查心跳已续租：租约 stale 判定改用 review_heartbeat_at，"
+            "建议每 2 分钟执行一次直到提交结论"
+            if review else
+            "实现心跳已续租：租约 stale 判定改用 heartbeat_at，"
+            "长时间实现/读文件时按需重复执行"
+        ),
+    }
 
 
 def session_end(

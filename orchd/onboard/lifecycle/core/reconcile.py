@@ -23,12 +23,41 @@ from orchd.errors import ErrorCode, OrchdError
 MANAGED_MERGE_MAIN_CMD = "orchd git merge main"
 
 
+def _normalized_path(path: Any) -> str:
+    """冲突路径归一（POSIX 分隔 + 小写 + 去尾部斜杠），用于与注册表写集比对。"""
+    return str(path).strip().replace("\\", "/").rstrip("/").casefold()
+
+
+def _engine_managed_paths(project_root: Path | None) -> set[str]:
+    """引擎物化面写集（注册表真源；不可读时返回空集，按普通冲突处理）。"""
+    if project_root is None:
+        return set()
+    try:
+        from orchd.surfaces import engine_managed_writes
+
+        return {_normalized_path(item) for item in engine_managed_writes(project_root)}
+    except Exception:  # noqa: BLE001 - 注册表不可读不改变冲突语义
+        return set()
+
+
+def _surface_only_conflict(files: list[Any], project_root: Path | None) -> bool:
+    """冲突是否只落在引擎物化面（生成物）——这类冲突由 merge 点重算消除。"""
+    managed = _engine_managed_paths(project_root)
+    return bool(files) and bool(managed) and all(
+        _normalized_path(item) in managed for item in files
+    )
+
+
 def _check_base_freshness(
     project_root: Path | None,
     task_id: str,
     degraded_guards: list[dict[str, Any]],
-) -> None:
+) -> dict[str, Any] | None:
     """done 前置基线新鲜度闸口（task-done-base-freshness）。
+
+    返回值是该次 ``apply=False`` 只读探测结果，供紧随其后的
+    :func:`_reconcile_before_verify` 复用，避免 done 链上对 main 做两次同参数
+    只读对账（task-review-claim-mergeability 的「单源」计数器会把它判成挂载点扩张）。
 
     堵当前缺口：main 已持续推进（本仓库 main 已 297+ completed）时，任务分支基线与
     main 漂移。既有 :func:`_reconcile_before_verify`（挂载点 ① 的 apply=True 落地对账）
@@ -51,19 +80,23 @@ def _check_base_freshness(
     apply=True 对账聚焦「已阻断后落地解决现场」。
     """
     if project_root is None:
-        return
+        return None
     from orchd.gitops_ops import reconcile_with_main as _reconcile_with_main
 
     # 任务分支不存在（flat 降级 / 未建独立分支）→ 无对账对象，放行
     # （reconcile_with_main 内部对 no_branch 返回 checked=False，先快速跳过省开销）
     probe = _probe_task_branch(str(project_root), task_id)
     if not probe:
-        return
+        return None
     try:
         rec = _reconcile_with_main(project_root=project_root, task_id=task_id, apply=False)
     except Exception as exc:  # reconcile 本不抛，防御性收纳
         degraded_guards.append({
             "guard": "base_freshness",
+            "code": ErrorCode.E030.name,
+            "severity": "warning",
+            "status": "not_applicable",
+            "reason": str(exc)[:300],
             "task_id": task_id,
             "error": str(exc),
             "hint": (
@@ -71,10 +104,29 @@ def _check_base_freshness(
                 "如反复出现请检查仓库 git 状态"
             ),
         })
-        return
+        return None
     # 未探测(checked=False)或未冲突(clean=True) → 放行
     if not rec.get("checked") or rec.get("clean", True):
-        return
+        return rec
+    # 生成面冲突（census 基线 / deps 快照等）：merge 点按合并后树无条件重算，
+    # 任务分支无需手动解决——降级为 degraded_guard 放行（AC2）。
+    conflict_files = [str(item) for item in (rec.get("files") or [])]
+    if _surface_only_conflict(conflict_files, project_root):
+        degraded_guards.append({
+            "guard": "base_freshness",
+            "code": ErrorCode.E030.name,
+            "severity": "warning",
+            "status": "not_applicable",
+            "reason": "冲突仅落在引擎物化面（生成物），merge 点按合并后树自动重算",
+            "task_id": task_id,
+            "files": conflict_files,
+            "hint": (
+                "冲突仅落在引擎物化面（生成物）：merge 点按合并后树自动重算，"
+                "无需在任务分支手动解决；done 继续"
+            ),
+        })
+        return rec
+
     # 真正冲突：main 推进且与本任务文件同路径冲突 → 阻断 early
     from orchd.line_ctx import resolve_task_branch_for
 
@@ -116,6 +168,7 @@ def _reconcile_before_verify(
     project_root: Path | None,
     task_id: str,
     degraded_guards: list[dict[str, Any]],
+    probe: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """done 前置对账（task-done-reconcile-main 挂载点 ①）。
 
@@ -136,6 +189,20 @@ def _reconcile_before_verify(
     try:
         from orchd.gitops_ops import reconcile_with_main
 
+        # 先只读探测：生成面冲突不落地合并现场（落地只会让实现者陷入无意义解冲突）。
+        # 调用方已跑过基线新鲜度闸口时传入同一份 probe，避免重复对账。
+        if probe is None:
+            probe = reconcile_with_main(project_root, task_id, apply=False)
+        probe_files = [str(item) for item in (probe.get("files") or [])]
+        if probe.get("reason") == "conflict" and _surface_only_conflict(
+            probe_files, project_root
+        ):
+            return {
+                "checked": True,
+                "clean": True,
+                "surface_only": True,
+                "files": probe_files,
+            }
         rec = reconcile_with_main(project_root, task_id, apply=True)
     except Exception as exc:
         degraded_guards.append({

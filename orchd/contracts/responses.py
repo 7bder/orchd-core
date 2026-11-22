@@ -67,6 +67,15 @@ FINGERPRINT_KEY = "fingerprint"
 # 合并审计 envelope
 MERGE_AUDIT_KEY = "merge_audit"
 
+# 阻塞等待 envelope（status --wait 的 wait 子对象）
+WAIT_KEY = "wait"
+CHANGED_KEY = "changed"
+TIMED_OUT_KEY = "timed_out"
+WAITED_S_KEY = "waited_s"
+FROM_STATUS_KEY = "from_status"
+TO_STATUS_KEY = "to_status"
+TRIGGER_KEY = "trigger"
+
 # 全量键集（覆盖上方全部 *_KEY 常量；新增键须同步登记）
 RESPONSE_KEYS = frozenset({
     TASK_ID_KEY,
@@ -104,4 +113,11 @@ RESPONSE_KEYS = frozenset({
     SESSION_ID_KEY,
     FINGERPRINT_KEY,
     MERGE_AUDIT_KEY,
+    WAIT_KEY,
+    CHANGED_KEY,
+    TIMED_OUT_KEY,
+    WAITED_S_KEY,
+    FROM_STATUS_KEY,
+    TO_STATUS_KEY,
+    TRIGGER_KEY,
 })

@@ -36,10 +36,15 @@ def _write_regression_evidence(
     """
     from datetime import datetime, timezone
 
+    from orchd import facts as facts_mod
     from orchd.ledger import _write_text_atomic
 
     payload = {
         "last_pass_commit": last_pass_commit,
+        # task-facts-single-source（设计 §5.1 ㊺）：回归证据绑定**代码树 digest** 而非
+        # 裸 commit sha ——纯元数据提交（.orchd/ / changelog.d/ / docs/_generated/）不再
+        # 使证据失效；判据由 orchd/facts.py 统一给出（此处只落输入）。
+        "code_digest": facts_mod.code_digest(project_root),
         "passed_at": passed_at or datetime.now(timezone.utc).isoformat(
             timespec="seconds"),
         "command": command,
@@ -315,14 +320,11 @@ def _cmd_ci_record(args) -> tuple[dict, int]:
             "hint": "CI 仍在跑：等该 HEAD 的 run 结束后重跑 ci-record（不落半截字段）",
         }, 1
     path = orchd_dir / FULL_REGRESSION_FILE
-    data: dict[str, Any] = {}
-    if path.exists():
-        try:
-            loaded = _json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except (OSError, ValueError):
-            data = {}
+    # task-facts-single-source：回归证据已降级为 L0 事实层**输入**，读取统一走
+    # orchd.facts.read_input（本命令只做「读-改-写 + 原子替换」，不另立读取口径）。
+    from orchd import facts as facts_mod
+
+    data: dict[str, Any] = facts_mod.read_input(orchd_dir, "regression") or {}
     recorded_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     data.update({
         "ci_head_sha": sha,

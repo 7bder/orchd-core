@@ -11,7 +11,17 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from orchd.ledger import generate_event_id, resolve_session_identity
+from orchd.ledger import (
+    generate_event_id,
+    resolve_identity_context,
+    resolve_session_identity,
+)
+
+# 携带复合身份 provenance 的事件类型（design §3.2：CLAIMED / DONE / REVIEW_*；
+# RETRACT / AMEND / FORCE_STATUS 不加，旧读者面保持最小）。
+_IDENTITY_EVENT_TYPES = frozenset({
+    "CLAIMED", "DONE", "REVIEW_READY", "REVIEW_CLAIMED", "REVIEW_SUBMITTED",
+})
 
 
 # 进程内严格单调保证的状态（L-2）：同进程连续生成的时间戳严格递增，
@@ -80,5 +90,16 @@ def make_event(
         "type": etype,
         "session_id": session_identity["session_id"],
     }
-    ev.update(extra)
+    if session_identity["session_id"] and etype in _IDENTITY_EVENT_TYPES:
+        # 复合身份 provenance（task-identity-composite-derive，design §3.2）：
+        # 三键均为可选；无会话身份时不写入，旧事件形态零变化。
+        context = resolve_identity_context()
+        ev.setdefault("identity_source", context["identity_source"])
+        ev.setdefault("identity_scope", context["identity_scope"])
+        ev.setdefault("legacy_token_fingerprint", context["legacy_token_fingerprint"])
+    # ``extra`` 中值为 None 的键视为“未提供”：事件 schema 对可选字段做
+    # 「存在且类型不符即拒」校验（``contracts.event_schema.field_problem``），
+    # 显式 None 会被判 E003。调用方普遍以 ``verdict=verdict``（默认 None）转发，
+    # 这里统一丢弃，避免把“没有结论”写成 ``verdict: null``。
+    ev.update({key: value for key, value in extra.items() if value is not None})
     return ev

@@ -1,4 +1,10 @@
-"""review 提交声明门禁段（_review_submit_decl_gate）。"""
+"""review 提交声明门禁段（_review_submit_decl_gate）。
+
+task-declare-derive（L2）：门禁**判据不变**（仍以 ``diagnose_missing_branch_files``
+的 not_committed / gitignored / path_not_found 分类为准，E010 语义冻结），只把
+「逐个文件 + hint」升级为由真实 diff 派生的**一条** amend 修复命令，并把
+「声明了但未改」的冗余声明作为 advisory 一并披露（AC1）。
+"""
 
 from __future__ import annotations
 
@@ -11,6 +17,32 @@ from orchd.contracts.task_schema import (
 )
 from orchd.errors import ErrorCode
 from orchd.errors import OrchdError
+
+
+def _declare_advisory(project_root: Path, task_def: dict[str, Any], task_id: str) -> dict:
+    """派生计划（best-effort）：单一修复命令 + 冗余声明；失败返回空 dict。
+
+    E010 判据不依赖本结果——它只让「改哪里、怎么改」一次给全，派生失败时保持
+    既有 hint 形态（不阻断、不放宽）。
+    """
+    try:
+        from orchd import declare as _declare
+        from orchd.line_ctx import resolve_task_branch_for, resolve_trunk_for
+
+        plan = _declare.derive_plan(
+            task_def,
+            project_root,
+            base=resolve_trunk_for(project_root),
+            head=resolve_task_branch_for(project_root, task_id),
+        )
+    except Exception:  # noqa: BLE001 - 派生是增益，不得改变既有 E010 判定
+        return {}
+    return {
+        "plan": plan.as_dict(),
+        "fix_command": _declare.fix_command(plan),
+        "stale_declared_files": list(plan.stale),
+        "rejected_declared_files": sorted(gap.path for gap in plan.rejected),
+    }
 
 
 def _review_submit_decl_gate(
@@ -45,17 +77,21 @@ def _review_submit_decl_gate(
                 )
             ]
             if missing:
+                # AC1：缺口 → 一条可直接执行的 amend 命令（判据与错误码不变）。
+                advisory = _declare_advisory(project_root, task_def, task_id)
+                detail: dict[str, Any] = {
+                    "task_id": task_id,
+                    "missing_declared_files": missing,
+                    "hint": (
+                        "请回任务分支确认这些文件已提交；若无需修改，"
+                        "请从 files_to_edit 移除或补充说明"
+                    ),
+                }
+                detail.update(advisory)
                 raise OrchdError(
                     ErrorCode.E010,
                     "file_conflict: 声明文件未进入任务分支 diff，拒绝 merge",
-                    [{
-                        "task_id": task_id,
-                        "missing_declared_files": missing,
-                        "hint": (
-                            "请回任务分支确认这些文件已提交；若无需修改，"
-                            "请从 files_to_edit 移除或补充说明"
-                        ),
-                    }],
+                    [detail],
                 )
         except OrchdError:
             raise

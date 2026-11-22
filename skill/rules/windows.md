@@ -44,6 +44,17 @@ PowerShell 5.1 把内容经管道喂给原生进程时，默认以 **UTF-16LE（
 - 或先显式设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`（必要时连同 `[Console]::OutputEncoding`）再管道；
 - 或直接用 Git Bash（`bash -lc`）执行同一命令（见上节「Windows shell 命令执行规则」）。
 
+## PowerShell 重定向 / heredoc / 嵌套限制（硬性禁令，task-exec-capability-preflight）
+
+> doctor 能力矩阵的 `pwsh` 项报 degraded（仅有 Windows PowerShell 5.1，mode=windows-powershell）或 missing 时，本节禁令逐条适用；能力矩阵输出与修复命令见 `orchd doctor`。
+
+PowerShell（5.1 与 7.x 皆然）不是 POSIX shell，以下构式**禁止**在 PowerShell 中执行（协议文本按 POSIX 书写，见首节硬性规定）：
+
+- **禁止 heredoc**：PowerShell 没有 `<<EOF` / `<<<` heredoc 语义；`@'...'@` / `@"..."@` here-string 是另一种语法（变量展开规则不同、终止符必须在行首、不参与管道传参形态转换），**不得**当作 heredoc 替代物喂给原生进程——需要多行 stdin 时改用临时文件 + `Get-Content |` 或直接走 Git Bash。
+- **禁止 `>` / `>>` 落盘结构化文本**：PowerShell 的重定向经对象层写出（5.1 默认 UTF-16LE+BOM、中文先按 GBK 解码再损坏，见下节），除非显式 `Out-File -Encoding utf8`（5.1 的 utf8 仍带 BOM）——一律改走字节级捕获器或 Git Bash 重定向。
+- **禁止嵌套引号直译**：POSIX 单引号字面量语义在 PowerShell 中不存在（单引号字符串同样禁插值，但转义规则不同；双引号字符串会展开 `$var` / `` `esc `` 反引号转义）；POSIX 命令含嵌套引号时禁止逐字符直译到 PowerShell，改走 Git Bash 或改用 `--%` stop-parsing 形态。
+- **修复替代**：hook shell 缺失时设 `ORCHD_HOOK_SHELL` 指向可用 sh（PowerShell 形态 `$env:ORCHD_HOOK_SHELL="C:\Program Files\Git\usr\bin\sh.exe"`）；手工多行脚本一律落临时文件后以零根入口 / Git Bash 执行。
+
 ## PowerShell 落盘与分流（JSON 消费）
 
 引擎 stdout 本身是严格可解析 JSON（`orchd/cli/skeleton.py::_output` 已净化不安全字符），解析失败一律先查**调用侧**两处手法，勿报引擎缺陷：

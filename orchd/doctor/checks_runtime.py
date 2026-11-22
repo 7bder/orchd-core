@@ -339,22 +339,12 @@ def _check_lessons_runtime(project_root: Path) -> list[dict[str, str]]:
 # 「checkpoint 长期未更新」（写路径异常 / 长时间只读）这一真异常。
 _CHECKPOINT_LAG_FAIL_THRESHOLD = 1000
 
-# 账本事件必填字段与期望类型（DR-14）：与引擎写路径 make_event 的产出对齐。
-_EVENT_REQUIRED_FIELDS: tuple[tuple[str, type], ...] = (
-    ("event_id", str),
-    ("type", str),
-    ("timestamp", str),
-)
-# 可选字段：存在时必须是声明类型（防止 hand-written / 旧版本事件字段类型漂移）。
-_EVENT_OPTIONAL_FIELDS: tuple[tuple[str, type], ...] = (
-    ("task_id", str),
-    ("agent_id", str),
-    ("verdict", str),
-    ("review_type", str),
-    # v4（2026-09-15 停服升级）：REVIEW_CLAIMED / REVIEW_SUBMITTED 的自审标注
-    ("is_self_review", bool),
-    # task-review-rework-scope：REVIEW_SUBMITTED 打回范围（spec/code 缺省不写）
-    ("rework_scope", str),
+# 账本事件必填字段与期望类型（DR-14）：类型表已收敛到
+# ``orchd/contracts/event_schema.py``（D2 单一真源），本模块只做别名引用。
+from orchd.contracts.event_schema import (
+    OPTIONAL_FIELDS as _EVENT_OPTIONAL_FIELDS,
+    REQUIRED_FIELDS as _EVENT_REQUIRED_FIELDS,
+    field_problem as _event_field_problem,
 )
 
 
@@ -689,22 +679,9 @@ def _check_checkpoint_consistency_sqlite(
 def _event_schema_problem(ev: dict[str, Any]) -> str | None:
     """单事件字段级校验（DR-14；file / sqlite 双分支共用，判据逐字一致）。
 
-    只判字段（必填 ``event_id`` / ``type`` / ``timestamp`` 齐备且类型正确，
-    可选字段存在时类型正确）；**不校验事件类型取值**（未知类型保守放行，
-    避免阻塞未来事件扩展）。JSON 解析与非对象判据保留在 file 分支
-    （sqlite 行由事务保证完整，``read_events`` 只产出已解析 dict）。
-
-    Returns:
-        问题描述；无问题返回 None。
+    判据委托 ``contracts.event_schema.field_problem``，本模块不再保留类型表副本。
     """
-    for field, ftype in _EVENT_REQUIRED_FIELDS:
-        val = ev.get(field)
-        if not isinstance(val, ftype) or not str(val).strip():
-            return f"缺少/类型错误必填字段 {field}={val!r}"
-    for field, ftype in _EVENT_OPTIONAL_FIELDS:
-        if field in ev and not isinstance(ev[field], ftype):
-            return f"可选字段 {field} 类型错误（{ev[field]!r}）"
-    return None
+    return _event_field_problem(ev)
 
 
 def _check_event_schema(project_root: Path) -> list[dict[str, str]]:

@@ -22,6 +22,7 @@ from typing import Any
 from orchd.contracts.events import (
     EVENT_CLAIMED,
     EVENT_FORCE_STATUS,
+    EVENT_FORCE_STATUS_CORRECTION,
     EVENT_RETRACT,
     EVENT_REVIEW_CLAIMED,
     STATUS_PENDING,
@@ -63,7 +64,13 @@ from orchd.contracts.responses import (
 # ``_inbound_retract_verdict``）——入站只认本地可验证的时间事实（目标认领已
 # 超时），不认入站署名与 admin（口径单一真源见
 # ``docs/system-design-online.md`` §3.6）。
-_INBOUND_LOCAL_ONLY_TYPES = frozenset({EVENT_FORCE_STATUS})
+# task-control-plane-compensate：FORCE_STATUS_CORRECTION 与 FORCE_STATUS 同属
+# 本地力控事务（纠正的是本机一次力控），跨机复制同样把一端的人工善后强加给
+# 另一端，故一并整类拒收。
+_INBOUND_LOCAL_ONLY_TYPES = frozenset({
+    EVENT_FORCE_STATUS,
+    EVENT_FORCE_STATUS_CORRECTION,
+})
 
 
 # 入站拒收的判定基准二分（task-sync-push-kept-events 返工轮）：

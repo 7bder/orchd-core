@@ -9,7 +9,11 @@
 """
 from __future__ import annotations
 
+import json
 import warnings
+
+from datetime import datetime, timezone
+from pathlib import Path
 
 from orchd.contracts.events import (
     STATUS_CLAIMED,
@@ -18,8 +22,10 @@ from orchd.contracts.events import (
     STATUS_PENDING,
     TASK_STATUSES,
     EVENT_CLAIMED,
+    EVENT_DECLARATION_REWORK,
     EVENT_DONE,
     EVENT_FORCE_STATUS,
+    EVENT_FORCE_STATUS_CORRECTION,
     EVENT_RETRACT,
     EVENT_REVIEW_CLAIMED,
     EVENT_REVIEW_READY,
@@ -31,6 +37,201 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from orchd.storage import StorageBackend
+
+# ---------------------------------------------------------------------------
+# 审查冻结派生标记（task-control-plane-compensate）
+# ---------------------------------------------------------------------------
+# 「审查中冻结实现者提交」的判据从 hook 的原始账本 grep 迁出，改为单一派生视图：
+# 写入侧在每次 append 成功后物化 ``<store_dir>/review-freeze.json``，hook 只读该
+# 文件（shell ``grep -F`` 一次即可），review 提交前置段（precheck）复用同一判据。
+#
+# 判据与历史 hook 语义对齐：任务**最后一条**未撤回的「审查/状态类」事件是
+# ``REVIEW_CLAIMED`` → 冻结（实现者不得提交，保护审查基线）。RETRACT 事件本身
+# 不参与排序——它通过「被撤回事件被跳过」改变最后一条的位置。
+REVIEW_FREEZE_FILENAME = "review-freeze.json"
+REVIEW_FREEZE_SCHEMA_VERSION = 1
+
+#: 参与「最后一条事件」排序的事件类型（与历史 hook grep 的类型面一致，另加
+#: CLAIMED / DONE / FORCE_STATUS 以确保任何状态推进都会解除旧冻结）。
+_REVIEW_FREEZE_EVENT_TYPES = frozenset({
+    EVENT_CLAIMED,
+    EVENT_DECLARATION_REWORK,
+    EVENT_DONE,
+    EVENT_REVIEW_READY,
+    EVENT_REVIEW_CLAIMED,
+    EVENT_REVIEW_SUBMITTED,
+    EVENT_FORCE_STATUS,
+    EVENT_FORCE_STATUS_CORRECTION,
+})
+
+
+def review_freeze_path(store_dir: Path) -> Path:
+    """派生标记文件路径（与账本同根；flat / container 布局一致）。"""
+    return Path(store_dir) / REVIEW_FREEZE_FILENAME
+
+
+def _read_review_freeze_file(store_dir: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(review_freeze_path(store_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_review_freeze_file(store_dir: Path, payload: dict[str, Any]) -> None:
+    """原子写（统一 ``_write_text_atomic`` 入口）；失败向上抛由调用方降级。"""
+    from orchd.ledger import _write_text_atomic
+
+    path = review_freeze_path(store_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_text_atomic(
+        path, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def build_review_freeze(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """由事件流派生冻结表（``{task_id: {phase/owner/session/claimed_at/event_id}}``）。
+
+    全量口径（marker 缺失 / ledger_line 漂移 / 发生 RETRACT 时使用）；与
+    :func:`_apply_review_freeze_event` 的增量口径等价。
+    """
+    retracted = {
+        str(ev.get("target_event_id"))
+        for ev in events
+        if isinstance(ev, dict)
+        and ev.get("type") == EVENT_RETRACT
+        and ev.get("target_event_id")
+    }
+    last_relevant: dict[str, dict[str, Any]] = {}
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        eid = ev.get("event_id")
+        if eid and str(eid) in retracted:
+            continue
+        tid = ev.get("task_id")
+        if not tid or ev.get("type") not in _REVIEW_FREEZE_EVENT_TYPES:
+            continue
+        last_relevant[str(tid)] = ev
+    frozen: dict[str, dict[str, Any]] = {}
+    for tid, ev in last_relevant.items():
+        if ev.get("type") == EVENT_REVIEW_CLAIMED:
+            frozen[tid] = _freeze_entry(ev)
+    return frozen
+
+
+def _freeze_entry(event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "phase": event.get("review_type") or "spec",
+        "owner": event.get("agent_id"),
+        "session": event.get("session_id"),
+        "claimed_at": event.get("timestamp"),
+        "event_id": event.get("event_id"),
+    }
+
+
+def _apply_review_freeze_event(
+    frozen: dict[str, dict[str, Any]], event: dict[str, Any]
+) -> None:
+    """增量更新（就地）：RETRACT 由调用方降级为全量重算，不走本函数。"""
+    tid = event.get("task_id")
+    if not tid:
+        return
+    tid = str(tid)
+    etype = event.get("type")
+    if etype == EVENT_REVIEW_CLAIMED:
+        frozen[tid] = _freeze_entry(event)
+    elif etype in _REVIEW_FREEZE_EVENT_TYPES:
+        frozen.pop(tid, None)
+
+
+def materialize_review_freeze(
+    store: Any, event: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """物化 review-frozen 派生标记（写路径调用；best-effort，失败返回 None）。
+
+    - 标记与账本行数连续（``ledger_line == total - 1``）且本次不是 RETRACT →
+      在既有冻结表上做增量更新；
+    - 其余（首次 / 压实 / 并发外写 / RETRACT）→ 从事件流全量重算。
+    """
+    try:
+        # L7：保持调用点解析（补丁点仍为 orchd.ledger.resolve_store_dir）。
+        from orchd.ledger import resolve_store_dir
+
+        store_dir = resolve_store_dir(Path(store.orchd_dir))
+        total = int(store._current_line_count())
+        marker = _read_review_freeze_file(store_dir)
+        frozen: dict[str, dict[str, Any]]
+        if (
+            isinstance(marker, dict)
+            and marker.get("ledger_line") == total - 1
+            and event is not None
+            and event.get("type") != EVENT_RETRACT
+        ):
+            raw = marker.get("frozen")
+            frozen = dict(raw) if isinstance(raw, dict) else {}
+            _apply_review_freeze_event(frozen, event)
+        else:
+            frozen = build_review_freeze(store._read_ledger_lines(from_line=1))
+        payload = {
+            "schema_version": REVIEW_FREEZE_SCHEMA_VERSION,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "ledger_line": total,
+            "frozen_task_ids": sorted(frozen),
+            "frozen": frozen,
+        }
+        _write_review_freeze_file(store_dir, payload)
+        return payload
+    except Exception:
+        # 派生标记是加速视图：任何 IO / 解析失败都不能反向影响已成功的账本写入；
+        # hook 侧保留原始账本回退（见 precommit_template）。
+        return None
+
+
+def review_freeze_snapshot(store: Any) -> dict[str, dict[str, Any]]:
+    """读侧统一入口（precheck / 诊断复用）：返回冻结表。
+
+    标记文件缺失或不可解析时从事件流重算（与写侧同口径），不返回半成品。
+    """
+    try:
+        # L7：保持调用点解析（补丁点仍为 orchd.ledger.resolve_store_dir）。
+        from orchd.ledger import resolve_store_dir
+
+        marker = _read_review_freeze_file(resolve_store_dir(Path(store.orchd_dir)))
+    except Exception:
+        marker = None
+    if isinstance(marker, dict) and isinstance(marker.get("frozen"), dict):
+        return dict(marker["frozen"])
+    try:
+        return build_review_freeze(store._read_ledger_lines(from_line=1))
+    except Exception:
+        return {}
+
+
+def latest_force_status_event(store: Any, task_id: str) -> dict[str, Any] | None:
+    """任务最近一条未撤回的 FORCE_STATUS 事件（派生读；控制面事务视图）。"""
+    try:
+        events = store._read_ledger_lines(from_line=1)
+    except Exception:
+        return None
+    retracted = {
+        str(ev.get("target_event_id"))
+        for ev in events
+        if isinstance(ev, dict)
+        and ev.get("type") == EVENT_RETRACT
+        and ev.get("target_event_id")
+    }
+    latest: dict[str, Any] | None = None
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("task_id") != task_id:
+            continue
+        if ev.get("type") != EVENT_FORCE_STATUS:
+            continue
+        eid = ev.get("event_id")
+        if eid and str(eid) in retracted:
+            continue
+        latest = ev
+    return latest
+
 
 class _StoreApplyMixin:
 
@@ -256,6 +457,19 @@ class _StoreApplyMixin:
                     UserWarning, stacklevel=2,
                 )
 
+        elif etype == EVENT_DECLARATION_REWORK:
+            # task-rework-transaction：审查驳回后的原子返工。状态由转移表回退
+            # 到 pending；清空上一轮审查/认领字段（review_freeze 由
+            # _REVIEW_FREEZE_EVENT_TYPES 同源解除），但**不重置 attempt_count**
+            # ——返工次数必须连续可审计。
+            ts.claimed_by = None
+            ts.claimed_session = None
+            ts.review_phase = None
+            ts.review_claimed_by = None
+            ts.review_claimed_session = None
+            ts.review_claimed_at = None
+            ts.review_self_review = False
+
         elif etype == EVENT_FORCE_STATUS:
             # 强制状态覆盖：根据 target_status 重置关联字段，
             # 确保派生状态与被强制设置的状态保持一致
@@ -310,6 +524,37 @@ class _StoreApplyMixin:
                 # v4：人工强制完成无审查事件来源，自审标记一并清零（避免残留
                 # 上一轮的 True 被误读为「本次完成系自审通过」）
                 ts.review_self_review = False
+
+        elif etype == EVENT_FORCE_STATUS_CORRECTION:
+            # task-control-plane-compensate：力控纠正——把状态（及可还原的派生字段）
+            # 回到被纠正 FORCE_STATUS 之前。FORCE_STATUS 事件本身保留（不可被
+            # RETRACT 删除），纠正只追加一条新事件，审计链完整可追溯。
+            # 判据仍是 TASK_STATUSES（六态词表）；无法还原时记 warning 且不改派生态
+            # （与未知 FORCE_STATUS target 同纪律）。
+            restored = event.get("restored_state")
+            snapshot: TaskState | None = None
+            if isinstance(restored, dict) and restored.get("status") in TASK_STATUSES:
+                snapshot = TaskState.from_dict(restored)
+            elif event.get("previous_status") in TASK_STATUSES:
+                snapshot = TaskState.from_dict({"status": event["previous_status"]})
+            if snapshot is None:
+                warnings.warn(
+                    f"unrestorable FORCE_STATUS_CORRECTION for task "
+                    f"{event.get('task_id', '?')} "
+                    f"(event {event.get('event_id', '?')}), status unchanged",
+                    UserWarning, stacklevel=2,
+                )
+            else:
+                ts.status = snapshot.status
+                ts.claimed_by = snapshot.claimed_by
+                ts.claimed_session = snapshot.claimed_session
+                ts.attempt_count = snapshot.attempt_count
+                ts.review_phase = snapshot.review_phase
+                ts.review_claimed_by = snapshot.review_claimed_by
+                ts.review_claimed_session = snapshot.review_claimed_session
+                ts.review_claimed_at = snapshot.review_claimed_at
+                ts.review_self_review = snapshot.review_self_review
+                ts.merge_warning = snapshot.merge_warning
 
         # W2-③：集中状态赋值（转移表推导；None = 无状态变更）。
         # FORCE_STATUS 分支已自行设置 ts.status（目标推导对其返回 None）。

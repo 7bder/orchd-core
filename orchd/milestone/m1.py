@@ -29,7 +29,8 @@ def _m1_a1_active_clear(ctx: MilestoneContext) -> tuple[bool, str, str]:
     if bad:
         return False, f"仍有活跃任务：{bad}", (
             "先清审查积压（in_review）与在握认领（claimed），再领实现（见 rules/session.md"
-            "「工作优先级」）；活跃项清零才具备冻结资格"
+            "「工作优先级」；同 source 多卡包有可领下一张时按包内豁免先行实现）；"
+            "活跃项清零才具备冻结资格"
         )
     return True, "活跃任务为空（in_review / claimed / done 均为 0）", ""
 

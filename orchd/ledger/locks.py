@@ -5,7 +5,8 @@
 可重入获取、引用计数释放、孤儿回收与显式清理。
 
 依赖方向：顶层只依赖标准库、``orchd.lockfile``（``ExclusiveFileLock`` / ``read_locked_text``）、
-``orchd.errors`` 与 ``orchd.constants``（环境变量名真源，零 orchd 内部依赖的叶子）；
+``orchd.errors`` 与 ``orchd.policy``（阈值真源，叶子域：只依赖 orchd.constants 与标准库，
+不反向导入 ledger）；
 对 ``_flock_op``（lockfile 的低层 flock 原语）与 ``resolve_store_dir``
 （paths 域）的引用一律用**函数级惰性导入** ``from orchd.ledger import ...``：① 避免与聚合入口
 ``orchd/ledger/__init__.py`` 形成加载期循环；② 保持「调用点解析」语义——既有探针
@@ -24,9 +25,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from orchd.constants import ORCHD_INTAKE_LOCK_WAIT_SECS_ENV
+from orchd.constants import ORCHD_INTAKE_LOCK_WAIT_SECS_ENV  # noqa: F401  (env 名契约面)
 from orchd.errors import ErrorCode, OrchdError
-from orchd.lockfile import ExclusiveFileLock, read_locked_text
+from orchd.lockfile import E012_PROPAGATED_FIELDS, ExclusiveFileLock, read_locked_text
+from orchd.policy import value as policy_value
 
 
 # ------------------------------------------------------------------
@@ -49,10 +51,17 @@ from orchd.lockfile import ExclusiveFileLock, read_locked_text
 
 _INTAKE_LOCK_FILENAME = ".intake.lock"
 # 准入写最长持有锁的超时（秒）。超过视为僵死锁，watchdog 可巡检/告警（task-admission-lock-engine）。
-_INTAKE_LOCK_TIMEOUT = 120
+# 真源 = ``orchd/policy`` 注册表（task-policy-limits-wire）；本域只保留同名绑定。
+_INTAKE_LOCK_TIMEOUT = policy_value("intake.lock_timeout_s")
 # 准入写获取锁的阻塞等待上限（秒）。超过即抛 E012 并给出明确处置指引，不无限等待。
-# 可用环境变量 ORCHD_INTAKE_LOCK_WAIT_SECS 覆盖（task-admission-lock-engine：A 项）。
-_INTAKE_LOCK_WAIT_SECS = 60
+# 可用环境变量 ORCHD_INTAKE_LOCK_WAIT_SECS 覆盖（task-admission-lock-engine：A 项；
+# 覆盖语义由 ``policy.get`` 统一承担）。
+_INTAKE_LOCK_WAIT_SECS = policy_value("intake.lock_wait_s")
+
+#: 幂等命令在 E012 后的自动重试次数（D10-2：**只重试一次**，不无限重试）。
+_AUTO_RETRY_ATTEMPTS = 1
+#: 自动重试前等待的封顶（秒）：退避值取 policy，但不让命令卡满整个等待窗口。
+_AUTO_RETRY_WAIT_CAP_S = 10.0
 
 # 进程内准入锁注册表（task-admission-lock-engine 修复）：按规范锁路径持有
 # (ExclusiveFileLock, refcount)，实现同一进程内嵌套获取的可重入，避免
@@ -66,20 +75,11 @@ _intake_lock_registry_guard = threading.Lock()
 
 
 def _intake_lock_wait_secs() -> float:
-    """准入写获取锁的阻塞等待上限（秒）。
+    """准入写获取锁的阻塞等待上限（秒）：取 ``policy.value("intake.lock_wait_s")``。
 
-    默认 :data:`_INTAKE_LOCK_WAIT_SECS`（60s）；环境变量
-    ``ORCHD_INTAKE_LOCK_WAIT_SECS`` 可覆盖（须为正数）。
+    默认 60s；``ORCHD_INTAKE_LOCK_WAIT_SECS`` 覆盖由 policy 统一承担。
     """
-    env = os.environ.get(ORCHD_INTAKE_LOCK_WAIT_SECS_ENV)
-    if env:
-        try:
-            v = float(env)
-            if v > 0:
-                return v
-        except (TypeError, ValueError):
-            pass
-    return float(_INTAKE_LOCK_WAIT_SECS)
+    return policy_value("intake.lock_wait_s")
 
 
 def intake_lock_path(orchd_dir: Path) -> Path:
@@ -196,7 +196,8 @@ def intake_lock_check(
             except (OSError, IOError):
                 content = None
         if content is None:
-            return {"locked": True, "reason": "no_marker"}
+            return {"locked": True, "reason": "no_marker",
+                    "wait_queue_len": probe.get("wait_queue_len", 0)}
         try:
             data = json.loads(content)
             ts = float(data.get("timestamp", 0))
@@ -205,9 +206,11 @@ def intake_lock_check(
                 "agent_id": data.get("agent_id") or "unknown",
                 "timestamp": data.get("timestamp", str(ts)),
                 "age_s": round(time.time() - ts, 1),
+                "wait_queue_len": probe.get("wait_queue_len", 0),
             }
         except (OSError, IOError, json.JSONDecodeError, ValueError, TypeError):
-            return {"locked": True, "reason": "no_marker"}
+            return {"locked": True, "reason": "no_marker",
+                    "wait_queue_len": probe.get("wait_queue_len", 0)}
     # 未被持有（probe 已确认无 live flock）：清理陈旧标记必须是**原子序**（L-7），
     # 见 _reclaim_stale_lock_atomically：拿不到 flock 即让位（返回 locked=True/held），
     # 绝不删除他人刚获取的活锁；确认陈旧才持锁删除（Windows 走释放句柄后的 OS 保护回退）。
@@ -229,7 +232,7 @@ def intake_lock_check(
     return {"locked": False}
 
 
-def intake_lock_acquire(
+def _intake_lock_acquire_once(
     orchd_dir: Path, agent_id: str, timeout_s: float | None = None
 ) -> dict[str, Any]:
     """获取准入写锁（ExclusiveFileLock 原语 + 线程层 RLock，双层互斥）。
@@ -304,19 +307,26 @@ def intake_lock_acquire(
             lock.acquire(blocking=True, timeout_s=wait)
         except OrchdError as exc:
             # 注入 intake 语义，保留 E012；hint 明确化（task-admission-lock-engine：C 项）
+            # task-lock-fair-queue：传播底层公平队列的排队位次/持有者，便于定位阻塞点
+            details: dict[str, Any] = {
+                "path": str(canonical),
+                "timeout_s": wait,
+                "hint": (
+                    "另一 agent 正在执行准入写（intake / amend / roadmap-land / idea *）。"
+                    f"已阻塞等待 {round(wait)}s 仍未拿到锁。若长时间无进展，可能是其进程僵死"
+                    "（卡在子进程 / 等待交互）：请检查其进程，或等待其退出"
+                    "（flock 将在进程退出时由内核自动释放），不要无上限重试。"
+                ),
+            }
+            for d in (exc.details or []):
+                if isinstance(d, dict):
+                    for k in E012_PROPAGATED_FIELDS:
+                        if d.get(k) is not None:
+                            details[k] = d[k]
             raise OrchdError(
                 ErrorCode.E012,
                 "lock_timeout: failed to acquire .intake.lock (准入写被并发 agent 持有)",
-                [{
-                    "path": str(canonical),
-                    "timeout_s": wait,
-                    "hint": (
-                        "另一 agent 正在执行准入写（intake / amend / roadmap-land / idea *）。"
-                        f"已阻塞等待 {round(wait)}s 仍未拿到锁。若长时间无进展，可能是其进程僵死"
-                        "（卡在子进程 / 等待交互）：请检查其进程，或等待其退出"
-                        "（flock 将在进程退出时由内核自动释放），不要无上限重试。"
-                    ),
-                }],
+                [details],
             ) from exc
         entry["refcount"] = 1
     except OrchdError:
@@ -344,6 +354,87 @@ def intake_lock_acquire(
         pass
     return {"acquired": True, "agent_id": agent_id,
             "path": str(canonical), "_lock": lock}
+
+
+def _retry_after_secs() -> float:
+    """E012 退避提示（D10-2）：真源 = policy ``intake.lock_wait_s``。
+
+    旧缺陷：锁超时响应里只有 ``timeout_s``，调用方不知道「该等多久再试」
+    （全仓无 ``retry_after_s`` 字段），只能盲目重试或无上限挂住。
+    """
+    return policy_value("intake.lock_wait_s")
+
+
+def _with_retry_after(
+    exc: OrchdError, *, retry_after_s: float, auto_retried: bool
+) -> OrchdError:
+    """给 E012 的 details 补 ``retry_after_s``（保留原 code/message 与全部原字段）。"""
+    details: list[Any] = []
+    for item in exc.details or []:
+        copied = dict(item) if isinstance(item, dict) else item
+        if isinstance(copied, dict):
+            copied["retry_after_s"] = retry_after_s
+            copied["retry_policy"] = "intake.lock_wait_s"
+            if auto_retried:
+                copied["idempotent_retried"] = True
+        details.append(copied)
+    if not details:
+        details = [{
+            "retry_after_s": retry_after_s,
+            "retry_policy": "intake.lock_wait_s",
+            "idempotent_retried": auto_retried,
+        }]
+    message = getattr(exc, "message", None) or str(exc)
+    return OrchdError(exc.code, message, details)
+
+
+def intake_lock_acquire(
+    orchd_dir: Path, agent_id: str, timeout_s: float | None = None,
+    *,
+    idempotent: bool = False,
+) -> dict[str, Any]:
+    """获取准入写锁，E012 时给退避提示，幂等命令自动重试一次（D10-2）。
+
+    单次获取的完整语义（线程级 RLock + 跨进程 flock + 诊断标记）见
+    :func:`_intake_lock_acquire_once`，本函数只加两层失败语义：
+
+    - **可追**：E012（``lock_timeout``）的 details 一律补 ``retry_after_s``
+      （取自 policy ``intake.lock_wait_s``）与 ``retry_policy``，调用方据此
+      决定退避时长，不再「无上限重试」；
+    - **幂等才重试**：``idempotent=True`` 时**只自动重试一次**（旧缺陷是幂等
+      命令撞锁即失败）；非幂等命令不重试（重复执行可能产生第二份写，禁止）。
+
+    自动重试前的等待取 ``min(retry_after_s, _AUTO_RETRY_WAIT_CAP_S)``：
+    不让一次退避把命令卡满整个等待窗口（响应里的 ``retry_after_s`` 仍是 policy
+    原值，人按该值决策）。
+
+    Args:
+        orchd_dir: .orchd 目录。
+        agent_id: 当前 agent（仅写诊断标记）。
+        timeout_s: 单次阻塞等待上限（秒）；``None`` → policy 默认。
+        idempotent: 命令是否幂等（幂等才允许自动重试一次）。
+
+    Raises:
+        OrchdError: E012 等待超时（含 ``retry_after_s``）；重试后仍超时同样抛。
+    """
+    retry_after = _retry_after_secs()
+    attempts = 1 + _AUTO_RETRY_ATTEMPTS if idempotent else 1
+    last_error: OrchdError | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _intake_lock_acquire_once(orchd_dir, agent_id, timeout_s)
+        except OrchdError as exc:
+            if exc.code != ErrorCode.E012:
+                raise
+            last_error = exc
+            if attempt < attempts:
+                time.sleep(min(retry_after, _AUTO_RETRY_WAIT_CAP_S))
+                continue
+            raise _with_retry_after(
+                exc, retry_after_s=retry_after, auto_retried=attempt > 1,
+            ) from exc
+    assert last_error is not None  # 循环必有返回或异常，仅供类型收敛
+    raise last_error
 
 
 def _mark_intake_lock_released(

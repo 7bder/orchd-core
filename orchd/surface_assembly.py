@@ -34,6 +34,7 @@ from orchd.lockfile import ExclusiveFileLock
 __all__ = (
     "AssemblyPlan",
     "LOCK_REL",
+    "assert_not_task_branch",
     "assemble",
     "check_surfaces",
     "plan_surface",
@@ -183,19 +184,33 @@ def _guard_declarations(project_root: Path, specs: Iterable[surfaces.SurfaceSpec
         )
 
 
+def assert_not_task_branch(
+    project_root: Path | str, *, action: str = "surface assemble"
+) -> None:
+    """共享面写入入口的分支守卫（assemble 与 merge 点 materialize 同口径）。
+
+    两条装配路径（``surfaces assemble`` / merge 点 materialize）都只能在非任务分支
+    写快照；分支口径与提示统一在本函数，避免各写一份 ``task/`` 判定。
+    """
+    branch = get_current_branch(Path(project_root))
+    if branch is None:
+        return
+    if branch.startswith(TASK_BRANCH_PREFIX):
+        raise _error(
+            f"{action} 不得在任务分支执行（当前 {branch}）",
+            branch=branch,
+        )
+
+
 def _guard_repo_state(project_root: Path) -> None:
     """装配环境守卫：非任务分支、默认分支、干净工作区。
 
     非 git 仓库 / git 不可用时放行（宿主可能没有 git；纯文件汇总仍安全）。
     """
+    assert_not_task_branch(project_root)
     branch = get_current_branch(project_root)
     if branch is None:
         return
-    if branch.startswith(TASK_BRANCH_PREFIX):
-        raise _error(
-            f"surface assemble 不得在任务分支执行（当前 {branch}）",
-            branch=branch,
-        )
     default = get_default_branch(project_root)
     if default and branch != default:
         raise _error(

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,39 @@ from orchd.worktree.recycle import (
     _cleanup_stale_session_locks, _log_recycle, _recycle_actor,
     _rmtree_force, remove_task_wt,
 )
+
+
+def git_worktree_registry_dir(project_root: Path) -> Path | None:
+    """git worktree 登记目录（``<common_dir>/worktrees``）；非 git 仓返回 ``None``。
+
+    P0-19 取证单一真源（task-doctor-residue-safety AC5）：prune 的
+    ``no_git_registry_evidence`` 判据与 doctor 残留目录检测共用本探针——
+    「有登记证据才可能是 remove 不完整的残留；无证据 = 他人/无关目录」。
+    """
+    common_dir = _git_common_dir(project_root)
+    return (common_dir / "worktrees") if common_dir is not None else None
+
+
+def _escape_container_cwd(project_root: Path, task_wt_root: Path) -> dict[str, Any] | None:
+    """容器布局下主动切出任务目录（P7 AC3）：遍历/rmdir 不被调用方 cwd 锁阻断。
+
+    cwd 不在任务目录内时返回 None（零副作用）；切出成功返回 from/to 供调用方
+    在收尾时恢复到原目录（原目录仍存在时）。
+    """
+    try:
+        current = Path.cwd().resolve()
+        root_s = os.path.normcase(str(task_wt_root.resolve()))
+        cur_s = os.path.normcase(str(current))
+    except OSError:
+        return None
+    if not (cur_s == root_s or cur_s.startswith(root_s + os.sep)):
+        return None
+    target = project_root if project_root.is_dir() else task_wt_root
+    try:
+        os.chdir(str(target))
+    except OSError:
+        return None
+    return {"from": str(current), "to": str(target)}
 
 
 def _cleanup_container_root_junk(task_wt_root: Path) -> list[str]:
@@ -105,6 +139,7 @@ def prune_orphans(
     if layout.get("layout") != "container":
         return {"pruned": [], "orphans_found": 0, "skipped": "flat_layout"}
     task_wt_root = Path(layout["task_wt_root"])
+    cwd_escape = _escape_container_cwd(project_root, task_wt_root)
 
     try:
         from orchd.errors import OrchdError
@@ -181,8 +216,7 @@ def prune_orphans(
 
         # P0-19：扫描文件系统残留 task-* 目录（git 不登记但目录仍存在）。
         # 不依赖 _has_linked_worktrees——Windows 下 git worktree remove 成功但目录残留。
-        common_dir = _git_common_dir(project_root)
-        registry = (common_dir / "worktrees") if common_dir is not None else None
+        registry = git_worktree_registry_dir(project_root)
         if task_wt_root.exists():
             for entry in sorted(task_wt_root.iterdir()):
                 if (not entry.is_dir()
@@ -246,6 +280,11 @@ def prune_orphans(
             store.release_lock()
         except Exception:
             pass
+        if cwd_escape and Path(cwd_escape["from"]).is_dir():
+            try:
+                os.chdir(str(cwd_escape["from"]))
+            except OSError:
+                pass
 
     # task-workspace-docs-isolation：容器级卫生清理（best-effort）——
     # ① worktree 已不存在的会话锁残留；② 容器根可再生杂项；③ 系统 temp 中
@@ -265,6 +304,8 @@ def prune_orphans(
         pass
 
     summary: dict[str, Any] = {"pruned": pruned, "orphans_found": len(pruned)}
+    if cwd_escape:
+        summary["cwd_escaped"] = cwd_escape
     if residual_cleaned:
         summary["residual_cleaned"] = residual_cleaned
     if decisions:

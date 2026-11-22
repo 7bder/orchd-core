@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from pathlib import Path
 
+from orchd.doctor.checks_env import check_env
 from orchd.doctor.checks_repo import check_repo
 from orchd.doctor.residue import detect_residues
 from orchd.doctor.runtime import _DETECTION_UNAVAILABLE_RESIDUE, _make_check_unavailable
@@ -41,6 +42,13 @@ def doctor(project_root: Path) -> dict[str, Any]:
         的 ``detector``）——agent 据此区分「查出问题该修」与「没查成该人工介入」。
     """
     checks = check_repo(project_root)
+    # 环境能力矩阵（task-exec-capability-preflight，R6 环境面）：hook shell /
+    # Git Bash / pwsh / 宿主 bash 执行器三态预检——fail / warn 项分别汇入 issues /
+    # warnings 既有通道，与仓库完整性检查同一分档，不另立出口。
+    checks = [
+        *checks,
+        *check_env(project_root),
+    ]
     try:
         residues = detect_residues(project_root)
     except Exception as exc:  # INV-4a：残留扫描整体失败 → 不可用检查项（非"无残留"）

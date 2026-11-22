@@ -64,7 +64,11 @@ def _cmd_guards_check(args: argparse.Namespace) -> tuple[dict, int]:
             1,
         )
     entry = next((entry for entry in config.entries if entry.name == name), None)
-    mode = entry.mode if entry is not None else "off"
+    requested = entry.mode if entry is not None else "off"
+    # AC2 接线：policy 只能向下调档（只降不升）；缺省 policy 时 effective == requested。
+    applied_info = config.effective_mode(name, requested)
+    mode = applied_info["effective_mode"]
+    applied = list(applied_info.get("applied") or [])
     if mode == "off":
         return (
             {
@@ -72,6 +76,9 @@ def _cmd_guards_check(args: argparse.Namespace) -> tuple[dict, int]:
                 "guard": name,
                 "reason": "disabled",
                 "configured": config.configured,
+                "requested_mode": requested,
+                "mode": mode,
+                "applied": applied,
                 "findings": [],
             },
             0,
@@ -103,7 +110,9 @@ def _cmd_guards_check(args: argparse.Namespace) -> tuple[dict, int]:
     payload = {
         "ok": not findings,
         "guard": name,
+        "requested_mode": requested,
         "mode": mode,
+        "applied": applied,
         "findings": [finding.as_dict() for finding in findings],
     }
     return payload, 0 if not findings else 1

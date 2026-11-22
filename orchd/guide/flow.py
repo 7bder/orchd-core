@@ -134,7 +134,10 @@ def _rework_transition(
             "task_id": task_id,
             "hint": (
                 f"任务 {task_id} 被审查打回复工（第 {ts.attempt_count} 次尝试）："
-                f"先读 review_comments 中的前次意见再修复，完成后重新 {_ENTRY_CMD} done。"
+                "先读 review_comments（`[R…]` 为历史轮存根：含完整 event_id 与 chars，"
+                "仅作导航索引；最后一项才是最新一轮原文），需原文时用 "
+                "review --show --task <id> --event <event_id> 回取，不得仅凭存根结论判定；"
+                f"修复后重新 {_ENTRY_CMD} done。"
             ),
             "read": read_for("changes_requested"),
         }

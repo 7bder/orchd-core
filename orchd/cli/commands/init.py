@@ -26,6 +26,7 @@ from orchd.cli._util import (
     _reject_container_root_cwd,
     _resolve_text_arg,
 )
+from orchd.worktree.layout.paths import MASTER_REL_PATH
 from orchd.contracts.responses import (
     ERRORS_KEY,
     HINT_KEY,
@@ -295,6 +296,13 @@ def _cmd_init(args) -> dict:
     #   main/.orchd/.intake.lock（该目录在 git init / move 之后才存在，move 前尚无）；
     # - 既有项目（master 已存在）→ 对稳定存在的 orchd_dir 加 .intake.lock。
     # 两路径不同、互不嵌套，既避免自死锁，也避免锁文件被 move 搬动。
+    if getattr(args, "snapshots_only", False) and not master_path.exists():
+        raise OrchdError(
+            ErrorCode.E007,
+            "init_snapshots_only_requires_master: --snapshots-only 需要已有 master",
+            [{"reason": "init_snapshots_only_requires_master",
+              "master_path": str(master_path)}],
+        )
     if not master_path.exists():
         # 新项目（无 master）→ 默认 container（AC3）；串行化交予 bootstrap_container。
         boot = bootstrap_container(project_root, master_path)
@@ -320,7 +328,10 @@ def _cmd_init(args) -> dict:
         if read_layout(orchd_dir) is None:
             write_layout(orchd_dir, "flat", project_root)
         master = load_master(master_path)
-        result = init(orchd_dir, master)
+        result = init(
+            orchd_dir, master,
+            snapshots_only=bool(getattr(args, "snapshots_only", False)),
+        )
         # A0c：flat 同样备好快照根（无 git 模式下 claim/done 直接可用）
         from orchd.nogit import ensure_snapshot_root
 
@@ -335,7 +346,7 @@ def register(sub) -> None:
     """注册 init 模块的子命令。"""
     # validate
     p = sub.add_parser("validate", help="校验 _master.json")
-    p.add_argument("path", nargs="?", default=".orchd/_master.json")
+    p.add_argument("path", nargs="?", default=MASTER_REL_PATH)
     p.add_argument("--include-terminal", action="store_true",
                    help="回放终态任务定义缺陷（含 completed/cancelled，不做终态豁免）")
     p.add_argument("--full", action="store_true",
@@ -348,8 +359,12 @@ def register(sub) -> None:
 
     # init
     p = sub.add_parser("init", help="初始化 .orchd/ 并生成 snapshot")
-    p.add_argument("--master", default=".orchd/_master.json")
+    p.add_argument("--master", default=MASTER_REL_PATH)
     p.add_argument("--root", default=None,
                    help="显式声明项目根（--master 在项目外时必填，须为其 .orchd/ 父目录）")
+    p.add_argument(
+        "--snapshots-only", action="store_true", dest="snapshots_only",
+        help="按现有 master 重建 mod-*/spec.json（自愈通道；不建/不清账本与 checkpoint）",
+    )
     p.set_defaults(func=_cmd_init)
 

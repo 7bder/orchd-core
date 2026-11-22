@@ -16,7 +16,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from orchd.errors import ErrorCode, OrchdError
+from orchd.errors import ErrorCode, NotApplicableError, OrchdError
 from orchd.gitops import (
     GUARD_STATUS_FAILED,
     GUARD_STATUS_NOT_APPLICABLE,
@@ -29,6 +29,8 @@ from orchd.shared_entries import (
     SHARED_ENTRY_TESTS,
     missing_baseline_test_coverage,
     missing_shared_entry_tests,
+    plan_baseline_test_coverage,
+    plan_coverage,
 )
 
 from .baseline import _baseline_test_predicate, _nogit_manifest_probe, _uncommitted_changes
@@ -67,6 +69,14 @@ def _guard_shared_entry_coverage(
     「提交了无关文件、把共享入口留在工作树未提交」的任务会整段逃出视野（实测同仓库
     ``task_branch_files=['other.py']`` 而 ``list_tracked_changes=['orchd/cli/__init__.py']``）。
 
+    **判定口径（R3，task-e039-plan-coverage）**： ``registry`` 与形态 A 优先消费
+    :func:`orchd.shared_entries.plan_coverage` / :func:`plan_baseline_test_coverage`
+    的可执行证据——用命令自身的选择参数跑 ``pytest --collect-only``，要求登记测试文件至少
+    有一个 selected node（``pytest tests/test_gitops.py -k merge_parent_side`` 命中 ≥1
+    节点即视为覆盖）；目录级目标只有在**未收窄**（且 ``plan.tier == full``）时才算超集。
+    plan 不可用（无 pytest 段 / 未识别选项 / ``--lf`` / 收集失败）时回落 legacy 正则，
+    并记 ``degraded_guards``（``shared_entry_coverage_plan`` / not_applicable）留痕。
+
     **适用范围（task-host-guard-repo-scope）**：``registry`` 与 B1/B2（drift / 生成物）只对
     引擎仓评估（:func:`orchd.repo_role.is_engine_repo`）。宿主引擎在 ``.orchd/orchd``、登记
     测试与生成器不随包，硬套会 E039 误阻断并刷降级噪音；宿主布局直接跳过（不留痕）。
@@ -99,12 +109,37 @@ def _guard_shared_entry_coverage(
 
         try:
             changed = list(GitBackend(Path(project_root)).changed_paths(task_id))
-        except Exception:
-            # diff 基建故障（如 git 子进程异常）⇒ 退化为声明判定（fail-open）：
-            # 「取不到 diff」与「未触及入口」不可区分，且该故障场景下越界/声明门禁
-            # 自身会 fail-closed 阻断 done（见 TestDoneGuardFailClosed），本门禁不得
-            # 抢先抛出与门禁语义无关的裸异常。
+        except NotApplicableError as exc:
+            # 环境不适用（无 git / 非仓）是合法降级：留痕后按声明判定。
+            record_degraded_guard(
+                degraded_guards,
+                guard_name="shared_entry_diff",
+                status=GUARD_STATUS_NOT_APPLICABLE,
+                reason=f"{type(exc).__name__}: {exc}"[:300],
+                context={"task_id": task_id},
+                hint="环境不支持 diff，退化为声明判定",
+            )
             changed = []
+        except Exception as exc:
+            # 其它故障属门禁校验失败：不得当「未触及入口」放行（D4 fail-closed）。
+            record_degraded_guard(
+                degraded_guards,
+                guard_name="shared_entry_diff",
+                status=GUARD_STATUS_FAILED,
+                reason=f"{type(exc).__name__}: {exc}"[:300],
+                context={"task_id": task_id},
+                hint="diff 不可用即门禁失守；修复 git 后重试 done",
+            )
+            raise OrchdError(
+                ErrorCode.E039,
+                "shared_entry_diff_unavailable: 共享入口改动面取不到，门禁 fail-closed",
+                [{
+                    "task_id": task_id,
+                    "rule": "shared_entry_diff",
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                    "hint": "修复 git / 仓储可用性后重试；确认属环境不适用请抛 NotApplicableError",
+                }],
+            ) from exc
         else:
             # 未提交改动同样计入（见 docstring 实测漏检）；取失败时不影响已提交部分。
             changed += _uncommitted_changes(Path(project_root))
@@ -209,7 +244,41 @@ def _guard_shared_entry_coverage(
             )
         return
 
-    gaps = missing_shared_entry_tests(changed, verify_cmd) if engine_repo else []
+    # R3（task-e039-plan-coverage）：优先用 VerifyPlan 的可执行证据判定——判据从
+    # 「命令里写了哪个文件」升级为「这组选择参数真的会选中登记测试的 node」。plan 不可用
+    # （无 pytest 段 / 未识别选项 / --lf / 收集失败）⇒ 回落 legacy 正则并记降级痕，行为与
+    # 改造前一致（AC3）。
+    coverage = (
+        plan_coverage(
+            SHARED_ENTRY_TESTS,
+            changed,
+            verify_cmd,
+            cwd=str(project_root) if project_root else None,
+        )
+        if engine_repo
+        else None
+    )
+    gaps: list[dict[str, Any]] = []
+    if coverage is not None and coverage.usable:
+        gaps = list(coverage.gaps)
+    else:
+        if coverage is not None and coverage.touched:
+            record_degraded_guard(
+                degraded_guards,
+                guard_name="shared_entry_coverage_plan",
+                status=GUARD_STATUS_NOT_APPLICABLE,
+                reason="VerifyPlan 不可用 ⇒ 回落 legacy 正则判定",
+                context={
+                    "task_id": task_id,
+                    "verify_command": verify_cmd,
+                    "plan": coverage.as_dict(),
+                },
+                hint=(
+                    "verify_command 需为可解析的 pytest 命令（目标文件 + 可选 -k/-m）；"
+                    "补齐后重试 done"
+                ),
+            )
+        gaps = missing_shared_entry_tests(changed, verify_cmd) if engine_repo else []
     rule = "registry"
     if not gaps:
         # 形态 A 需要读 git 基线（基线分支上是否存在目标文件）⇒ 无 project_root 时无法判定，
@@ -218,16 +287,30 @@ def _guard_shared_entry_coverage(
         # E030 降级痕，未触及 conftest 时 eager 构造会给每个任务平白加一条噪音。
         changed_posix = {str(path).replace("\\", "/") for path in changed}
         touches_global = bool(changed_posix & set(GLOBAL_SHARED_FILES))
-        baseline_gaps = (
-            missing_baseline_test_coverage(
-                changed,
-                verify_cmd,
-                _nogit_manifest_probe(Path(project_root), task_id, degraded_guards)
-                or _baseline_test_predicate(Path(project_root), degraded_guards),
-            )
-            if project_root and touches_global
-            else ([] if project_root else None)
-        )
+        if not project_root:
+            baseline_gaps = None
+        elif not touches_global:
+            baseline_gaps = []
+        else:
+            probe = _nogit_manifest_probe(
+                Path(project_root), task_id, degraded_guards
+            ) or _baseline_test_predicate(Path(project_root), degraded_guards)
+            if coverage is not None and coverage.usable:
+                baseline_gaps = plan_baseline_test_coverage(
+                    changed,
+                    verify_cmd,
+                    probe,
+                    cwd=str(project_root),
+                )
+                if baseline_gaps is None:
+                    # 证明不可用 ⇒ 与上面同一降级纪律：回落 legacy 判定。
+                    baseline_gaps = missing_baseline_test_coverage(
+                        changed, verify_cmd, probe
+                    )
+            else:
+                baseline_gaps = missing_baseline_test_coverage(
+                    changed, verify_cmd, probe
+                )
         if baseline_gaps is None:
             return
         if not baseline_gaps:
@@ -282,6 +365,13 @@ def _guard_shared_entry_coverage(
             "rule": rule,
             "gaps": gaps,
             "verify_command": verify_cmd,
+            # R3 审计面：plan 口径的取证摘要（tier / 实测选中文件 / 降级原因）；
+            # legacy 回落时为 None。
+            "plan": (
+                coverage.as_dict()
+                if coverage is not None and coverage.usable
+                else None
+            ),
             "hint": hint,
         }],
     )
@@ -339,6 +429,35 @@ def _drift_patch(project_root: Path | None, task_id: str) -> str:
         return ""
 
 
+def _effective_guard_mode(
+    project_root: Path | None,
+    guard: str,
+    mode: str,
+    *,
+    declared: bool | None = None,
+) -> tuple[str, list[str]]:
+    """AC2 接线：把请求档位经 ``policy`` 统一套用（只降不升）。
+
+    复用 ``load_guards_config``（已登记的延迟边）取得 ``GuardsConfig``，再走
+    ``GuardsConfig.effective_mode``——不新增跨模块 import 边。缺省 policy（无
+    ``guard_ceiling``）时返回原档位、``applied`` 为空，与接线前逐条行为一致；
+    策略层任何异常回落原档位，不得因策略不可用改变既有门禁结论。
+
+    ``declared``：引擎内建 done 门禁（drift_closure / generated_stale）传 ``True``，
+    避免被 ``optional_switches_default_off`` 当成未声明的可选开关误关。
+    """
+    if project_root is None:
+        return mode, []
+    try:
+        from orchd.guards import load_guards_config
+
+        config = load_guards_config(Path(project_root))
+        info = config.effective_mode(guard, mode, declared=declared)
+        return str(info["effective_mode"]), list(info.get("applied") or [])
+    except Exception:  # noqa: BLE001 - 策略层故障不改变门禁既有行为
+        return mode, []
+
+
 def _record_drift_closure(
     project_root: Path | None,
     task_id: str,
@@ -376,7 +495,9 @@ def _record_drift_closure(
         # 且任何一环异常都只能降级留痕，不得逃出去把 done 打成 E999。
         from orchd import drift_closure
 
-        mode = drift_closure.resolve_mode()
+        mode, policy_applied = _effective_guard_mode(
+            project_root, "drift", drift_closure.resolve_mode(), declared=True
+        )
         if mode == drift_closure.MODE_OFF:
             return
         skip_shared_keys = _drift_skip_keys(changed, verify_cmd)
@@ -426,6 +547,7 @@ def _record_drift_closure(
                 "task_id": task_id,
                 "rule": "drift_closure",
                 "mode": mode,
+                "policy_applied": policy_applied,
                 "gaps": payload,
                 "hint": hint,
             }],
@@ -435,7 +557,12 @@ def _record_drift_closure(
         guard_name="drift_closure",
         status=GUARD_STATUS_NOT_APPLICABLE,
         reason=f"改动集缺 {len(gaps)} 个镜像（{mode} 档：仅提示，未阻断 done）",
-        context={"task_id": task_id, "mode": mode, "gaps": payload},
+        context={
+            "task_id": task_id,
+            "mode": mode,
+            "policy_applied": policy_applied,
+            "gaps": payload,
+        },
         hint=hint,
     )
 
@@ -491,7 +618,9 @@ def _record_generated_stale(
     try:
         from orchd import drift_closure
 
-        mode = drift_closure.resolve_mode()
+        mode, policy_applied = _effective_guard_mode(
+            project_root, "drift", drift_closure.resolve_mode(), declared=True
+        )
         if mode == drift_closure.MODE_OFF:
             return
         gaps, degradates, _elapsed = drift_closure.generated_stale_gaps(project_root)
@@ -529,6 +658,7 @@ def _record_generated_stale(
                 "task_id": task_id,
                 "rule": "generated_stale",
                 "mode": mode,
+                "policy_applied": policy_applied,
                 "gaps": payload,
                 "hint": (
                     f"过期产物：{stale_list}；"
@@ -542,7 +672,12 @@ def _record_generated_stale(
         guard_name="generated_stale",
         status=GUARD_STATUS_NOT_APPLICABLE,
         reason=f"{len(gaps)} 个生成物磁盘内容过期（{mode} 档：仅提示，未阻断 done）",
-        context={"task_id": task_id, "mode": mode, "gaps": payload},
+        context={
+            "task_id": task_id,
+            "mode": mode,
+            "policy_applied": policy_applied,
+            "gaps": payload,
+        },
         hint="补法：python -m orchd.docsgen --write docs/_generated",
     )
 
@@ -630,7 +765,13 @@ def _record_host_guards(
     if not config.configured:
         # 无配置 / 空配置 ⇒ 零行为变化：不评估、不留痕（AC3）。
         return
-    enabled = [entry for entry in config.entries if entry.mode != MODE_OFF]
+    enabled: list[tuple[Any, str, list[str]]] = []
+    for entry in config.entries:
+        effective_mode, applied = _effective_guard_mode(
+            Path(project_root), entry.name, entry.mode
+        )
+        if effective_mode != MODE_OFF:
+            enabled.append((entry, effective_mode, applied))
     if not enabled:
         return
     context = GuardEvalContext(
@@ -640,7 +781,7 @@ def _record_host_guards(
         changed=tuple(str(path) for path in changed),
     )
     hard_details: list[dict[str, Any]] = []
-    for entry in enabled:
+    for entry, effective_mode, policy_applied in enabled:
         try:
             findings = evaluate_guard(entry.name, context)
             # 取结果同样纳入降级边界：评估器返回非 GuardFinding（如 dict）时
@@ -653,7 +794,11 @@ def _record_host_guards(
                 status=GUARD_STATUS_FAILED,
                 reason=f"宿主 guard {entry.name} 评估异常，本次未做判定",
                 error=f"{type(exc).__name__}: {exc}",
-                context={"task_id": task_id, "mode": entry.mode},
+                context={
+                    "task_id": task_id,
+                    "mode": effective_mode,
+                    "policy_applied": policy_applied,
+                },
                 hint="评估器异常属实现缺陷；先按 warn/off 运行并上报，勿静默视为通过",
             )
             continue
@@ -662,18 +807,23 @@ def _record_host_guards(
                 degraded_guards,
                 guard_name=entry.name,
                 status=GUARD_STATUS_NOT_APPLICABLE,
-                reason=f"宿主 guard {entry.name} 尚无评估器，配置档位 {entry.mode} 未生效",
-                context={"task_id": task_id, "mode": entry.mode},
+                reason=f"宿主 guard {entry.name} 尚无评估器，配置档位 {effective_mode} 未生效",
+                context={
+                    "task_id": task_id,
+                    "mode": effective_mode,
+                    "policy_applied": policy_applied,
+                },
                 hint="该 guard 判据由后续 host-guard-* 卡接入；当前配置不改变 done 行为",
             )
             continue
         if not payload:
             continue
-        if entry.mode == MODE_HARD:
+        if effective_mode == MODE_HARD:
             hard_details.append({
                 "task_id": task_id,
                 "rule": entry.name,
-                "mode": entry.mode,
+                "mode": effective_mode,
+                "policy_applied": policy_applied,
                 "findings": payload,
                 "hint": _HOST_GUARD_HINT,
             })
@@ -683,7 +833,12 @@ def _record_host_guards(
             guard_name=entry.name,
             status=GUARD_STATUS_NOT_APPLICABLE,
             reason=f"宿主 guard {entry.name} warn 档命中 {len(payload)} 项（不阻断 done）",
-            context={"task_id": task_id, "mode": entry.mode, "findings": payload},
+            context={
+                "task_id": task_id,
+                "mode": effective_mode,
+                "policy_applied": policy_applied,
+                "findings": payload,
+            },
             hint="按 findings 整改；如需阻断，将该 guard 调为 hard 档",
         )
     if hard_details:

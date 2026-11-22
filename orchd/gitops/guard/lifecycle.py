@@ -26,6 +26,19 @@ from orchd.line_ctx import resolve_trunk_for
 
 from .checkout import managed_checkout_branch
 
+#: command → 工作树变更门动作（五类动作词表见 orchd/worktree/mutation.py）。
+_MUTATION_ACTION_BY_COMMAND = {
+    "retract": "retract_cascade",
+    "force-status": "force_status_cascade",
+    "done": "done_switch",
+    "review": "done_switch",
+}
+
+
+def _mutation_action(command: str) -> str:
+    return _MUTATION_ACTION_BY_COMMAND.get(command, "done_switch")
+
+
 # ------------------------------------------------------------------
 # 生命周期终态收敛（task-pass9-lifecycle-release-invariant）
 # ------------------------------------------------------------------
@@ -38,6 +51,8 @@ def release_task_lifecycle(
     agent_id: str | None = None,
     command: str,
     mode: str = "abandon",
+    discard_worktree: bool = False,
+    discard_confirmed: bool = False,
 ) -> dict[str, Any]:
     """生命周期终态收敛点：任务离开活跃态后恢复主工作树 trunk 基线（单一出口）。
 
@@ -88,6 +103,36 @@ def release_task_lifecycle(
     if not default:
         # 与 checkout_default_strict 的 skipped 降级契约一致：无默认分支概念则跳过。
         result["skip_reason"] = "no_default_branch"
+        return result
+    # task-worktree-mutation-guard：切换前先过单一事务门——脏树快照 + fail-closed
+    # （strict 抛 E017；abandon 返回结构化记录，由下方降级为 stranded）。
+    # 显式丢弃（--discard-worktree）先落 patch 备份并记 sha256，再由门执行还原。
+    from orchd.worktree.mutation import guarded_tree_mutation
+
+    gate = guarded_tree_mutation(
+        Path(project_root),
+        action=_mutation_action(command),
+        command=command,
+        task_id=task_id,
+        agent_id=agent_id,
+        target_branch=default,
+        discard_worktree=discard_worktree,
+        discard_confirmed=discard_confirmed,
+        mode=mode,
+    )
+    result["worktree_mutation"] = gate
+    if gate.get("decision") == "blocked":
+        # abandon：不阻断放弃动作，改动原样保留并结构化透出（strict 已在门内抛错）。
+        result["stranded"] = {
+            "reason": gate.get("reason") or "dirty_workspace",
+            "detail": "工作树未提交改动未处置，拒绝静默切换",
+            "worktree_mutation": {
+                "decision": gate.get("decision"),
+                "reason": gate.get("reason"),
+                "backup": gate.get("backup"),
+                "changes": gate.get("changes"),
+            },
+        }
         return result
     try:
         outcome = managed_checkout_branch(Path(project_root), default, command=command)

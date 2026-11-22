@@ -299,3 +299,114 @@ def _cmd_migrate(args) -> dict:
         dry_run=bool(getattr(args, "dry_run", False)),
         retreat=bool(getattr(args, "retreat", False)),
     )
+
+
+def _cmd_upgrade(args) -> dict | tuple[dict, int]:
+    """schema 一站式升级（task-schema-upgrade-gate）。
+
+    CLI 参数: args.path（master 文件，默认 canonical 主工作树
+    .orchd/_master.json）；args.check（只报告落后面，不写盘）。
+
+    行为 = ``migrate``（前移到 LATEST_SCHEMA_VERSION，v3 恒建
+    definition_archive 空骨架）+ 旧布局 lessons 迁入运行时根 + ``validate``
+    （结构/引用 + 质量告警）+ doctor 的 schema 版本检查。幂等：已是最新时
+    changed=False 且零写盘。``--check`` 只读：返回 behind/current/latest 与
+    精确升级命令，落后时退出码 1（CI 可判定），不写任何文件。
+    """
+    from types import SimpleNamespace
+
+    from orchd.migrate import (
+        LATEST_SCHEMA_VERSION,
+        master_schema_report,
+        migrate_lessons_to_runtime,
+        migrate_master_file,
+    )
+    from orchd.worktree import resolve_master_path_from_dir
+
+    orchd_dir = _find_orchd_dir()
+    default = resolve_master_path_from_dir(orchd_dir)
+    target = Path(getattr(args, "path", None) or default)
+    check_only = bool(getattr(args, "check", False))
+    upgrade_command = "python .orchd/__main__.py upgrade"
+
+    if not target.is_file():
+        return {
+            "ok": False,
+            "error": "master_missing",
+            "path": str(target),
+            "from_version": None,
+            "to_version": None,
+            "latest_version": LATEST_SCHEMA_VERSION,
+            "changed": False,
+            "check": check_only,
+            "summary": "未找到 master：无需升级的对象",
+            "next": "先执行 orchd init 生成 .orchd/_master.json，或用 --path 指向既有 master",
+        }, 1
+
+    before = master_schema_report(target)
+    migrate = migrate_master_file(target, dry_run=check_only)
+    lessons = migrate_lessons_to_runtime(orchd_dir, dry_run=check_only)
+
+    validate: dict | None = None
+    if not check_only:
+        from orchd.cli.commands.init import _cmd_validate
+
+        outcome = _cmd_validate(SimpleNamespace(path=str(target)))
+        validate = outcome[0] if isinstance(outcome, tuple) else outcome
+
+    from orchd.doctor.checks_schema import _check_master_schema_version
+
+    schema_checks = _check_master_schema_version(target.parent.parent)
+    schema_ok = not any(item.get("status") == "fail" for item in schema_checks)
+
+    if check_only:
+        up_to_date = not before["behind"] and not before["ahead"]
+        summary = (
+            f"master schema v{before['current']} 落后引擎 v{LATEST_SCHEMA_VERSION}"
+            "（--check 未写盘）"
+            if before["behind"]
+            else (
+                f"master schema v{before['current']} 高于引擎 v{LATEST_SCHEMA_VERSION}"
+                if before["ahead"]
+                else f"master schema v{before['current']} 已是最新"
+            )
+        )
+        return {
+            "ok": up_to_date,
+            "path": str(target),
+            "from_version": before["current"],
+            "to_version": LATEST_SCHEMA_VERSION,
+            "latest_version": LATEST_SCHEMA_VERSION,
+            "changed": False,
+            "check": True,
+            "behind": bool(before["behind"]),
+            "summary": summary,
+            "migrate": migrate,
+            "lessons": lessons,
+            "schema_checks": schema_checks,
+            "next": upgrade_command if not up_to_date else "无需操作",
+        }, 0 if up_to_date else 1
+
+    validated = bool((validate or {}).get("valid"))
+    ok = migrate["to_version"] == LATEST_SCHEMA_VERSION and validated and schema_ok
+    change_note = (
+        f"v{migrate['from_version']} → v{migrate['to_version']}"
+        if migrate["changed"] else f"v{migrate['to_version']}（无变更）"
+    )
+    return {
+        "ok": ok,
+        "path": str(target),
+        "from_version": migrate["from_version"],
+        "to_version": migrate["to_version"],
+        "latest_version": LATEST_SCHEMA_VERSION,
+        "changed": migrate["changed"],
+        "check": False,
+        "behind": bool(before["behind"]),
+        "migrate": migrate,
+        "lessons": lessons,
+        "validate": validate,
+        "schema_checks": schema_checks,
+        "summary": f"master schema {change_note}；validate valid={validated}",
+        "next": "无需操作" if ok else "按 errors/schema_checks 修正后重跑 orchd upgrade",
+    }, 0 if ok else 1
+

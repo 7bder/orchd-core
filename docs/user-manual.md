@@ -258,11 +258,11 @@ flowchart TD
 | `merge-ack` | --task | 写 | 是 | merge_warning 人工销账 |
 | `restore` | --path | 写 | 是 | 受管工作树还原 |
 | `request` | --sort --phase | 只读 | 否 | 获取下一个候选任务 |
-| `claim` | --task --type --confirm | 写 | 是 | 认领任务 |
-| `done` | --task --changes | 写 | 是 | 报告任务完成 |
+| `claim` | --task --as --type --confirm | 写 | 是 | 认领任务 |
+| `done` | --task --changes --response-file | 写 | 是 | 报告任务完成（--response-file 原子落盘完整响应） |
 | `review` | --task --type --verdict | 写 | 是 | 提交审查结果 |
 | `pool` | - | 只读 | 否 | 列出就绪池 |
-| `status` | --text --audit-task | 只读 | 否 | 全局状态快照 |
+| `status` | --text --audit-task --audit-dag | 只读 | 否 | 全局状态快照 |
 | `show` | <task-id> | 只读 | 否 | 单任务卡面详情 |
 | `watchdog` | --timeout --takeover --full | 写 | 否 | 僵死任务巡检 / 接管 |
 | `doctor` | --path --fix --dry-run --backup-dir | 写 | 否 | git 仓库完整性检测 / 残留清理 |
@@ -273,8 +273,11 @@ flowchart TD
 | `intake` | - | 写 | 是 | 提交摄入产物 |
 | `roadmap-land` | <version> | 写 | 是 | ROADMAP 规划落地为 IDEAS |
 | `context-digest` | - | 只读 | 否 | 必读面内容哈希 |
+| `facts` | --task --refresh | 只读 | 否 | L0 事实层派生投影（只读；--refresh 重算缓存） |
+| `ledger` | repair | 写 | 是 | 账本维护：ledger repair 单行 schema 修复/隔离 |
 | `ledger-compact` | --dry-run | 写 | 是 | 终态事件归档 |
 | `migrate` | --dry-run | 写 | 是 | schema 版本前移 |
+| `upgrade` | --path --check | 写 | 是 | 一站式 schema 升级（migrate+validate+doctor） |
 | `master-archive` | - | 写 | 是 | 终态任务定义归档 |
 | `storage-rollback` | - | 写 | 是 | sqlite→file 回滚 |
 | `storage-recutover` | --dry-run | 写 | 是 | 回滚残留并账 |
@@ -291,7 +294,12 @@ flowchart TD
 | `guards` | list check init | 写 | 否 | 宿主 guard 配置与检查 |
 | `deps` | init check sync | 写 | 否 | 依赖图真源 |
 | `docs` | list check write sync | 写 | 是 | 契约文档产物清单与生成 |
+| `package` | closure | 只读 | 否 | 分发闭包静态推导与三类缺口检查（C-CLOSURE@1） |
 | `surfaces` | list validate check assemble | 写 | 是 | 落地面登记与汇总：surfaces list / validate / check / assemble |
+| `draft` | check compile | 写 | 否 | 任务卡草案诊断/编译：draft check（只读）/ draft compile（内存编译） |
+| `design` | new init adopt link unlink note approve exception revise sync check status scaffold-cards apply-cards | 写 | 是 | 设计绑定：设计卡交付物、卡级 note/exception、引用绑定与校验（design §7） |
+| `policy` | show check waive waivers | 只读 | 否 | 策略阈值真源：policy show/check；放宽审批账：policy waive / waivers |
+| `features` | list check | 只读 | 否 | 特性清单：features list（稳定 id 全量声明）/ features check（映射全覆盖门禁） |
 <!-- END GENERATED: commands-user-manual -->
 
 > **Windows 引号提示（task-feedback-verify-win-shell）**：`amend --task <id> --verify-command-file <path>` 从文件读取 verify_command（去尾换行），避免 PowerShell 向原生进程传参时吃掉内嵌双引号；与 `--verify-command` 二选一。**该选项仅 `--task` 生效**：`--register` 请把 verify_command 写入提案 JSON，显式传入会 E007 `verify_command_file_requires_task`（task-feedback-verify-file-scope）。dry-run 对 bash syntax error 判 `invalid_shell`、对 pytest rc=4 纯参数/插件错误判 `usage_error`、对 pytest INTERNALERROR 判 `internal_error`，三者均阻断并给专属 hint，不再混入 `expected_pending`。
@@ -637,7 +645,7 @@ python .orchd/__main__.py surfaces assemble [name] [--dry-run] [--keep-fragments
 
 `docs` 产物的登记真源是 `orchd/docs_manifest.py`（`kind` 取 `file` / `block`，`host` 取 `engine-only` / `host-optional` / `host-required`）；`docs check` 的判据见 `orchd/cli/commands/docs.py`。引擎仓内 `docs check` 用生成器逐产物对拍（`mode=engine-generated`）；宿主布局只读比对安装器快照 `.orchd/.install-manifest.json` 的 sha256（`mode=host-snapshot`），**不执行任何生成器、不写盘**。
 
-**7 个 file 产物**
+**8 个 file 产物**
 
 | 产物 id | 产物路径（相对 `.orchd/`） | host 策略 | 宿主 `docs check` 结果 | 原因 |
 |---|---|---|---|---|
@@ -648,22 +656,31 @@ python .orchd/__main__.py surfaces assemble [name] [--dry-run] [--keep-fragments
 | `statemachine` | `docs/_generated/statemachine.md` | 分发（同上） | `checked`，对拍一致 | 同上 |
 | `dependency-graph` | `docs/_generated/dependency-graph.md` | 跳过（`engine-only`） | `skipped`，无 drift 条目 | 引擎仓专属产物；宿主即使有 `deps.json` 也不执行生成器 |
 | `drift-matrix` | `docs/contract-drift-matrix.md` | 分发（`host-optional`，整文件生成物） | `skipped` + `docs_snapshot_missing` | 不在安装器快照清单，无键可对拍 |
+| `efficiency-report` | `docs/_generated/efficiency-report.md` | 分发（`host-optional`，整文件生成物） | `skipped` + `docs_snapshot_missing` | 同上；merge 点生成物，宿主不执行生成器 |
 
-**7 个 block 产物**
+**11 个 block 产物**
 
 | 产物 id | 产物路径（相对 `.orchd/`） | host 策略 | 宿主 `docs check` 结果 | 原因 |
 |---|---|---|---|---|
 | `commands-user-manual` | `docs/user-manual.md` | 分发（正文生成块，只替换块内区段） | `checked`，整文件对拍一致 | 安装器 `RESOURCE_FILES` 分发并登记 sha256；宿主侧按整文件比对，不解析块内区段 |
 | `commands-runtime-spec` | `docs/runtime-spec.md` | 分发（同上） | `checked`，整文件对拍一致 | 同上 |
+| `limits-runtime-spec` | `docs/runtime-spec.md` | 分发（同上；同一宿主的第二块） | `checked`，整文件对拍一致 | 同文件承载多个块，manifest 逐块登记、宿主逐条计数 |
 | `commands-readme` | `README.md` | 分发（正文生成块） | `skipped` + `docs_snapshot_missing` | 正文不在安装器分发清单，无键可对拍 |
 | `compat-gates` | `docs/compat-policy.md` | 分发（同上） | `skipped` + `docs_snapshot_missing` | 同上 |
 | `kernel-invariants` | `docs/kernel-contract.md` | 分发（同上） | `skipped` + `docs_snapshot_missing` | 同上 |
 | `constraints-ledger` | `docs/constraint-hardening.md` | 分发（同上） | `skipped` + `docs_snapshot_missing` | 同上 |
 | `deps-conventions` | `.orchd/shared/conventions.md` | 跳过（`engine-only`） | `skipped`，无 drift 条目 | 引擎仓专属产物；宿主不执行生成器，也不入快照核对 |
+| `snapshot-face` | `.orchd/rules/surfaces.md` | 分发（`host-required`） | `checked`，对拍一致 | 宿主清单键为 `rules/surfaces.md`，`_check_host_entry` 做 `.orchd/` 前缀归一后命中 |
+| `tree-mutation-guard` | `.orchd/rules/git.md` | 分发（`host-required`） | `checked`，对拍一致 | 同上（清单键 `rules/git.md`） |
+| `rework-transaction` | `.orchd/rules/review.md` | 分发（`host-required`） | `checked`，对拍一致 | 同上（清单键 `rules/review.md`） |
+| `parallel-face` | `.orchd/rules/intake.md` | 分发（`host-required`） | `checked`，对拍一致 | 同上（清单键 `rules/intake.md`）；并行写冲突判据面（task-write-conflict-a5-host-inherit） |
+| `claim-lease` | `.orchd/rules/session.md` | 分发（`host-required`） | `checked`，对拍一致 | 同上（清单键 `rules/session.md`）；租约心跳判据面（task-write-conflict-a5-host-inherit） |
 
-表注：路径列即 manifest `artifact` 键；宿主布局由 `_artifact_path` 统一前置 `<host>/.orchd/`，故 `docs/user-manual.md` 实际落点 `<host>/.orchd/docs/user-manual.md`；`README.md` / `.orchd/shared/conventions.md` 分别拼为 `<host>/.orchd/README.md` / `<host>/.orchd/.orchd/shared/conventions.md`（无快照键、engine-only，恒跳过不读盘）。宿主布局对视作「有快照键」的 block 只做**整文件 sha256 比对**，不解析生成块标记。
+表注：路径列即 manifest `artifact` 键；宿主布局由 `_artifact_path` 统一前置 `<host>/.orchd/`，故 `docs/user-manual.md` 实际落点 `<host>/.orchd/docs/user-manual.md`；registry 形态的 `.orchd/rules/*.md` 在宿主已处于产物根内，拼接前会去掉前导 `.orchd/`（`<host>/.orchd/rules/*.md`），清单键 `rules/*.md` 同法归一。`README.md` 为 `host-optional` 正文块但无快照键（`docs_snapshot_missing`，恒跳过不读盘）；`.orchd/shared/conventions.md` 为 `engine-only`（无键、恒跳过）。宿主布局对视作「有快照键」的 block 只做**整文件 sha256 比对**，不解析生成块标记。
 
-宿主布局汇总：`mode=host-snapshot`、`checked=7`、`drift=[]`，`skipped` 共 7 项。`checked` = 5 个 file 快照 + `commands-user-manual` / `commands-runtime-spec` 两份正文文档（安装器 `RESOURCE_FILES` 分发并登记）；`skipped` = `dependency-graph`、`deps-conventions` 两个 `engine-only` 产物 + `commands-readme` / `compat-gates` / `kernel-invariants` / `constraints-ledger` + `drift-matrix` 五项快照缺失。带 `docs_snapshot_missing` warning 的 5 项 = 4 个 `host-optional` block（README / compat-policy / kernel-contract / constraint-hardening）+ `drift-matrix`。快照缺失是「无键可对拍」的 skip，**不是漂移**，退出码仍为 0；只有 sha256 不符（`content_drift`）或产物缺失（`artifact_missing`）才计入 `drift`。
+宿主布局汇总：`mode=host-snapshot`、`checked=13`、`drift=[]`，`skipped` 共 8 项。`checked` = 5 个预生成 file 快照 + `commands-user-manual` / `commands-runtime-spec` / `limits-runtime-spec` 三条正文块条目（按条目计数，后两条共用一个文件）+ `snapshot-face` / `tree-mutation-guard` / `rework-transaction` / `parallel-face` / `claim-lease` 五个 `host-required` 规则块。`skipped` = `dependency-graph`、`deps-conventions` 两个 `engine-only` 产物 + `commands-readme` / `compat-gates` / `kernel-invariants` / `constraints-ledger` / `drift-matrix` / `efficiency-report` 六项快照缺失。快照缺失是「无键可对拍」的 skip（带 `docs_snapshot_missing` warning），**不是漂移**，退出码仍为 0。
+
+分档缺失语义（task-host-inheritance-closeout）：清单键在、磁盘文件缺失时按 package-plan 分档——`host-required` 记 `artifact_missing` 并计入 `drift`（退出码 1，重装或用 `--update` 补齐）；其余档记 `host_optional_missing`，**计入 `skipped` 与 `warnings` 但不计入 `checked`**，退出码保持 0。`checked` 只统计参与判定（含 `host-required` 缺失判定）的条目；只有 sha256 不符（`content_drift`）或 `host-required` 产物缺失（`artifact_missing`）才计入 `drift`。
 
 ## 4. 纪律与协议（统一适用于所有项目）
 
@@ -674,7 +691,7 @@ python .orchd/__main__.py surfaces assemble [name] [--dry-run] [--keep-fragments
 - **入口检测**：`.orchd/_master.json` 与 `_ledger.jsonl` 均存在 → 项目已就绪（日常阶段）；`.orchd/shared/` 的 `self-hosted` 标记仅标注 orchd 自托管来源，不改变能力。
 - **纪律红线**：禁止手动 git 写操作（豁免集见 rules/git.md：任务分支 `git commit` + 任务分支 `orchd git merge main` 受管出口）、禁止破坏性 git 操作、禁止改范围外文件、禁绕过身份（自审恒阻断 + 审查 lineage 硬门见 rules/review.md）、禁止未提交即中断、禁止自动摄入。完整清单（14 MUST NOT + 8 MUST）见 [SKILL.md](../.orchd/SKILL.md)「纪律红线」。
 - **共享面声明**：`CHANGELOG.md` 等共享面不再写进 `files_to_edit` / `exempt_files`（fragments 面 done 交片段、generated 面交给生成器或 `surface_refresh` 受控刷新、serial 面用 `depends_on`）；新增声明被引擎硬拒时按提示 `amend --remove-files-to-edit` 迁移，确需并行才 `--allow-shared-write <path> --reason "<并行理由>"`；生成物刷新用 `amend --refresh-surface <面名> --reason "<...>"`（详见 [rules/surfaces.md](../.orchd/rules/surfaces.md)）。
-- **工作优先级**：① 清审查积压（in_review）② 领实现任务 ③ 皆空则报告退出。**自动执行（无人值守 / 连续跑圈）时 ① 为硬默认**：必须先把可领审查**做完**（claim review → 提交结论 → 尚有 code 阶段则到 merged）再领实现，且不得用 `claim --task <pending-id>` 点名绕过 `request` 的 `review_first` 闸门（详见 [rules/session.md](../.orchd/rules/session.md)「工作优先级」）。若本会话已持有 claimed 实现任务，`request` 返回 `next_action=done` + `impl_held`，先 done 收尾，不产 `review_first`（与 guidance 的 `my_claimed` 优先一致）。
+- **工作优先级**：① 清审查积压（in_review）② 领实现任务 ③ 皆空则报告退出。**自动执行（无人值守 / 连续跑圈）时 ① 为硬默认**：必须先把可领审查**做完**（claim review → 提交结论 → 尚有 code 阶段则到 merged）再领实现，且不得用 `claim --task <pending-id>` 点名绕过 `request` 的 `review_first` 闸门（详见 [rules/session.md](../.orchd/rules/session.md)「工作优先级」）。若本会话已持有 claimed 实现任务，`request` 返回 `next_action=done` + `impl_held`，先 done 收尾，不产 `review_first`（与 guidance 的 `my_claimed` 优先一致）。**包内豁免（2026-11-10 修订 2026-09-20 裁定）**：同 source 多卡任务包存在可领下一张时，实现优先于清审查——`request` 返回包内实现候选并带 `review_deferred`（`reason=package_priority`）；无此类候选时仍按上述硬默认先清审查。
 - **审查者身份**：实现与审查均用各 agent **会话级指纹**（12 位 hex，由 `ORCHD_SESSION_ID` 派生，见 §5.5）；审查不再使用固定 ID `reviewer-1`，且**必须由实现会话主动 spawn 的独立 subagent 执行**——异指纹只是 `E016` 的下限，只证明身份不同、不证明是子代理。**三条禁止**：自铸 session token 自用、手设 `ORCHD_SESSION_ID`、复用他人 token；**无 subagent 能力即中断**（`retract` 释放认领后停止并上报）。审查 comments 首句写明 subagent 来源。**自审恒阻断（不可配置）**：实现指纹 == 审查指纹时 claim 与 submit 均直接 `E016 self_review_blocked`，无 config 开关、无任务级开关、无降级档；审查者会话须 `kind=reviewer` 且 `parent_session_id` 等于该任务最后一次 DONE 的会话 id，lineage 缺失/伪造同样 E016（详见 rules/review.md）。
 
 设计依据详见 [self-hosting-design-merged.md](self-hosting-design-merged.md)（已归档为历史设计）。
@@ -718,11 +735,54 @@ Windows 上 `orchd` 装在用户级 Scripts 目录：`export PATH="$PATH:$HOME/A
 - 测试/verify 一律用 `--basetemp` 指向系统临时目录，禁止项目内残留 `pytest_tmp_*` / `.tmp-*`。
 - `verify_command` 用纯 `cmd1 && cmd2` 链，禁止 `;` 分隔与嵌套 `python -c "..."` 引号（JSON→cmd→shell 三层转义失效 → SyntaxError）。
 
-### 5.5 身份告警 E021
+### 5.5 身份告警 E021 与会话身份复合派生
 
 `claim` / `done` / `review` 时若 git `user.name` 与 agent ID 不一致，返回 E021 `identity_mismatch` warning（仅提示，不阻断）。若身份确有误，按 [SKILL.md](../.orchd/SKILL.md) 命名规范 `{provider}-{序号}` 修正。
 
-**会话级指纹豁免（session-id-fingerprint，Session Identity Layer）**：agent 身份支持会话级指纹形态（12 位 hex，SHA-256 短哈希，如 `a1b2c3d4e5f6`），由宿主注入的每对话唯一 `ORCHD_SESSION_ID` 环境变量经 `orchd.ledger.resolve_agent_id` 确定性派生——同一对话内所有命令返回同一指纹，改用另一个对话注入新值即换指纹（一个对话一个永久指纹）。引擎显式会话生命周期 `orchd session start` 生成唯一 session_token/session_id 并写入 `.orchd-runtime/sessions/`，建议宿主每次对话调用一次并把 session_token 写入 `ORCHD_SESSION_ID`；`session current` 查看当前会话，`session end` 结束会话。宿主接入：TRAE 会话由 `ICUBE_CODEMAIN_SESSION` 自动搬运到 `ORCHD_SESSION_ID`；codex / opencode / workbuddy 等由各自接入层调用 `session start` 后写入 session_token。**注入粒度必须是会话级**：每个对话使用唯一且稳定的值；项目级、工作区级或跨对话共享的值均属宿主违约，不得顶替会话级标识。判定标准是同一对话始终得到同一指纹，而同一项目中的不同并行对话必须得到不同指纹。项目级违约会造成同指纹并行、任务归属混淆、E011 单任务冲突，以及实现者/审查者之间的 E016 自审纠缠；应修正宿主注入，不得伪造 agent ID 绕过校验。已彻底废除 `.orchd/.agent_id`：引擎不再读写该文件，未注入时不生成、不借用、不落盘任何身份（写命令 `claim` / `done` / `review` / `amend`（含 `--register`）由引擎拒绝 E033 `session_identity_missing` 并提示宿主注入；只读命令可匿名运行）。指纹形态的 agent_id 视为自动化会话身份，**豁免 E021**（不与人名 `git user.name` 硬比对）；不同对话 / 不同 agent 指纹不同，从而支持宿主为每个独立上下文（含实现会话 spawn 的 subagent）注入各自的会话身份。指纹仅用于自动化会话身份锚定，人工可追溯场景仍用具名 ID `{provider}-{序号}`。
+**会话级身份（session identity）**：agent 身份支持会话级形态（12 位 hex 指纹，SHA-256 短哈希，如 `a1b2c3d4e5f6`），由宿主注入的每对话唯一 `ORCHD_SESSION_ID` 环境变量经 `orchd.ledger.resolve_session_identity` 确定性派生——同一对话内所有命令返回同一指纹，改用另一个对话注入新值即换指纹（一个对话一个永久指纹）。引擎显式会话生命周期 `orchd session start` 生成唯一 session_token/session_id 并写入 `.orchd-runtime/sessions/`，建议宿主每次对话调用一次并把 session_token 写入 `ORCHD_SESSION_ID`；`session current` 查看当前会话，`session end` 结束会话。宿主接入：TRAE 会话由 `ICUBE_CODEMAIN_SESSION` 自动搬运到 `ORCHD_SESSION_ID`；codex / opencode / workbuddy 等由各自接入层调用 `session start` 后写入 session_token。注意：TRAE 旧接入不落 session runtime，写命令（`claim` / `done` / `review` / `amend`）会被 E033 `session_identity_missing` 拒绝；新接入请调用 `session start` 并把其 session_token 写入 `ORCHD_SESSION_ID`（见 [rules/session.md](../.orchd/rules/session.md)）。
+
+**注入粒度必须是会话级**：每个对话使用唯一且稳定的值；项目级、工作区级或跨对话共享的值均属宿主违约，不得顶替会话级标识。判定标准是同一对话始终得到同一指纹，而同一项目中的不同并行对话必须得到不同指纹。项目级违约会造成同指纹并行、任务归属混淆、E011 单任务冲突，以及实现者/审查者之间的 E016 自审纠缠；应修正宿主注入，不得伪造 agent ID 绕过校验。已彻底废除 `.orchd/.agent_id`：引擎不再读写该文件，未注入时不生成、不借用、不落盘任何身份（写命令 `claim` / `done` / `review` / `amend`（含 `--register`）由引擎拒绝 E033 `session_identity_missing` 并提示宿主注入；只读命令可匿名运行）。指纹形态的 agent_id 视为自动化会话身份，**豁免 E021**（不与人名 `git user.name` 硬比对）；不同对话 / 不同 agent 指纹不同，从而支持宿主为每个独立上下文（含实现会话 spawn 的 subagent）注入各自的会话身份。指纹仅用于自动化会话身份锚定，人工可追溯场景仍用具名 ID `{provider}-{序号}`。
+
+**复合派生（A 方案，task-identity-composite-derive 起）**：opencode / codebuddy 等宿主可能在**同一进程**内服务多个对话，仅靠 `ORCHD_SESSION_ID` 单源会共享指纹；引擎支持在 token 之外绑定「每对话码」：
+
+```
+suffix   = (":" + host_conv_id) if host_conv_id else ""
+session_id = sha256("orchd-session:" + ORCHD_SESSION_ID + suffix)
+fingerprint = session_id[:12]        # 仍为 12 位 hex
+```
+
+- 来源优先级：`ORCHD_CONVERSATION_ID`（显式，最高）→ 宿主 allowlist（默认 `CODEBUDDY_SESSION_ID` → `CLAUDE_SESSION_ID`，首个非空）→ 无（退化为 workspace 级旧公式，**零回归**）。`ORCHD_HOST_CONV_ENVS`（逗号分隔）可追加自定义变量名，不改默认 allowlist；引擎不读任意 `*_SESSION_ID`。
+- `session current` 回显四字段（宿主可据此确认注入是否生效）：
+
+```bash
+python .orchd/__main__.py session current
+```
+
+```json
+{
+  "fingerprint": "c93038da191a",
+  "identity_source": "explicit+override",
+  "identity_scope": "conversation",
+  "host_conversation_id": "conv-exp…（15）",
+  "legacy_token_fingerprint": "2b71cb2fb820",
+  "warnings": []
+}
+```
+
+  - `identity_source`：`explicit`（仅 token）/ `explicit+host`（token + 宿主 allowlist 对话码）/ `explicit+override`（token + 显式 `ORCHD_CONVERSATION_ID`，或 `ORCHD_IDENTITY_DERIVE=host`）。
+  - `identity_scope`：`conversation`（绑定每对话码）/ `workspace`（未绑定，多对话共享身份）。
+  - `host_conversation_id`：脱敏回显（前 8 位 + 长度），完整值不落盘。
+  - `legacy_token_fingerprint`：旧单源指纹，用于与升级前身份对账；旧事件缺该字段时读取侧回退 `agent_id`。
+
+- 模式开关 `ORCHD_IDENTITY_DERIVE`：`auto`（默认，按来源链）/ `host`（对话码优先，`identity_source=explicit+override`）/ `legacy`（强制旧公式，回滚与自撤出口）。非法值按 `auto` 继续，`session current` 报 `identity_derive_invalid` 告警（exit_type=continue，不阻断）。
+- `identity_scope=workspace` 时 `session current` 附 `identity_scope_unscoped` 告警（不阻断）：处置出口（注入 `ORCHD_CONVERSATION_ID` / 宿主 allowlist / 接受 workspace / `legacy` 回滚）见 [rules/session.md](../.orchd/rules/session.md)「身份约定」章。
+- 存量会话升级：旧 runtime 不在复合身份名下时 `session current` 可能 E033——按 `session start --adopt` 重入，或设 `ORCHD_IDENTITY_DERIVE=legacy` 以旧身份重入后 `retract` 自撤；旧指纹在途认领的接管出口（legacy 档自撤 / 等 24h TTL 过期 / admin `force-status`）见 rules/session.md。
+
+**已知问题（残余登记，task-identity-closeout）**：
+
+1. **B 档无法仅凭四字段精确归因**：设计 §3.1 的 `identity_source` 枚举为 `explicit` / `explicit+host` / `explicit+override`；`ORCHD_IDENTITY_DERIVE=host` 降级档按 §5.2 记 `explicit+override`，与显式 `ORCHD_CONVERSATION_ID` 覆盖档不可区分（两者同为 `conversation` scope、同一 `legacy_token_fingerprint`）。后续若需按档位精确归因，需新增 `identity_mode` 字段或统一枚举。
+2. **组合矩阵未实现**：设计 §5 的宿主等价矩阵目前只由 C 档自动验证（parity 契约测试覆盖显式对话码 / allowlist / 无对话码三态）；B 档 × 两对话并发、legacy 档 × 宿主注入等组合未做矩阵化覆盖，按需补测。
+3. **历史事件 `identity_scope_unscoped` 告警风暴**：A 方案前的历史账本事件没有 `identity_scope` 字段，读取侧按 `workspace` 解释；若后续引导层对历史事件批量附加告警，可能产生告警风暴——应在消费侧对历史事件（≤ 本方案上线前的 timestamp）做一次性降噪或豁免，而非重写历史事件。
 
 ---
 
@@ -735,3 +795,51 @@ Windows 上 `orchd` 装在用户级 Scripts 目录：`export PATH="$PATH:$HOME/A
 | [docs/runtime-spec.md](runtime-spec.md) | 运行时规格：命令表、状态机、并发与锁 |
 | [docs/self-hosting-design-merged.md](self-hosting-design-merged.md) | 自托管设计 |
 | [CHANGELOG.md](../CHANGELOG.md) | 版本变更记录 |
+
+---
+
+## 附录 A：task-identity 包收口清单（task-identity-closeout，2026-11-12）
+
+本包按 `design/conversation-identity-design-20261111.md` §7 卡序 1→2→3→4 交付：卡 1–3 均经 spec + code 两阶段独立审查后合并回 main；卡 4（本卡）为文档单阶段交付（doc-only，引擎按 `two_phase_single_stage_doc` 只走 code 终审，无 spec 阶段），已在下方「偏差与处置」登记。
+
+| 卡 | 状态 | 合并提交 | AC 结论 |
+|---|---|---|---|
+| task-identity-composite-derive（卡 1：复合派生） | completed | `fdda7363`（+ docs 刷新 `ca03a891`） | 6/6 满足 |
+| task-identity-scope-diagnostics（卡 2：诊断指引） | completed | `36548999`（+ docs 刷新 `f471abe6`） | 5/5 满足 |
+| task-identity-host-inherit（卡 3：宿主继承） | completed | `0bc2f64e` | 5/6 已验证，AC5 待发布负责人确认 |
+| task-identity-closeout（卡 4：本卡） | 本卡合并后 completed | 见本卡合并提交 | 5/5 满足（文档单阶段，经 code 终审后合并） |
+
+### 卡 1 逐条 AC 证据
+
+- AC1（`derive_identity` 单函数统一 + 零回归夹具）：`orchd/ledger/identity.py` 的 `derive_identity(token, host_conv_id)`；三处统一入口为 `resolve_session_identity` 与 `orchd/ledger/session.py` 的 adopt / mint 分支（`session.py:237`、`:360`）；固定夹具 `0123456789abcdef0123456789abcdef` 空对话码 → `2b71cb2fb820`，错误实现（恒拼冒号）的 `97161d36e1e1` 未出现（`tests/contract/test_identity_composite.py` 零回归用例）。
+- AC2（常量与来源清单）：`orchd/constants.py` 新增 `HOST_CONVERSATION_ID_ENVS`（默认 `CODEBUDDY_SESSION_ID`、`CLAUDE_SESSION_ID`）与 `ORCHD_HOST_CONV_ENVS`；`tests/contract/test_identity_composite.py` 覆盖默认清单、首个非空、运行时追加、不读任意 `*_SESSION_ID`。
+- AC3（runtime 四字段与事件三可选键）：runtime 落 `identity_source` / `identity_scope` / `host_conversation_id` / `legacy_token_fingerprint`（`session.py:326-329`、`:365-368`）；账本事件仅在 5 类事件追加前三键（`orchd/gitops_ops/events.py:22-24`、`:83-100`），`BASE_OPTIONAL` 登记于 `orchd/contracts/events.py:47-57`、未新增 `required`；历史事件零迁移（`tests/contract/test_event_contracts.py` 绿）。
+- AC4（`session current` 四字段 + 告警 + 三档）：`session.py:739-752` 输出四字段与 `identity_scope_unscoped` 告警；`ORCHD_IDENTITY_DERIVE=auto|host|legacy` 生效、非法值 `identity_derive_invalid` 告警不阻断；用例见 `tests/contract/test_identity_composite.py`。
+- AC5（跨对话语义）：同 `(token, 对话码)` 两次 adopt 复用同一 runtime（`reused=true`）；同 token 两对话生成两个 runtime、`_owns_task` 双比互不 owning；legacy 档回旧指纹；两对话自审仍被 E016 阻断（`tests/contract/test_identity_composite.py:251-303`，卡 1 code 审查确认）。
+- AC6（verify/基线/范围/CHANGELOG）：卡 1 claim verify 全绿（ruff + 3 个 pytest 文件 + validate）；`file-census-baseline.json` 收录 `tests/contract/test_identity_composite.py`（合并提交 `2251a0b8` / `d3e26c0d` 内）；`git diff --stat` 仅 8 个声明文件 + changelog 片段；CHANGELOG 片段随 done 自动生成（`evt-6ea44ab3916f4a66`）。
+
+### 卡 2 逐条 AC 证据
+
+- AC1（两码登记）：`orchd/guide/errors.py` 新增 `_SESSION_DIAGNOSTIC_GUIDANCE_TABLE` / `SESSION_DIAGNOSTIC_GUIDANCE` / `session_diagnostic_guidance()` 并接入 `error_guidance`；`identity_scope_unscoped` 与 `identity_derive_invalid` 均 `exit_type=continue`、`read=("rules/session.md",)`，hint 含「注入 ORCHD_CONVERSATION_ID 或让宿主提供每对话码」；用例 `tests/test_session_scope.py::TestDiagnosticGuidanceRegistry`。
+- AC2（不改既有 E 码）：既有 E 码指引行判定/exit_type 未改动（仅新增 E043 指引与 A 通道，属 main 遗留红修复，reviewer 确认非返工）；`tests/test_guide.py` 契约（含 `EXIT_TYPE_ACTION_MEANING` 一致性）179 passed；余 4 条功能契约红为包外既有状态。
+- AC3（两态测试）：`tests/test_session_scope.py::TestSessionScopeTwoStates` 覆盖 workspace（告警出现、不阻断、携 `legacy_token_fingerprint`）与 conversation（无告警、脱敏回显）两态。
+- AC4（宿主可读面与生成物）：未新增宿主可读文件（`git diff --stat main...HEAD` 仅 2 个声明文件 + changelog 片段）；`docs/_generated/error-codes.md` 由 `ErrorCode` 枚举生成，两诊断码非枚举成员、内容不变；合并点 `docs check` `ok=true checked=15 drift=[]`（`f471abe6`）。
+- AC5（verify/范围/CHANGELOG）：claim verify `ok=true`（ruff + `tests/test_session_scope.py` + `tests/test_guide.py` + validate）；CHANGELOG 片段随 done 自动生成（DONE `evt-9f7b0294d5444cec`，片段随提交 `5908303c` 落地）。
+
+### 卡 3 逐条 AC 证据
+
+- AC1（`SKILL.md` 复合口径）：`.orchd/SKILL.md` 身份约定段改为 token（必需）+ 可选每对话码的复合派生摘要；首轮 spec 审查以「旧单源表述残留」退回，修正后复审 APPROVED（spec `evt-f3338ef37a2c42d8`，修正提交 `3b78a2ac`）。
+- AC2（`rules/session.md` 身份章 + `rules/install.md` 宿主注入章）：两章已落盘（`fb77045b`）；口径来源为设计 §3/§5 与 `orchd/ledger/identity.py` 实现。
+- AC3（资源登记与安装面完整）：`release/install.py` 无需修改——`rules/**`、`SKILL.md` 由 `.orchd/shared/package-plan.json` 随包；`tests/contract/test_identity_host_parity.py` 证明安装后宿主面文档逐字节一致，`tests/test_installer.py` 45 passed。
+- AC4（dev/host 双跑等价）：parity 测试覆盖显式对话码 `explicit+override`、allowlist `explicit+host`、无对话码等于旧公式；未注入时显式输出 `{"skipped":"identity_scope_unscoped","reason":"host provides no conversation id"}` 并按 `ALLOWED_SKIPS` 计数（`4 passed, 1 skipped`，§5.3 不静默跳过）。
+- AC5（宿主面与独立发版窗口）：宿主面未新增未登记文件、`docs check` 0；「按独立发版窗口提交、不混入 v1.6.4 内部重构批次」无机器证据可核（仓库当前 tag v1.6.3），需发布负责人确认排期——本卡结论为 **5/6 已验证，AC5 待发布负责人确认**。
+- AC6（verify/范围/CHANGELOG）：claim verify `ok=true`（`verify_timeout_seconds=300`，按 `rules/verify.md` 任务级预算通道；理由：`tests/test_installer.py` 定向慢用例须保留）；`git diff --stat main...HEAD` 仅 5 个声明文件 + changelog 片段；CHANGELOG 片段随 done 自动生成（`evt-eef6519a644842ef`）。
+
+### 偏差与处置
+
+- **卡 4 单阶段偏差**：doc-only 由引擎按 `two_phase_single_stage_doc` 只走 code 终审（账本 REVIEW_READY `review_type=code`），无 spec 阶段；包级「spec + code 两阶段」仅约束卡 1–3。
+- 卡 1 规格审查发现删除 `_derive_session_identity_from_token` 兼容导入会打断 `tests/test_cli_shared.py`，已恢复导入并定向回归（8 文件 452 passed）。
+- 卡 2 交付时 main 已存在 E043 `package_closure_incomplete` 枚举与 A 通道 raise，但 guide 层缺指引/通道登记（`tests/test_guide.py` 既有红）；本包在卡 2 写集内做最小补齐，reviewer 确认「契约红必要修复、非返工项」。
+- 卡 3 的 AC5「独立发版窗口、不混入 v1.6.4 内部重构批次」无机器证据可核（仓库当前 tag v1.6.3），需发布负责人确认排期。
+- 卡 3 非阻断观察：`.orchd/shared/conventions.md` 与 `.orchd/rules/review.md` 仍有「身份由 `ORCHD_SESSION_ID` 派生」的简化表述（不在卡 3 写集），后续可独立任务收敛。
+- 残余三项（B 档归因、组合矩阵未实现、历史事件 `identity_scope_unscoped` 告警风暴）见 §5.5「已知问题（残余登记）」。

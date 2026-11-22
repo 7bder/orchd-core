@@ -53,6 +53,16 @@ from orchd.spec.schema import (
 )
 
 from orchd.spec.structure import (
+    _DESIGN_DECISION_RE,
+    _DESIGN_EXCEPTION_KEYS,
+    _DESIGN_FINGERPRINT_RE,
+    _DESIGN_HASH_RE,
+    _DESIGN_ID_RE,
+    _DESIGN_NOTE_KEYS,
+    _DESIGN_REF_KEYS,
+    _DESIGN_TIERS,
+    _DESIGN_TIER_RANK,
+    _DESIGN_VERSION_RE,
     _TASK_PHASE_CONTROL_CHARS,
     Master,
     ValidationError,
@@ -129,7 +139,9 @@ from orchd.spec.roadmap import (
 )
 
 from orchd.spec.verify_cmd import (
+    BASETEMP_TEMPLATE,
     _CROSS_PLATFORM_BASETEMP,
+    _SEGMENT_SEPARATOR_RE,
     _runs_pytest,
     _verify_unsafe_reasons,
     _strip_single_quoted_segments,

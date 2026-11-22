@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -125,6 +126,43 @@ def check_payload(project_root: Path) -> dict[str, Any]:
     if plan.skipped:
         result["not_applicable"] = [item.as_dict() for item in plan.skipped]
         result["hint"] = f"{result['hint']}；not_applicable：{_skip_reasons(plan.skipped)}"
+    result = _append_host_parity_lane(project_root, result)
+    return result
+
+
+#: host-parity 冒烟契约测试（task-host-parity-contract AC4：测试纳入 check lane，
+#: 文档入口见 docs/host-inheritance.md）。引擎仓判定沿用 repo_role：宿主无 tests/
+# ⇒ 该 lane 记 not_applicable，不把「没得跑」当成失败或通过。
+HOST_PARITY_TEST_RELPATH = Path("tests") / "contract" / "test_host_parity.py"
+
+
+def _host_parity_check_args(project_root: Path) -> list[str] | None:
+    """host-parity lane 的 pytest 参数；非引擎仓（无契约测试文件）返回 ``None``。"""
+    if not (project_root / HOST_PARITY_TEST_RELPATH).is_file():
+        return None
+    return [
+        "-m", "pytest", str(project_root / HOST_PARITY_TEST_RELPATH),
+        "-q", "-n", "0", "-p", "no:cacheprovider",
+        "--basetemp", str(Path(tempfile.gettempdir()) / "orchd-check-parity"),
+    ]
+
+
+def _append_host_parity_lane(project_root: Path, result: dict[str, Any]) -> dict[str, Any]:
+    """把 host-parity 冒烟契约并入 check 结果（存在才跑；失败计入整体 ok）。"""
+    parity_args = _host_parity_check_args(project_root)
+    if parity_args is None:
+        result.setdefault("not_applicable", []).append({
+            "name": "host-parity",
+            "reason": "not_engine_repo",
+            "paths": [str(HOST_PARITY_TEST_RELPATH)],
+        })
+        return result
+    parity = run_check(project_root, {"host-parity": parity_args})
+    item = parity["checks"]["host-parity"]
+    result["checks"]["host-parity"] = item
+    result["ok"] = bool(result.get("ok")) and bool(item.get("ok"))
+    if not item.get("ok"):
+        result["hint"] = "静态门禁未过（含 host-parity 冒烟契约）：修复后重跑"
     return result
 
 

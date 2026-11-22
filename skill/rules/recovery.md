@@ -78,19 +78,22 @@ guide:
 
 | 通道 | 产生方式 | 是否经 attach_error_guidance | 全部码（登记口径以 `orchd/guide.py::ERROR_CODE_CHANNELS` 为唯一真源，本表由 `tests/test_guide.py::TestChannelRegistry` 四通道**双向**核对） |
 |---|---|---|---|
-| **A 异常** | `OrchdError` 实例构造后冒泡（raise；builder 先构造再返回也算） | ✅ 是 | 27 码：E001/E002/E003/E005/E007-E019（去 E020）/E022/E025/E027/E028/E029/E030/E033/E034/E036/E039 |
-| **B 批量校验** | spec.py ValidationError 被 validate/intake 收集成数组 | ❌ 否（需 annotate_validation_items 接线） | 14 码：E003/E004/E005/E006/E022/E023/E024/E025/E026/E027/E029/E030/E037/E038 |
-| **C 手工 dict** | `structured_error("Exxx", …)` 或手拼 `{"code":"Exxx", …}` 后 return | ❌ 否（需 structured_error 接线） | 8 码：E007/E015/E021/E028/E030/E031/E032/E035 |
+| **A 异常** | `OrchdError` 实例构造后冒泡（raise；builder 先构造再返回也算） | ✅ 是 | 27 码：E001/E002/E003/E005/E007-E019（去 E020）/E022/E025/E027/E028/E029/E030/E033/E034/E036/E039/E044 |
+| **B 批量校验** | spec.py ValidationError 被 validate/intake 收集成数组 | ❌ 否（需 annotate_validation_items 接线） | 13 码：E003/E004/E005/E006/E022/E023/E024/E025/E026/E027/E029/E037/E038 |
+| **C 手工 dict** | `structured_error("Exxx", …)` 或手拼 `{"code":"Exxx", …}` 后 return | ❌ 否（需 structured_error 接线） | 10 码：E007/E015/E021/E028/E030/E031/E032/E035/E039/E044 |
 | **D Shell hook** | pre-commit hook 内 echo 文本 | ❌ 否（非 JSON） | 2 码：E017（审查期实现者冻结）/E020（越界提交） |
 
-**通道登记核对（指针式 2026-09-28 task-pass10-counts-pointers：实时以 `orchd/guide.py::ERROR_CODE_CHANNELS` 与 `orchd/errors.py` 为准，快照会过期）**：2026-10-06 快照（pass13 §11-8b 按实测更正登记表后）A 单通道 18 码（E001/E002/E008-E014/E016/E018/E019/E033/E034/E036/E039/E041/E042）、B 单通道 8 码（E004/E006/E023/E024/E026/E037/E038/E040）、C 单通道 4 码（E021/E031/E032/E035）、D 单通道 1 码（E020）；双/多通道码：A+B 6 码（E003/E005/E022/E025/E027/E029）、A+C 3 码（E007/E015/E028）、A+D 1 码（E017）、A+B+C 1 码（E030）。本快照由 `tests/test_docs_single_source.py::TestRedLineSummaryLock` 的通道计数判据锁死（判据从登记表实时取数）。按**码段范围**书写时须排除仅 B 的 E004/E006——旧表述 `E001-E019` 把二者误算进 A 通道，是本行更正的直接原因。
+**通道登记核对（指针式 2026-09-28 task-pass10-counts-pointers：实时以 `orchd/guide.py::ERROR_CODE_CHANNELS` 与 `orchd/errors.py` 为准，快照会过期）**：2026-11-19 快照（E039/E044 补登 C 通道后）A 单通道 30 码（E001/E002/E008/E009/E010/E011/E012/E013/E014/E016/E018/E019/E033/E034/E036/E041/E042/E043/E045/E046/E047/E048/E049/E050/E051/E052/E053/E054/E055/E059）、B 单通道 9 码（E004/E006/E023/E024/E026/E037/E038/E040/E056）、C 单通道 4 码（E021/E031/E032/E035）、D 单通道 1 码（E020）；双/多通道码：A+B 8 码（E003/E005/E022/E025/E027/E029/E057/E058）、A+C 6 码（E007/E015/E028/E030/E039/E044）、A+D 1 码（E017）。本快照由 `tests/test_docs_single_source.py::TestRedLineSummaryLock` 的通道计数判据锁死（判据从登记表实时取数）。按**码段范围**书写时须排除仅 B 的 E004/E006——旧表述 `E001-E019` 把二者误算进 A 通道，是本行更正的直接原因。
 
-**通道码的「一码双面」**（pass13 §11-8b 实测，读表时别当成矛盾）：E028/E029/E030 同属
+**通道码的「一码双面」**（pass13 §11-8b 实测，读表时别当成矛盾）：E028/E029 同属
 `WARNING_CODES`（B 通道批量校验里是 warning，不阻断），但在 A 通道是**硬阻断**——
 `orchd/cli/commands/control/amend_register_gate.py::_amend_register_gate`（E028）与
 `orchd/cli/commands/control/amend_patch_fields.py::_amend_patch_fields`（E029）
-直接（回收侧见 `orchd/worktree/recycle/journal.py::_task_status_for_recycle`）
-`raise OrchdError` 拒绝注册/拒绝回收。因此「在 WARNING_CODES 里」不等于「运行时不阻断」。
+直接 `raise OrchdError` 拒绝注册；E030 同理：C 通道（gitops/ledger warn dict）是告警，
+A 通道（回收侧见 `orchd/worktree/recycle/journal.py::_task_status_for_recycle`）
+`raise OrchdError` 拒绝回收。因此「在 WARNING_CODES 里」不等于「运行时不阻断」。
+（task-error-envelope-semantics D7-4 后 E030 的 B 通道位点已下线：quality 的
+E030 降级条目改为 E003 fail-closed，B 面由多通道改回 A+C。）
 该矛盾已由 pass13 §11-8a 闭环：`exit_type` 与阻断性解耦——五分法词汇的生产真源是
 `orchd/guide.py::_VALID_EXIT_TYPES` / `EXIT_TYPE_ACTION_MEANING`（每档写明是否隐含不阻断），
 `continue` 的准入条件是「该码**无**通道 A」；判据 `tests/test_guide.py::TestExitTypeContract`
@@ -156,3 +159,46 @@ A = `done` 前置对账在 `orchd/onboard/lifecycle/core/reconcile.py`
   开任务重评；届时若选 fail-closed，须先补「拿不到锁的频率」统计作为依据。
 - **定级依据来源**：pass5 全量审查（`review/orchestra-full-review-20260919-pass5-Qoder.md`）标为
   「两轮挂另议」；本轮由用户裁决采纳定级。
+
+## 设计绑定拒绝的处置（E044-E059）
+
+> 设计绑定门禁的稳定标签与码段一一对应（真源 `design/design-binding-design.md` §13）。
+> 码段整体顺延一位（E043 已被 `package_closure_incomplete` 占用），已进
+> `orchd/errors.py::ErrorCode`；CLI 与门禁均直接抛码，处置动作一致。
+
+| label | 触发 | 处置 |
+| --- | --- | --- |
+| `design_card_missing`（E044） | L2/L3 实现卡无 `design_refs`，或 refs 指向不存在的设计卡 | `design link --task <impl> --design <id> --sections <s>` |
+| `design_doc_missing`（E045） | 设计卡声明的文档不存在/未提交 | `design init --task task-<design_id>` |
+| `design_not_approved`（E046） | 文档 `meta.status` 不是 approved | 由 done 交接的 reviewer 会话执行 `design approve` |
+| `design_hash_mismatch`（E047） | 正文哈希与 refs/meta 不一致 | `design revise` → `design check` → `design sync` |
+| `design_ref_invalid`（E048） | section/decision/version 不存在或为空 | 重跑 `design link`，section id 以 `design status` 为准 |
+| `design_tier_downgrade_requires_exception`（E049） | 无有效 exception 且 effective < computed | `design exception --task <impl> --requested-tier <t> --effective-tier <t> --reason <r>` |
+| `design_review_required`（E050） | L3 缺独立设计审查记录 | 由本会话 spawn 的独立 subagent 提交 spec 审查 APPROVED |
+| `design_self_approval_forbidden`（E051） | 批准指纹等于作者/`claimed_by` | 换 done 交接的 reviewer 会话执行，不得自铸身份 |
+| `design_card_map_invalid`（E052） | card map JSON/依赖/伞包/AC 不合法 | 先修 `<!-- BEGIN CARD MAP -->` 再 `design check --strict` |
+| `design_reconcile_hard_conflict`（E053） | 重复/写集/依赖/在途/伞包/manifest hard 冲突 | `design scaffold-cards --dry-run` 看冲突并改拆解 |
+| `design_reconcile_soft_conflict`（E054） | soft 冲突未带 reason/reviewer | `design apply-cards --proposal <p> --yes --reason <r>` |
+| `design_umbrella_gap`（E055） | 伞包未覆盖全部卡或覆盖越界 | 补齐 umbrella `depends_on` 后重跑 scaffold-cards |
+| `design_host_policy_invalid`（E056，退 2） | 宿主 `design.json` 不合法 | 修 `.orchd/shared/design.json` 后 `design check --host` |
+| `design_meta_invalid`（E057，退 2；设计卡 done 自检走 A） | meta JSON/字段/哈希格式不合法 | `design sync` 重写 meta 块；结构性问题手工修正文标记 |
+| `design_path_invalid`（E058，退 2；设计卡 done 自检走 A） | 文档路径不符合 design_dir/naming | 移到 `design/<design_id>.md` 后 `design check --task <t> --host` |
+| `design_note_missing`（E059） | L1 缺四段 note 或为空；L2/L3 误用 note | `design note --task <impl> --file note.json`（L2/L3 改用 `design link`） |
+
+## 任务快照缺失 / 覆盖率不足（snapshot_coverage_gap）
+
+注册提案（`amend --register`）会先校验任务快照的覆盖率；覆盖率低于下限（默认 50%）或没有任何
+`mod-*/spec.json` 时，返回 E007 `snapshot_coverage_gap`，details 带 `coverage`、`covered_tasks`、
+`spec_count`、`task_count` 与 `min_coverage`。
+
+受管自愈（不触碰账本、checkpoint 与既有事件）：
+
+```bash
+python .orchd/__main__.py init --snapshots-only
+```
+
+该命令按 canonical master 在账本/快照同根目录（默认 `.orchd/`，可用 `ORCHD_HOME`
+重定向）重建 `mod-*/spec.json`，清理孤儿快照目录，并用与常规 `init` 相同的快照布局；
+仅补快照，不初始化空账本，也不重置
+`attempt_count` / 运行状态，因而可安全重复执行。若项目尚无 master，命令会报
+`init_snapshots_only_requires_master`，需先恢复 master 再重试。

@@ -32,7 +32,7 @@ from orchd.gitops.repo import for_project as _repo_for_project
 from orchd.ledger import Store, TaskDerived, session_lineage
 from orchd.line_ctx import resolve_task_branch_for
 from orchd.review import (
-    extract_review_comments as _extract_review_comments,
+    build_review_comments as _build_review_comments,
     files_to_review as _files_to_review,
     find_last_done_event as _find_last_done_event,
 )
@@ -115,7 +115,10 @@ def _attach_verify_head_drift(
             raise NotApplicableError("任务 worktree 未解析到：不在主工作树复跑")
         from orchd.onboard.lifecycle.core import rerun_verify_at_head
 
-        return rerun_verify_at_head(task_def, task_id, wt_root)
+        # task-verify-budget-unify AC1：复跑沿用 DONE 存证里的同一份 plan
+        # （budget 必然一致）；旧存证无 plan 时由 rerun 侧回退并记 degraded。
+        return rerun_verify_at_head(
+            task_def, task_id, wt_root, plan=verify.get("plan"))
 
     at_head = run_guard(
         _rerun, guard_name="verify_at_head_rerun", on_error=GUARD_WARN,
@@ -193,7 +196,7 @@ def _claim_review_branch(
         "files_to_review": files_to_review,
         ACCEPTANCE_CRITERIA_FIELD: task_def.get(ACCEPTANCE_CRITERIA_FIELD, []),
         "changes_description": changes_description,
-        "review_comments": _extract_review_comments(store, task_id, derived),
+        "review_comments": _build_review_comments(store, task_id),
         "event_id": event["event_id"],
     }
     # task-review-subagent-lineage-record（档 1）+ P0-3（task-review-hardblock-e3-

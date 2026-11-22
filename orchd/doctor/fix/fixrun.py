@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import time
 
-from orchd.doctor.residue import _MANUAL_ACTIONS, detect_residues
+from orchd.doctor.residue import detect_residues, is_auto_executable
 from orchd.doctor.runtime import _is_protected_path, _pre_delete_lock_recheck, _run_git
 from .delete import _delete_file
 from .dispose import _dispose_file_to_backup, _dispose_residual_dir
@@ -132,14 +132,23 @@ def _doctor_fix_impl(
             to_clean.append(item)
 
     # 不可自动处置项单列（事件全为 FORCE_STATUS 的幽灵任务 / 含真实内容的残留目录），
-    # 避免 --fix 报伪失败；判据为恒人工处置动作集合（单一事实源 _MANUAL_ACTIONS）
-    skipped_manual: list[dict[str, Any]] = [
-        i for i in to_clean if i.get("action") in _MANUAL_ACTIONS
-    ]
-    if skipped_manual:
-        to_clean = [
-            i for i in to_clean if i.get("action") not in _MANUAL_ACTIONS
-        ]
+    # 避免 --fix 报伪失败；处置资格单一判据 = is_auto_executable
+    # （task-doctor-residue-safety AC3：与 auto_clean 共用同一谓词，不再各自维护
+    # type/action 白名单；unknown_action 一并在此 fail-closed 拦下）
+    skipped_manual: list[dict[str, Any]] = []
+    still_cleaning: list[dict[str, Any]] = []
+    for item in to_clean:
+        executable, refusal = is_auto_executable(item)
+        if executable:
+            still_cleaning.append(item)
+        else:
+            skipped_manual.append({
+                **item,
+                "skipped": refusal.split(":", 1)[0],
+                "reason": refusal,
+                "backup": None,
+            })
+    to_clean = still_cleaning
 
     # dry-run 模式：只报告不执行
     if dry_run:

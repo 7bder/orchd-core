@@ -53,6 +53,18 @@ task-e039-escape-hatch-bypass-fix，pass6 Q-1）：
    目标集合（被排除的登记测试判未覆盖）；
 4. **目标集合**只取 pytest 段内、且非排除项取值的 ``tests/*.py`` 路径（非 pytest 段的
    静态检查目标不计入）。
+5. **R3（task-e039-plan-coverage）：优先消费 VerifyPlan 的可执行证据**——
+   :func:`plan_coverage` / :func:`plan_baseline_test_coverage` 用命令自身的选择参数跑
+   ``pytest --collect-only``，要求登记测试文件至少有一个 selected node（``-k`` 命中 ≥1
+   节点即算覆盖，0 节点判缺口）；目录级目标只有在**未收窄**（且非 ``--collect-only`` 零
+   执行、无 ``-x/--maxfail`` 早停、无 ``-o/--override-ini`` 改写 addopts，并经
+   :func:`verify_command_covers_all_tests` 白名单确认）时才作为超集逃逸口。证明不可用
+   （无 pytest 段 / 未识别选项 / ``--lf`` / 收集失败 / 上述削减项）时回落上述 legacy 正则
+   判据并记降级痕，不把「证不出来」当成「已覆盖」或「有缺口」。
+6. **登记值支持 ``path::node`` 切片（D3）**：登记表的值可写成
+   ``tests/test_x.py::test_node``——覆盖判定的最小单元仍是**文件**（pytest 的切片目标必然
+   执行该文件），切片出现即视为该文件已覆盖；不带切片的值保持历史的精确匹配语义。切片
+   只给「优先跑哪个 node」的提示，不放宽门禁（:func:`registered_test_covered`）。
 
 已知**不**覆盖面（写在此处避免把门禁名当全覆盖）：
 
@@ -68,6 +80,7 @@ task-e039-escape-hatch-bypass-fix，pass6 Q-1）：
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
@@ -76,11 +89,11 @@ from orchd.errors import ErrorCode, OrchdError
 
 # 共享入口（仓库相对 POSIX 路径）→ 必须出现在 verify_command 的既有测试文件。
 SHARED_ENTRY_TESTS: dict[str, tuple[str, ...]] = {
+    # 2026-11-11 task-gate-single-pass：L3 裁决层子包，行为面由本卡契约测试覆盖（尾斜杠=包级通配）。
+    "orchd/gate/": ("tests/contract/test_gate_single_pass.py",),
     # 2026-10-23 task-release-command-skeleton：新增 release 命令模块，其行为面由
     # tests/test_cli_release.py 覆盖；改它须把该测试放进 verify_command。
-    "orchd/cli/commands/release.py": (
-        "tests/test_cli_release.py",
-    ),
+    "orchd/cli/commands/release.py": ("tests/test_cli_release.py",),
     # 2026-09-19 task-cli-json-envelope：改 main() 的 argparse 错误出口后只跑了
     # tests/test_cli_contract.py，漏了断言同一 CLI 行为的 test_cli_workflow.py。
     "orchd/cli/__init__.py": (
@@ -114,10 +127,42 @@ SHARED_ENTRY_TESTS: dict[str, tuple[str, ...]] = {
         "tests/test_cli_query.py",
         "tests/test_nogit_init_layout.py",
     ),
+    # 2026-11-12 task-design-cli-link：design 命令组（14 子命令）的行为面由
+    # tests/test_design_cli.py 独占断言；manifest 的命令元数据被 test_docs 的命令
+    # 总览表对账断言。两条都进 E039 登记面（改它们必须跑对应测试）。
+    "orchd/cli/commands/design.py": ("tests/test_design_cli.py",),
+    # 2026-11-13 task-policy-limits-registry：policy 命令组（show/check）的 JSON 契约由
+    # tests/test_cli_contract.py 的 COMMAND_ARGV 对拍，命令总览表由 tests/test_docs.py 对账；
+    # 阈值注册表行为面由 tests/test_policy_limits.py 独占。三者都进 E039 登记面。
+    # 2026-11-13 task-waiver-ledger：policy waive/waivers 子命令的审批账行为由
+    # tests/test_policy_waivers.py 独占。
+    "orchd/cli/commands/policy.py": (
+        "tests/test_policy_limits.py",
+        "tests/test_policy_waivers.py",
+        "tests/test_cli_contract.py",
+        "tests/test_docs.py",
+    ),
+    # 2026-11-14 task-feature-manifest：features list/check 命令组的行为面由
+    # tests/test_feature_manifest.py 独占断言（清单真源 + 全覆盖门禁）；JSON 契约由
+    # tests/test_cli_contract.py 的 COMMAND_ARGV 对拍，命令总览表由 tests/test_docs.py 对账。
+    "orchd/cli/commands/features.py": (
+        "tests/test_feature_manifest.py",
+        "tests/test_cli_contract.py",
+        "tests/test_docs.py",
+    ),
+    "orchd/cli/manifest.py": ("tests/test_docs.py",),
+    # 2026-11-13 task-verify-plan-model：验证层模型（selection / coverage proof / planner）
+    # 的行为面由 tests/test_verify_plan.py 独占断言；包级通配键防拆分子模块后失明。
+    "orchd/verify/": ("tests/test_verify_plan.py",),
     # 2026-11-03 task-host-guard-config：新增只读宿主 guard CLI 入口（guards list），
     # 行为面由 tests/test_host_guard_config.py 独占断言；改它须跑该测试。
     "orchd/cli/commands/guards.py": (
         "tests/test_host_guard_config.py",
+    ),
+    # 2026-11-10 task-draft-check-command：新增 draft 命令组（check 只读诊断 /
+    # compile 内存编译），行为面由 tests/test_draft.py 独占断言；改它须跑该测试。
+    "orchd/cli/commands/draft.py": (
+        "tests/test_draft.py",
     ),
     # task-deps-graph-truth-source / task-docsgen-manifest：两个命令组的 argparse 出口与
     # 退出码契约被专属测试直接断言（deps 的 init/check/sync 与 docs 的 list/check/write）；
@@ -308,6 +353,8 @@ CLI_COMMAND_MODULE_EXEMPT: dict[str, str] = {
     ),
     "orchd/cli/commands/lessons.py": "经验回灌命令组，行为面由 tests/test_lessons*.py 覆盖",
     "orchd/cli/commands/line.py": "分线只读命令，对外面由通用门覆盖",
+    "orchd/cli/commands/package.py": "分发闭包只读命令组（薄封装，不写盘），"
+                                     "判据真源在 orchd/package_closure.py，对外面由通用门覆盖",
     "orchd/cli/commands/misc/__init__.py": "零散运维命令（W6-C7 子包化，入口纯重导出），"
                                            "对外面由通用门覆盖",
     "orchd/cli/commands/query.py": "只读查询命令，对外面由通用门覆盖",
@@ -601,6 +648,33 @@ def verify_command_covers_all_tests(verify_command: str) -> bool:
     return False
 
 
+#: 登记值的 node 切片分隔符（``tests/test_x.py::test_node``）。
+NODE_SEPARATOR = "::"
+
+
+def registered_test_file(required: str) -> str:
+    """登记值的**文件部分**：``tests/a.py::test_x`` → ``tests/a.py``。
+
+    登记表现在允许 ``path::node`` 切片（D3）：切片只是「取证时优先跑这个 node」的提示，
+    覆盖判定的最小单元仍是**文件**——pytest 的 ``path::node`` 目标必然执行该文件，
+    因此切片出现即视为该文件已覆盖（E039 与宿主 drift guard 同口径）。
+    """
+    return str(required).split(NODE_SEPARATOR, 1)[0].strip()
+
+
+def registered_test_covered(required: str, targets: Iterable[str]) -> bool:
+    """登记值是否被 verify 的测试目标覆盖（切片按文件判、非切片按精确匹配判）。
+
+    ``targets`` 为 :func:`verify_command_test_targets` 解析出的文件目标集合；登记值
+    带 ``::node`` 时只比对文件部分，不带切片时保持历史的精确匹配语义（零回归）。
+    """
+    files = {str(target).replace("\\", "/") for target in targets}
+    required_file = registered_test_file(required).replace("\\", "/")
+    if not required_file:
+        return False
+    return required_file in files
+
+
 def shared_entry_key_matches(entry: str, path: str) -> bool:
     """登记键是否命中某个仓库相对路径（尾斜杠键 = 包级通配）。
 
@@ -647,8 +721,12 @@ def shared_entry_coverage_gaps(
         if not any(shared_entry_key_matches(entry, path) for path in changed):
             continue
         for test in entries[entry]:
-            if test not in targets:
-                gaps.append({"shared_entry": entry, "required_test": test})
+            # 登记值可带 ``path::node`` 切片（D3）：切片视为覆盖该文件，其余精确匹配。
+            if not registered_test_covered(test, targets):
+                gaps.append({
+                    "shared_entry": entry,
+                    "required_test": registered_test_file(test),
+                })
     return gaps
 
 
@@ -715,4 +793,436 @@ def missing_baseline_test_coverage(
         "required_test": None,
         "reason": "pytest 目标中无任一基线既有（本任务动手前已存在于基线分支）测试文件",
         "verify_targets": list(targets),
+    } for path in touched]
+
+
+# ----------------------------------------------------------------------
+# R3：VerifyPlan 口径的可执行覆盖证据（task-e039-plan-coverage）
+# ----------------------------------------------------------------------
+
+def _narrows(selection: Any) -> bool:
+    """选择面是否削减了执行集合。
+
+    复用 :attr:`Selection.narrows` 并补齐 ``--ignore-glob``：后者同属排除项，但
+    ``Selection.narrows`` 只覆盖 ``--ignore``。本模块按**执行语义**判定（宁可多取证，
+    不把被排除的目录当成已覆盖）。
+    """
+    return bool(selection.narrows or selection.ignore_globs)
+
+
+def _executes_whole_suite(selection: Any) -> bool:
+    """该选择段是否承诺「执行整个收集面」（超集逃逸口的前提）。
+
+    三条与 legacy 白名单同向的排除项（task-e039-plan-coverage 复审 AC2）：
+
+    - ``--collect-only``：只收集、**零条执行** ⇒ 一条登记测试都不会跑；
+    - ``-x`` / ``--maxfail``：首个失败即中止 ⇒ 「目录目标 ⇒ 所有文件都跑过」不成立；
+    - 收窄项（``-k`` / ``-m`` / ``--deselect`` / ``--ignore`` / ``--ignore-glob``）。
+
+    ``-o`` / ``--override-ini`` 能改写 ``addopts`` 进而改变收集面，``Selection`` 未留痕，
+    由 :func:`_override_ini_used` 在命令层单独拦截。
+    """
+    return (
+        not _narrows(selection)
+        and not selection.collect_only
+        and selection.maxfail is None
+    )
+
+
+def _override_ini_used(verify_command: str) -> bool:
+    """verify_command 的 pytest 段是否带 ``-o`` / ``--override-ini``。
+
+    这两个选项可改写 ``addopts``（含 ``-k`` / ``--ignore`` 等选择参数），使命令的字符串
+    形态与实际收集面脱钩；Legacy 白名单同样不认（:data:`_BENIGN_OPTION_TOKENS` 无此项）。
+    """
+    for segment in re.split(r"&&|;|\|\|", verify_command or ""):
+        args = _pytest_own_args(segment)
+        if not args:
+            continue
+        for token in args:
+            if token == "--":
+                break
+            if token.partition("=")[0] in ("-o", "--override-ini"):
+                return True
+    return False
+
+
+@dataclass(frozen=True)
+class PlanCoverage:
+    """一次 verify_command 在 **VerifyPlan 口径**下的覆盖证据（E039 / 形态 A 共用）。
+
+    ``degraded`` 非空 ⇒ 本次证明不可用（命令不可证明），调用方必须回落 legacy 正则
+    （:func:`missing_shared_entry_tests` / :func:`missing_baseline_test_coverage`）并记
+    降级痕——**不得**把「证不出来」当成「已覆盖」或「有缺口」。
+    """
+
+    tier: str = ""
+    reason: str = ""
+    touched: tuple[str, ...] = ()
+    required: tuple[str, ...] = ()
+    selected: tuple[str, ...] = ()
+    covers_all: bool = False
+    gaps: tuple[dict[str, Any], ...] = ()
+    degraded: tuple[str, ...] = ()
+
+    @property
+    def usable(self) -> bool:
+        """本次证据是否可用（不可用 ⇒ 调用方回落 legacy 判定）。"""
+        return not self.degraded
+
+    def as_dict(self) -> dict[str, Any]:
+        """转成可进 E039 details / 降级上下文的纯 dict（审计用）。"""
+        return {
+            "tier": self.tier,
+            "reason": self.reason,
+            "touched": list(self.touched),
+            "required": list(self.required),
+            "selected": list(self.selected),
+            "covers_all": self.covers_all,
+            "degraded": list(self.degraded),
+        }
+
+
+#: pytest「收集成功但 0 条被选中」的退出码（``ExitCode.NO_TESTS_COLLECTED``）。
+#: ``build_proof`` 把它归入 ``ok=False``（非零退出），但对覆盖判定它恰恰是**有效证据**：
+#: 选择参数一条 node 都没选中（AC1 的「0 节点 ⇒ E039」）。若不识破，就会降级回落 legacy
+#: 正则，把「文件名写了但被 -k 全过滤」误判成已覆盖。
+_PYTEST_NO_TESTS = "collect_failed: exit 5"
+
+
+def _zero_selected(proof: Any) -> bool:
+    """该证明是否表示「收集成功但选择面为空」（而非收集失败）。"""
+    return not proof.ok and proof.error == _PYTEST_NO_TESTS
+
+
+def _selection_proves(
+    selection: Any,
+    test: str,
+    *,
+    collect: bool,
+    cwd: str | None,
+    timeout: float | None,
+    runner: Any,
+) -> bool | None:
+    """该 pytest 段是否真的会执行 ``test`` 的至少一个 node（``None`` = 证不出来）。
+
+    - 目录级 / 无目标且未收窄 ⇒ 全量执行，必然覆盖；
+    - 点名文件且未收窄 ⇒ 必然执行（无需起子进程）；
+    - 收窄 ⇒ 用同一组选择参数跑 ``--collect-only`` 取证。带 ``--ignore`` /
+      ``--ignore-glob`` 时**必须按命令自身路径取证**：pytest 的显式路径参数会压过
+      ``--ignore``（实测 ``pytest tests/x.py --ignore=tests/x.py`` 仍收集 122 项），
+      只把路径换成被测文件会得到假通过；其余收窄项（``-k`` / ``-m`` / ``--deselect``）
+      是 node 级过滤，按被测文件收窄与命令等价且更省时。
+    """
+    if not selection.is_full_suite and test not in selection.paths:
+        return False
+    if not _narrows(selection):
+        return True
+    if not collect:
+        return None
+    from orchd.verify.coverage import build_proof
+
+    ignore_narrowed = bool(selection.ignored or selection.ignore_globs)
+    proof = build_proof(
+        selection,
+        paths=None if ignore_narrowed else (test,),
+        cwd=cwd,
+        timeout=timeout,
+        runner=runner,
+    )
+    if _zero_selected(proof):
+        return False
+    if not proof.ok:
+        return None
+    return proof.covers(test)
+
+
+def plan_coverage(
+    entries: Mapping[str, Sequence[str]],
+    changed_files: Iterable[str],
+    verify_command: str,
+    *,
+    collect: bool = True,
+    cwd: str | None = None,
+    timeout: float | None = 120.0,
+    runner: Any = None,
+) -> PlanCoverage:
+    """按 VerifyPlan 口径判定「改动的共享入口是否被 verify_command 真正执行」。
+
+    AC1/AC2（task-e039-plan-coverage）：判据不再是「命令里写了哪个文件名」，而是
+    「这组选择参数真的会选中登记测试的 node」——``pytest tests/test_gitops.py -k
+    merge_parent_side`` 命中 ≥1 节点视为覆盖，0 节点判缺口；``pytest tests/`` 只有在
+    **未收窄**（且 ``plan.tier == full``）时才作为超集逃逸口，``pytest tests/ -k cli``
+    不再等同于全量。
+
+    返回结构见 :class:`PlanCoverage`：``degraded`` 非空表示命令不可证明（无 pytest 段 /
+    未识别选项 / ``--lf`` / 收集失败），调用方回落 legacy 正则并记降级痕。
+
+    ``timeout`` 默认 120s（与 :data:`orchd.verify.coverage.DEFAULT_COLLECT_TIMEOUT_S`
+    同档）：done 门禁不得起无上限子进程，``None`` 仅限显式需要不限时的调用方。
+    """
+    changed = {str(path).replace("\\", "/") for path in changed_files}
+    touched = tuple(sorted(
+        entry
+        for entry in entries
+        if any(shared_entry_key_matches(entry, path) for path in changed)
+    ))
+    required = tuple(sorted({
+        # 登记值允许 ``path::node`` 切片（D3）：collect-only 证据按**文件**取证。
+        registered_test_file(test).replace("\\", "/")
+        for entry in touched
+        for test in entries[entry]
+        if registered_test_file(test)
+    }))
+    if not touched:
+        # 未触及受管入口 ⇒ 无需取证（也不算降级噪音）。
+        return PlanCoverage(reason="no_changed_entry")
+    try:
+        from orchd.verify.planner import plan_verify
+        from orchd.verify.selection import parse_verify_command
+
+        selections = parse_verify_command(verify_command)
+        plan = (
+            plan_verify(changed, verify_command, registry=entries, collect=False)
+            if selections
+            else None
+        )
+    except Exception as exc:  # noqa: BLE001 - plan 基建故障一律回落 legacy（fail-open + 留痕）
+        return PlanCoverage(
+            touched=touched,
+            required=required,
+            degraded=(f"plan_unavailable: {type(exc).__name__}: {exc}",),
+        )
+    if not selections or plan is None:
+        return PlanCoverage(
+            tier="full",
+            reason="no_pytest_segment",
+            touched=touched,
+            required=required,
+            degraded=("no_pytest_segment: verify_command 中没有 pytest 段",),
+        )
+    if plan.unknown_options:
+        return PlanCoverage(
+            tier=plan.tier,
+            reason="unknown_options",
+            touched=touched,
+            required=required,
+            degraded=(
+                "unknown_options: " + ", ".join(plan.unknown_options),
+            ),
+        )
+    if plan.reason == "last_failed_cache_dependent":
+        return PlanCoverage(
+            tier=plan.tier,
+            reason=plan.reason,
+            touched=touched,
+            required=required,
+            degraded=("last_failed_cache_dependent: --lf/--last-failed 依赖缓存",),
+        )
+    if any(selection.collect_only for selection in selections):
+        # 只收集、零执行 ⇒ 一条登记测试都不会跑，不能当覆盖。**必须独立兜住**：
+        # planner 在目录 / 无目标形态下先判 ``directory_target``，``collect_only_zero_execution``
+        # 的 reason 在 ``pytest tests/ --collect-only`` 上不可达（复审 AC2 实测）。
+        return PlanCoverage(
+            tier=plan.tier,
+            reason="collect_only_zero_execution",
+            touched=touched,
+            required=required,
+            gaps=tuple(
+                {"shared_entry": entry, "required_test": registered_test_file(test)}
+                for entry in touched
+                for test in entries[entry]
+                if registered_test_file(test)
+            ),
+        )
+    if any(selection.maxfail is not None for selection in selections):
+        # ``-x`` / ``--maxfail``：首个失败即中止，「目录目标 ⇒ 所有文件都跑过」不成立；
+        # 也不能断言「没跑」——证不出来 ⇒ 回落 legacy（其白名单同样不认该选项）。
+        return PlanCoverage(
+            tier=plan.tier,
+            reason="maxfail_early_exit",
+            touched=touched,
+            required=required,
+            degraded=("maxfail_early_exit: -x/--maxfail 会在首个失败处中止",),
+        )
+    if _override_ini_used(verify_command):
+        # ``-o/--override-ini`` 可改写 addopts 的选择面，命令字符串与实际收集面脱钩。
+        return PlanCoverage(
+            tier=plan.tier,
+            reason="override_ini",
+            touched=touched,
+            required=required,
+            degraded=("override_ini: -o/--override-ini 可改写 addopts 集合",),
+        )
+    if (
+        plan.tier == "full"
+        # 超集逃逸口与 legacy 同源：只有 legacy 白名单认下的「真全量」才可放行，
+        # 从而一并挡住 ``--collect-only`` / ``-x`` / ``-o`` 等削减项。
+        and verify_command_covers_all_tests(verify_command)
+        and any(
+            selection.is_full_suite and _executes_whole_suite(selection)
+            for selection in selections
+        )
+    ):
+        # 超集逃逸口（AC2）：目录级目标且执行语义未被削减 ⇒ 全量执行。
+        return PlanCoverage(
+            tier=plan.tier,
+            reason=plan.reason,
+            touched=touched,
+            required=required,
+            selected=required,
+            covers_all=True,
+        )
+    selected: list[str] = []
+    unproven: list[str] = []
+    for test in required:
+        verdicts = [
+            _selection_proves(
+                selection,
+                test,
+                collect=collect,
+                cwd=cwd,
+                timeout=timeout,
+                runner=runner,
+            )
+            for selection in selections
+            if selection.is_full_suite or test in selection.paths
+        ]
+        if True in verdicts:
+            selected.append(test)
+        elif None in verdicts:
+            # 某段可能覆盖但证不出来 ⇒ 不臆断「有缺口」（回落 legacy）。
+            unproven.append(test)
+        # verdicts 为空 / 全 False ⇒ 没有任何一段会执行该文件 ⇒ 真实缺口。
+    if unproven:
+        return PlanCoverage(
+            tier=plan.tier,
+            reason=plan.reason,
+            touched=touched,
+            required=required,
+            selected=tuple(selected),
+            degraded=("collect_unproven: " + ", ".join(unproven),),
+        )
+    chosen = set(selected)
+    return PlanCoverage(
+        tier=plan.tier,
+        reason=plan.reason,
+        touched=touched,
+        required=required,
+        selected=tuple(selected),
+        gaps=tuple(
+            {"shared_entry": entry, "required_test": registered_test_file(test)}
+            for entry in touched
+            for test in entries[entry]
+            if registered_test_file(test) and registered_test_file(test) not in chosen
+        ),
+    )
+
+
+def plan_baseline_test_coverage(
+    changed_files: Iterable[str],
+    verify_command: str,
+    is_baseline_test: BaselineTestProbe,
+    *,
+    registry: Iterable[str] | None = None,
+    collect: bool = True,
+    cwd: str | None = None,
+    timeout: float | None = 120.0,
+    runner: Any = None,
+) -> list[dict[str, Any]] | None:
+    """形态 A 的 VerifyPlan 口径：实测被选中的测试文件里是否至少有一个基线既有。
+
+    与 legacy（:func:`missing_baseline_test_coverage`）相比，判据从「命令里写了哪个
+    文件名」升级为「collect-only 证明哪些文件真的会被执行」：``-k`` / ``--ignore`` 剥掉
+    的文件不算既有断言。
+
+    Returns:
+        - ``[]`` / ``[{...}]``：与 legacy 同形；
+        - ``None``：**证明不可用**（无 pytest 段 / 未识别选项 / ``--lf`` / 收集失败）——
+          调用方按 legacy 判定并记降级痕。
+    """
+    files = GLOBAL_SHARED_FILES if registry is None else registry
+    changed = {str(path).replace("\\", "/") for path in changed_files}
+    touched = sorted(set(files) & changed)
+    if not touched:
+        return []
+    try:
+        from orchd.verify.coverage import build_proof
+        from orchd.verify.selection import parse_verify_command
+
+        selections = parse_verify_command(verify_command)
+    except Exception:  # noqa: BLE001 - 解析基建故障 ⇒ 证不出来（回落 legacy）
+        return None
+    if not selections:
+        return None
+    if any(selection.unknowns or selection.last_failed for selection in selections):
+        return None
+    if any(selection.collect_only for selection in selections):
+        # 零执行 ⇒ 一条测试都没跑（含目录形态，复审 AC2）：与 legacy 同判缺口，
+        # 而不是「全量超集」。
+        return [{
+            "shared_entry": path,
+            "required_test": None,
+            "reason": "verify_command 只收集不执行（--collect-only 零条执行）",
+            "verify_targets": [],
+        } for path in touched]
+    if (
+        any(selection.maxfail is not None for selection in selections)
+        or _override_ini_used(verify_command)
+    ):
+        # 提前中止 / addopts 可被改写 ⇒ 执行面证不出来，回落 legacy。
+        return None
+    if (
+        # 超集逃逸口与 legacy 白名单同源（见 plan_coverage）。
+        verify_command_covers_all_tests(verify_command)
+        and any(
+            selection.is_full_suite and _executes_whole_suite(selection)
+            for selection in selections
+        )
+    ):
+        # 跑全量 ⇒ 必然含基线既有测试（与 legacy 同口径）。
+        return []
+    selected: set[str] = set()
+    unproven = False
+    for selection in selections:
+        if not _narrows(selection):
+            selected.update(path for path in selection.paths if path.endswith(".py"))
+            continue
+        if not collect:
+            unproven = True
+            continue
+        if selection.is_full_suite or selection.ignored or selection.ignore_globs:
+            # 目录级收窄 / 排除项：只能按命令自身路径取证（见 _selection_proves）。
+            proof = build_proof(selection, paths=None, cwd=cwd, timeout=timeout, runner=runner)
+            if not proof.ok and not _zero_selected(proof):
+                unproven = True
+                continue
+            selected.update(proof.nodes_by_file)
+            continue
+        for path in (path for path in selection.paths if path.endswith(".py")):
+            proof = build_proof(selection, paths=(path,), cwd=cwd, timeout=timeout, runner=runner)
+            if proof.covers(path):
+                selected.add(path)
+            elif not proof.ok and not _zero_selected(proof):
+                unproven = True
+    if not selected:
+        return None if unproven else [{
+            "shared_entry": path,
+            "required_test": None,
+            "reason": "verify_command 未真正执行任何测试文件（collect-only 证据为空）",
+            "verify_targets": [],
+        } for path in touched]
+    verdicts = {target: is_baseline_test(target) for target in sorted(selected)}
+    if any(verdict is None for verdict in verdicts.values()):
+        return None
+    if any(verdict is True for verdict in verdicts.values()):
+        return []
+    if unproven:
+        # 既有部分文件证不出来 ⇒ 不能断言「一个基线既有测试都没跑」。
+        return None
+    return [{
+        "shared_entry": path,
+        "required_test": None,
+        "reason": "pytest 实际选中的文件里无任一基线既有（本任务动手前已存在于基线分支）测试",
+        "verify_targets": sorted(selected),
     } for path in touched]

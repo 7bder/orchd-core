@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -53,6 +54,7 @@ from orchd.cli._util import (
 from orchd.cli.parser import (
     _build_parser,
 )
+from orchd.cli import envelope as _envelope
 from orchd.cli.commands.workflow import (
     _cmd_claim,
     _cmd_done,
@@ -219,6 +221,52 @@ def _guard_test_store(command: str) -> None:
     )
 
 
+def _emit_usage_error(
+    exc: _envelope.UsageError,
+    parser: Any,
+    eff_argv: list[str],
+) -> int:
+    """argparse 用法错误：细分 reason + 修复建议，stdout 保持 JSON（exit 2）。"""
+    from orchd.guide import attach_error_guidance
+
+    raw_argv = _redact_argv(eff_argv)
+    # 子命令只认解析器 choices 命中的 token；不把选项取值（如 --guidance bogus）当命令。
+    sub = _envelope.detect_subcommand(raw_argv, parser)
+    resp: dict[str, Any] = _envelope.usage_error_payload(
+        message=exc.message,
+        argv=raw_argv,
+        parser=parser,
+        subcommand=sub,
+    )
+    resp = attach_error_guidance(resp, "E007", _find_orchd_dir())
+    if _envelope.requested_in_argv(eff_argv):
+        # --json 显式请求意图：用法错误同样走统一信封（ok=false / code=E007）
+        resp = _envelope.build(sub or "cli", resp, exit_code=2)
+    _output(resp)
+    _emit_guidance(resp)
+    return 2
+
+
+def _write_response_file(args: argparse.Namespace, data: Any) -> None:
+    """``--response-file``：最终响应 JSON 原子落盘（task-runtime-cli-contracts AC1）。
+
+    done 的响应在长流水线里可能因外层 shell/tool 超时丢失（stdout 不可回放）；
+    本函数在 main() 组装完最终载荷（含 guidance 附着 / 信封包装，成功与结构化
+    失败路径同源）后，把**与 stdout 逐字段一致**的 JSON 原子写入指定路径：
+    UTF-8、LF 行尾（``newline="\\n"`` 压平 Windows CRLF）、走统一
+    ``_write_text_atomic`` 入口。仅注册了 ``--response-file`` 的命令（当前 done）
+    会携带该属性，其余命令 ``getattr`` 得 ``None`` 零开销跳过。
+    """
+    from orchd.ledger import _write_text_atomic
+    path_value = getattr(args, "response_file", None)
+    if not path_value:
+        return
+    target = Path(path_value)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    _write_text_atomic(target, text)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI 入口。返回 exit code。
 
@@ -233,11 +281,23 @@ def main(argv: list[str] | None = None) -> int:
     以 stdout 承载其输出）。
     """
     _fix_windows_console_encoding()
-    _auto_inject_session_id()
+    eff_argv = list(argv) if argv is not None else list(sys.argv[1:])
+    # 身份注入来源必须可区分：``session`` 生命周期命令观测宿主**真实**注入值，
+    # 不使用引擎的 TRAE 旧会话码兜底（``ICUBE_CODEMAIN_SESSION`` 搬运）。
+    # 否则 ``session start --adopt`` 在 TRAE 宿主上会把被搬运的项目级码当成
+    # 「宿主已注入的 token」，按 malformed 报错——同一用例 CI 绿、宿主红。
+    if not eff_argv or eff_argv[0] != "session":
+        _auto_inject_session_id()
     _init_guide_routing_best_effort()
     parser = _build_parser()
+    parser.orchd_argv = eff_argv
     try:
         args = parser.parse_args(argv)
+    except _envelope.UsageError as exc:
+        # task-cli-contract-envelope AC2：用法错误细分为 unknown_flag /
+        # unknown_value / missing_required，附 did_you_mean 与 fix_command；
+        # stderr 已由 argparse 钩子保留原文。
+        return _emit_usage_error(exc, parser, eff_argv)
     except SystemExit as exc:
         # task-cli-json-error-envelope AC2：argparse 的 error() 已把 usage/error
         # 写入 stderr（原文保留）；这里补 stdout 的 JSON 错误封套，退出码沿用 2。
@@ -252,7 +312,6 @@ def main(argv: list[str] | None = None) -> int:
         # attach_error_guidance 把恢复面分流到 usage 面——不得套状态机模板
         # （占位符外漏 + 指错文档）。子命令取本次调用 argv（直调 main([...]) 时
         # sys.argv 是宿主进程的，不得用），首个非旗标 token。
-        eff_argv = list(argv) if argv is not None else list(sys.argv[1:])
         raw_argv = _redact_argv(eff_argv)
         sub = next(
             (a for a in raw_argv
@@ -298,28 +357,39 @@ def main(argv: list[str] | None = None) -> int:
         result = args.func(args)
         if result is None:
             return 0
+        json_envelope = _envelope.requested(args)
         # 支持命令返回 (dict, exit_code) 元组
         if isinstance(result, tuple):
             data, code = result
             data = _attach_guidance(data, command, guidance_mode=getattr(args, "guidance", "slim"))
+            if json_envelope:
+                data = _envelope.build(command, data, exit_code=code)
+            _write_response_file(args, data)
             _output(data)
             _emit_guidance(data)
             return code
         data = _attach_guidance(result, command, guidance_mode=getattr(args, "guidance", "slim"))
-        _output(data)
-        _emit_guidance(data)
         # task-cli-exit-honesty：软失败必须体现在退出码——顶层含 error 键的
         # 纯 dict 响应（如 request E032 拒绝、retract 用法错误）此前恒返回 0，
         # 下游脚本只读退出码即静默失败（E-13）。成功响应无顶层 error 键
         # （check 命令的 error 嵌在 checks 条目内，不触发本规则）。
-        if isinstance(data, dict) and "error" in data:
-            return 1
-        return 0
+        failed = isinstance(data, dict) and "error" in data
+        # task-cli-contract-envelope AC1：--json 显式请求时统一信封（data 保留原载荷，
+        # 旧消费者字段不删；信封外层增加 schema_version/ok/code/action/warnings/next_action）。
+        if json_envelope:
+            data = _envelope.build(command, data, exit_code=1 if failed else 0)
+        _write_response_file(args, data)
+        _output(data)
+        _emit_guidance(data)
+        return 1 if failed else 0
     except OrchdError as exc:
         resp = to_json_response(exc)
         # task-guidance-rule-summary：错误响应也附加恢复指引（只提示不代行）
         from orchd.guide import attach_error_guidance
         resp = attach_error_guidance(resp, exc.code.name, _find_orchd_dir())
+        if _envelope.requested(args):
+            resp = _envelope.build(_command_name(args), resp, exit_code=1)
+        _write_response_file(args, resp)
         _output(resp)
         _emit_guidance(resp)
         return 1

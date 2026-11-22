@@ -105,6 +105,8 @@ class SqliteBackend(StorageBackend):
         # 懒建库（task-layout-no-shell-ledger）：构造零副作用——库文件与表
         # 推迟到首次写入时物化（``_ensure_schema``），只读命令不再留下空壳库文件。
         self._schema_ready = False
+        # 全量替换代际：Store 的行数缓存据此失效（replace 不经 append 的 +1）。
+        self.replace_generation = 0
 
     # -- 内部 ----------------------------------------------------------------
 
@@ -461,6 +463,7 @@ class SqliteBackend(StorageBackend):
                 "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                 (_COUNT_KEY, str(_arch_n + len(events))),
             )
+        self.replace_generation += 1
 
     def load_checkpoint(self) -> dict[str, Any] | None:
         if not self._db_present():

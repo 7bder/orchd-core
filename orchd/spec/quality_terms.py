@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 from orchd.spec.structure import Master
+from orchd.worktree.layout.paths import ORCHD_DIR_NAME
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -210,7 +211,7 @@ def _project_root_from_master(master: Master) -> Path:
     根布局（``<root>/_master.json``）→ 项目根为 source_path.parent。
     """
     src = master.source_path
-    return src.parent.parent if src.parent.name == ".orchd" else src.parent
+    return src.parent.parent if src.parent.name == ORCHD_DIR_NAME else src.parent
 
 
 def _verify_command_path_tokens(verify_cmd: str) -> list[str]:

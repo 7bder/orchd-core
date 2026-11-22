@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 from orchd.contracts.responses import (
     COMMAND_KEY,
+    COUNT_KEY,
     ERROR_KEY,
     ERRORS_KEY,
     MESSAGE_KEY,
@@ -270,6 +271,9 @@ def plan_payload(project_root: Path | None = None) -> dict[str, Any]:
 
     ``project_root`` 给出且宿主配置了 ``release.milestone`` 覆盖时，附加 ``milestone``
     块（overrides + effective）；无配置时响应与旧版逐条一致（不多出任何键）。
+    ``features`` 块（task-installer-manifest-driven）：特性清单真源的就绪摘要——
+    full/degraded/unsupported 计数与非 full 特性 id，供发版前确认宿主等价面口径；
+    清单不可用（orchd/features 缺失）时降级为 ``available=false``，不阻断计划。
     """
     payload: dict[str, Any] = {
         "action": "plan",
@@ -278,6 +282,24 @@ def plan_payload(project_root: Path | None = None) -> dict[str, Any]:
         "push": "本通道不含 push：push 由项目管理员执行（逃生口不变）",
         "note": "dry-run：只列计划，不写状态、不跑测试、不打 tag、不 push",
     }
+    try:
+        from orchd.features.manifest import FEATURES, FEATURE_MANIFEST_VERSION
+
+        non_full = sorted(f.id for f in FEATURES if f.host_behavior != "full")
+        payload["features"] = {
+            "available": True,
+            "manifest_version": FEATURE_MANIFEST_VERSION,
+            COUNT_KEY: len(FEATURES),
+            "behaviors": {
+                "full": len(FEATURES) - len(non_full),
+                "degraded": sum(1 for f in FEATURES if f.host_behavior == "degraded"),
+                "unsupported": sum(1 for f in FEATURES
+                                   if f.host_behavior == "unsupported"),
+            },
+            "degraded_or_unsupported": non_full,
+        }
+    except Exception as exc:  # noqa: BLE001 - 清单不可读降级留痕，不阻断计划
+        payload["features"] = {"available": False, ERROR_KEY: str(exc)[:200]}
     if project_root is not None:
         block = _milestone_block(project_root)
         if block:
@@ -329,11 +351,14 @@ def _plan_steps(project_root: Path) -> list[dict[str, str]]:
 
 
 def load_state(state_path: Path) -> dict[str, Any]:
-    """读取发版凭据；缺失/损坏时返回空骨架（不抛异常）。"""
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"tag": None, "failed_step": None, "awaiting_step": None, "steps": {}}
+    """读取发版凭据；缺失/损坏时返回空骨架（不抛异常）。
+
+    task-facts-single-source：``_release_state.json`` 已降级为 L0 事实层的**输入**，
+    读取统一走 :func:`orchd.facts.read_input`（本模块不再直读该文件做独立判定）。
+    """
+    from orchd import facts as facts_mod
+
+    data = facts_mod.read_input(state_path.parent, "release")
     if not isinstance(data, dict):
         return {"tag": None, "failed_step": None, "awaiting_step": None, "steps": {}}
     data.setdefault("tag", None)
@@ -604,10 +629,18 @@ def run_release(
 
 
 def status_payload(orchd_dir: Path, tag: str | None = None) -> dict[str, Any]:
-    """只读进度：读凭据输出上次各步状态、失败停点与待管理员步骤。"""
+    """只读进度：读凭据输出上次各步状态、失败停点与待管理员步骤。
+
+    task-facts-single-source（设计 §5.1 ㊼）：附加 ``stale_snapshot`` 与
+    ``reconcile`` —— 快照（``_release_state.json``）与 tag/HEAD/upstream **现场对账**，
+    不一致即显式标记（``stale_reasons``），不再只回放快照自述。
+    """
+    from orchd import facts as facts_mod
+
     state_path = orchd_dir / STATE_NAME
     state = load_state(state_path)
-    return {
+    release = (facts_mod.build_facts(orchd_dir).get("release") or {})
+    payload: dict[str, Any] = {
         "action": "status",
         "tag": tag or state.get("tag"),
         "failed_step": state.get("failed_step"),
@@ -615,7 +648,11 @@ def status_payload(orchd_dir: Path, tag: str | None = None) -> dict[str, Any]:
         "steps": {k: v.get("status") for k, v in state.get("steps", {}).items()},
         "state_path": str(state_path),
         "exists": state_path.is_file(),
+        "stale_snapshot": bool(release.get("stale_snapshot", False)),
+        "stale_reasons": list(release.get("reasons") or []),
+        "reconcile": dict(release.get("reconcile") or {}),
     }
+    return payload
 
 
 def _cmd_release_plan(args) -> tuple[dict, int]:

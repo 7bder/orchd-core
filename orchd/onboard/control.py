@@ -9,18 +9,29 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import shlex
 import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from orchd.constants import ORCHD_CLAIM_STALE_SECS_ENV, ORCHD_REVIEW_STALE_SECS_ENV
+from orchd import policy
+from orchd.constants import (
+    ORCHD_ADMIN_TOKEN_ENV,
+    ORCHD_CLAIM_STALE_SECS_ENV,
+    ORCHD_REVIEW_STALE_SECS_ENV,
+)
 from orchd.contracts.events import (
     EVENT_CLAIMED,
+    EVENT_DONE,
     EVENT_FORCE_STATUS,
+    EVENT_FORCE_STATUS_CORRECTION,
     EVENT_RETRACT,
     EVENT_REVIEW_CLAIMED,
+    EVENT_REVIEW_READY,
     EVENT_REVIEW_SUBMITTED,
     FORCE_TARGET_STATUSES,
     STATUS_CANCELLED,
@@ -29,6 +40,7 @@ from orchd.contracts.events import (
     STATUS_DONE,
     STATUS_IN_REVIEW,
     STATUS_PENDING,
+    TASK_STATUSES,
     TERMINAL_STATUSES,
 )
 from orchd.errors import ErrorCode, OrchdError
@@ -42,18 +54,45 @@ from orchd.gitops_ops import make_event as _make_event
 from orchd.ledger import (
     Store,
     TaskState,
+    resolve_session_identity,
     resolve_store_dir,
-    review_claim_age_s,
     review_stale_timeout_s,
-    session_ttl_minutes,
+)
+from orchd.ledger.lease import (
+    LEASE_STATE_ACTIVE,
+    STALE_CLOCK_CLAIM_AGE,
+    STALE_CLOCK_LEASE_TTL,
+    STALE_CLOCK_REVIEW_AGE,
+    STALE_CLOCK_SESSION,
+    STALE_CLOCK_STUCK,
+    STALE_REASON_CLAIM_AGE,
+    STALE_REASON_HEARTBEAT_EXPIRED,
+    STALE_REASON_INACTIVE,
+    STALE_REASON_MISSING_RUNTIME,
+    STALE_REASON_REVIEW_AGE,
+    STALE_REASON_SESSION_EXPIRED,
+    STALE_REASON_STUCK_CLAIM,
+    STALE_REASON_STUCK_REVIEW,
+    STALE_REASON_UNKNOWN,
+    STALE_SESSION_ACTIVE,
+    STALE_SESSION_REASONS,
+    busy_leases,
+    classify_stale_claim,
+    derive_leases,
+    find_lease_for_event,
+    lease_for_task,
+    stale_clock_thresholds,
+    stale_claim_snapshot as _lease_claim_snapshot,
 )
 from orchd.contracts.responses import (
     BRANCH_KEY,
     COMMAND_KEY,
+    COUNT_KEY,
     ERROR_KEY,
     EVENT_ID_KEY,
     GUIDANCE_KEY,
     HINT_KEY,
+    OK_KEY,
     SESSION_ID_KEY,
     STATUS_KEY,
     TASK_ID_KEY,
@@ -77,20 +116,103 @@ _FORCE_TARGETS = FORCE_TARGET_STATUSES
 # - ("pending", "cancelled")：cancelled → pending（误取消后复活）
 # 其余默认非法跳转（如跳过审查的 pending→completed、终态互转 completed→cancelled）
 # 不在此白名单内，--force 对它们无效，防止逃生口被用来绕过正常审查/终态保护。
-_FORCE_ESCAPE_HATCHES = frozenset({
-    (STATUS_COMPLETED, STATUS_CLAIMED),
-    (STATUS_PENDING, STATUS_CANCELLED),
+# task-rework-transaction：矩阵本体已收敛到 orchd.ledger.transitions；此处仅保留
+# 旧名别名，避免既有导入面（orchd.onboard.__init__）断裂。
+from orchd.ledger.transitions import FORCE_ESCAPE_HATCHES as _FORCE_ESCAPE_HATCHES
+
+# 账本型豁免（task-pending-cancel-bookkeeping）：pending→cancelled 是**纯账本**动作
+# ——从未被认领的卡没有任何分支 / worktree / hook 需要回收，走统一回收块只会对全仓
+# 共享设施做无意义（且有风险）的 git 写：主工作树被无关脏改动挡住 trunk 恢复时留下
+# stranded 明细、以及全仓共享 pre-commit hook 的卸载。命中该矩阵且账本零变更事件时
+# 直接跳过 release / remove_task_wt / hook_uninstall，返回 git_untouched=True。
+# 判定「从未认领」的证据面见 _MUTATING_LIFECYCLE_EVENTS：只要出现过任何一次
+# 认领类或生命周期变更事件，就说明该卡有真实执行痕迹，一律回落到原回收路径。
+_BOOKKEEPING_ONLY_TRANSITIONS = frozenset({
+    (STATUS_CANCELLED, STATUS_PENDING),
 })
+_MUTATING_LIFECYCLE_EVENTS = frozenset({
+    EVENT_CLAIMED,
+    EVENT_REVIEW_CLAIMED,
+    EVENT_DONE,
+    EVENT_RETRACT,
+})
+
+
+def _task_ever_claimed(store: Store, task_id: str) -> bool:
+    """账本里该任务是否出现过任何认领/生命周期变更事件（含已被 retract 撤回的）。"""
+    for ev in store._read_ledger_lines(from_line=1):
+        if ev.get(TASK_ID_KEY) == task_id and ev.get("type") in _MUTATING_LIFECYCLE_EVENTS:
+            return True
+    return False
+
+
+def _is_bookkeeping_only_transition(
+    store: Store, task_id: str, current: str, target: str
+) -> bool:
+    """当前跳转是否命中账本型豁免（矩阵命中 **且** 从未认领）。"""
+    if (target, current) not in _BOOKKEEPING_ONLY_TRANSITIONS:
+        return False
+    return not _task_ever_claimed(store, task_id)
+
+
+def _known_task_ids(
+    tasks: list[dict[str, Any]] | None, store: Store
+) -> set[str]:
+    """superseded_by 校验用的任务全集：master 定义 ∪ 账本 replay。"""
+    known = {t.get("id") for t in (tasks or []) if isinstance(t, dict)}
+    try:
+        known.update(store.replay().keys())
+    except Exception:  # noqa: BLE001 —— 账本不可读时仅以 master 定义为准
+        pass
+    return {k for k in known if isinstance(k, str) and k}
+
+
+def _normalize_superseded_by(raw: Any) -> list[str]:
+    """``superseded_by`` 归一：去空、去重、保序。"""
+    items = raw if isinstance(raw, (list, tuple, set)) else ([raw] if raw else [])
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        tid = item.strip()
+        if tid and tid not in out:
+            out.append(tid)
+    return out
+
+
+def _validate_superseded_by(
+    task_id: str, superseded_by: list[str], known: set[str]
+) -> None:
+    """自指 / 未登记任务 → E007（替代关系必须指向真实存在的卡）。"""
+    if not superseded_by:
+        return
+    if task_id in superseded_by:
+        raise OrchdError(
+            ErrorCode.E007,
+            f"invalid_superseded_by: '{task_id}' 不能以自身为替代者",
+            [{TASK_ID_KEY: task_id, "superseded_by": superseded_by,
+              "invalid": [task_id]}],
+        )
+    unknown = [tid for tid in superseded_by if tid not in known]
+    if unknown:
+        raise OrchdError(
+            ErrorCode.E007,
+            f"invalid_superseded_by: 未登记任务 {unknown}（须为 master 定义或账本已有任务）",
+            [{TASK_ID_KEY: task_id, "superseded_by": superseded_by,
+              "invalid": unknown}],
+        )
 
 # verify_command 超时（秒）：120s 是在"给测试套件足够执行时间"与
 # "避免无限期阻塞 done 流程"之间的折中值；大部分单测 / lint 命令在 2 分钟内可完成。
-_VERIFY_TIMEOUT = 120
+# task-policy-limits-wire：数值真源 = ``orchd/policy`` 注册表（本域保留同名绑定）。
+_VERIFY_TIMEOUT = int(policy.value("verify.timeout_s"))
 # 方案 C（task-full-regression-gate）：全量 pytest 冒烟超时上限（秒）。
 # 全量套件不含慢用例时约 35s，预留足够余量；失败仅告警不阻断 done。
-_FULL_REGRESSION_TIMEOUT = 300
+_FULL_REGRESSION_TIMEOUT = int(policy.value("control.full_regression_timeout_s"))
 # retract 认领冷却期（秒）：任务被 retract 后默认 300s 内拒绝重新认领，
 # 区分「用户主动放弃」与「临时撤回」；--force 可绕过（task-retract-bind-cooloff）。
-_RETRACT_COOLDOWN_S = 300
+# task-policy-limits-wire：数值真源 = ``orchd/policy`` 的 ``retract.cooldown_s``。
+_RETRACT_COOLDOWN_S = int(policy.value("retract.cooldown_s"))
 
 # 实现认领超时接管（W-2 对称通道，task-takeover-residue-alignment）：
 # 跨 agent 撤认他人 CLAIMED 仅在目标认领已超时（stale，押注作者/会话失联）时
@@ -98,340 +220,63 @@ _RETRACT_COOLDOWN_S = 300
 # 接管 SOP 第4步（接管方会话 retract 原 CLAIMED）可达（此前只能走 force-status）。
 # 默认 10 分钟：实现 session 失联判定窗口（与 REVIEW_CLAIMED 的 300s 对称）；
 # 未超时仍报 E034，防借撤认抢活或绕过独立审查。env 覆盖仅供测试。
-_CLAIM_STALE_DEFAULT_S = 600
+# task-policy-limits-wire：数值真源 = ``orchd/policy`` 的 ``claim.stale_s``。
+_CLAIM_STALE_DEFAULT_S = int(policy.value("claim.stale_s"))
 
 
 def claim_stale_timeout_s() -> float:
-    """返回实现认领超时秒数；环境变量 ``ORCHD_CLAIM_STALE_SECS`` 可覆盖（测试用）。
+    """返回实现认领超时秒数；``ORCHD_CLAIM_STALE_SECS`` 覆盖由 policy 统一承担。
 
-    与 ``orchd.ledger.review_stale_timeout_s`` 同风格：非法 / 非正值回退默认，
-    解析失败静默回退（不因环境变量误设而放宽守卫）。
+    覆盖语义与接线前一致：非法 / 非正值回退默认（见
+    :func:`orchd.policy.limits._env_value`），合法值原样生效——读取期**不按硬上限
+    钳制**（硬上限只用于 ``policy.check`` 与 waiver 判定，见 ``task-waiver-ledger``）。
     """
-    env = os.environ.get(ORCHD_CLAIM_STALE_SECS_ENV)
-    if env is not None:
-        try:
-            v = float(env)
-            if v > 0:
-                return v
-        except ValueError:
-            pass
-    return _CLAIM_STALE_DEFAULT_S
+    return policy.value("claim.stale_s")
 
 
-# ---- stale 判定单一时钟源（task-engine-defect-fix-unified-u10） ----------------
-# 背景：此前 claim 超龄（600s）、review 超龄（300s）、session TTL（1440min）、
-# watchdog stuck（timeout_min）四套时钟分散在 onboard.control / ledger /
-# report.watchdog 三处各自内联，status 与 E034 语义互斥（status 看不到 claim_age，
-# E034 却按同一阈值放行）。本块是**唯一**判定点：理由（reason）+ 时钟（clock）+
-# 阈值（threshold_s）同源产出，watchdog / status / retract 一律消费，禁止就地重算。
-STALE_CLOCK_CLAIM_AGE = "claim_stale_timeout_s"
-STALE_CLOCK_REVIEW_AGE = "review_stale_timeout_s"
-STALE_CLOCK_SESSION = "session_ttl_minutes"
-STALE_CLOCK_STUCK = "watchdog_timeout_min"
-
-STALE_REASON_CLAIM_AGE = "claim_age"
-STALE_REASON_REVIEW_AGE = "review_age"
-STALE_REASON_MISSING_RUNTIME = "missing_runtime"
-STALE_REASON_INACTIVE = "inactive"
-STALE_REASON_SESSION_EXPIRED = "session_expired"
-STALE_REASON_STUCK_CLAIM = "stuck_claim"
-STALE_REASON_STUCK_REVIEW = "stuck_review"
-
-STALE_SESSION_ACTIVE = "active"
-STALE_REASON_UNKNOWN = "unknown"
-
-STALE_SESSION_REASONS = frozenset({
-    STALE_REASON_MISSING_RUNTIME,
-    STALE_REASON_INACTIVE,
-    STALE_REASON_SESSION_EXPIRED,
-})
-
-
-def stale_clock_thresholds(timeout_min: float | None = None) -> dict[str, float | None]:
-    """返回各 stale 时钟的阈值（秒）；``stuck`` 时钟仅在给定 ``timeout_min`` 时存在。"""
-    return {
-        STALE_CLOCK_CLAIM_AGE: claim_stale_timeout_s(),
-        STALE_CLOCK_REVIEW_AGE: review_stale_timeout_s(),
-        STALE_CLOCK_SESSION: session_ttl_minutes() * 60.0,
-        STALE_CLOCK_STUCK: None if timeout_min is None else float(timeout_min) * 60.0,
-    }
-
-
-def classify_stale_claim(
-    *,
-    role: str,
-    status: str,
-    age_s: float | None = None,
-    session_state: str | None = None,
-    timeout_min: float | None = None,
-) -> list[dict[str, Any]]:
-    """单一 stale 判定点：返回该认领命中的**全部**理由（``[]`` 表示不 stale）。
-
-    每个理由自带 ``clock`` 与 ``threshold_s``，阈值统一来自
-    :func:`stale_clock_thresholds`——消费点（watchdog / status / E034 retract）
-    只读结果，不再各自维护阈值或年龄判定（task-engine-defect-fix-unified-u10）。
-
-    命中顺序（同时可能存在多个）：
-    1. session 失联（missing_runtime / inactive / session_expired）；
-    2. implementer 认领超龄（claim_age）或 reviewer 审查超龄（review_age）；
-       ``session_state=active`` 时抑制本项——长实现无引擎写操作不等于僵尸；
-    3. watchdog 的 ``timeout_min`` 级僵死（stuck_claim / stuck_review）——
-       与 2 相互独立：同一认领可以既超龄又僵死（旧 watchdog 语义要求超过
-       ``timeout_min`` 必进 stuck 列表），故这里不互相短路。
-    """
-    decisions: list[dict[str, Any]] = []
-    rounded_age = None if age_s is None else round(float(age_s), 1)
-    if session_state in STALE_SESSION_REASONS:
-        decisions.append({
-            "reason": session_state,
-            "clock": STALE_CLOCK_SESSION,
-            "threshold_s": (
-                session_ttl_minutes() * 60.0
-                if session_state == STALE_REASON_SESSION_EXPIRED
-                else None
-            ),
-            "age_s": rounded_age,
-        })
-    if age_s is None:
-        return decisions
-    thresholds = stale_clock_thresholds(timeout_min)
-    if session_state != STALE_SESSION_ACTIVE:
-        claim_threshold = thresholds[STALE_CLOCK_CLAIM_AGE]
-        review_threshold = thresholds[STALE_CLOCK_REVIEW_AGE]
-        if (
-            role == "implementer"
-            and status == STATUS_CLAIMED
-            and claim_threshold is not None
-            and float(age_s) >= float(claim_threshold)
-        ):
-            decisions.append({
-                "reason": STALE_REASON_CLAIM_AGE,
-                "clock": STALE_CLOCK_CLAIM_AGE,
-                "threshold_s": claim_threshold,
-                "age_s": rounded_age,
-            })
-        if (
-            role == "reviewer"
-            and status == STATUS_IN_REVIEW
-            and review_threshold is not None
-            and float(age_s) >= float(review_threshold)
-        ):
-            decisions.append({
-                "reason": STALE_REASON_REVIEW_AGE,
-                "clock": STALE_CLOCK_REVIEW_AGE,
-                "threshold_s": review_threshold,
-                "age_s": rounded_age,
-            })
-    stuck_threshold = thresholds[STALE_CLOCK_STUCK]
-    if stuck_threshold is not None and float(age_s) > float(stuck_threshold):
-        decisions.append({
-            "reason": (
-                STALE_REASON_STUCK_CLAIM
-                if role == "implementer"
-                else STALE_REASON_STUCK_REVIEW
-            ),
-            "clock": STALE_CLOCK_STUCK,
-            "threshold_s": stuck_threshold,
-            "age_s": rounded_age,
-        })
-    return decisions
+# ---- stale 判定单一时钟源（task-engine-defect-fix-unified-u10 / task-claim-lease-heartbeat）
+# 判定实现已迁至 ``orchd/ledger/lease.py``（租约派生视图），本模块只保留阈值
+# getter 与再导出面；watchdog / status / E034 retract 一律消费 lease，禁止就地重算。
+#: 分钟 → 秒换算常数（单位换算，不是可配置阈值；集中具名以免调用点出现裸 60.0）。
+_SECONDS_PER_MINUTE = 60.0
+#: 错误 detail 的文本预览长度（展示面截断，不是执行预算）。
+_ERROR_DETAIL_PREVIEW_CHARS = 300
+#: watchdog / status 的 stuck 级僵死判定窗口默认分钟数（真源 policy.watchdog.timeout_min）。
+_WATCHDOG_TIMEOUT_MIN = int(policy.value("watchdog.timeout_min"))
 
 
 def stale_claim_snapshot(
     store: Store,
     state: dict[str, TaskState] | None = None,
     *,
-    timeout_min: float | None = 60.0,
+    timeout_min: float | None = None,
     now: datetime | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """统一 stale 快照：``{"sessions": [...], "claims": [...], "stuck": [...]}``。
+    """统一 stale 快照（租约派生）；输出形状与历史实现兼容。
 
-    watchdog / status 共用本函数（E034 的 retract 走 :func:`classify_stale_claim`
-    同一判定）。session runtime 不可读时 best-effort 降级为空（不影响既有行为）。
+    ``timeout_min`` 缺省由 ``policy watchdog.timeout_min`` 决定（见 lease 模块）。
     """
-    import json
+    return _lease_claim_snapshot(store, state, timeout_min=timeout_min, now=now)
 
-    from orchd.ledger import (
-        is_session_expired,
-        session_runtime_dir,
-        session_ttl_minutes,
-    )
 
-    result: dict[str, list[dict[str, Any]]] = {"sessions": [], "claims": [], "stuck": []}
-    state = state if state is not None else store.replay()
+def _mutation_worktree_for_task(
+    store: Store, task_id: str, project_root: Path | None
+) -> Path | None:
+    """retract 工作树变更门的检查对象：优先任务绑定 worktree，否则 project_root。
 
-    # 事件时间戳：最接近当前的 CLAIMED / REVIEW_CLAIMED（账本同源）
-    claim_info: dict[str, dict[str, Any]] = {}
-    for ev in store._read_ledger_lines(from_line=1):
-        tid = ev.get(TASK_ID_KEY, "")
-        ts_str = ev.get("timestamp", "")
-        if not tid or not ts_str:
-            continue
-        if ev.get("type") == EVENT_CLAIMED:
-            claim_info.setdefault(tid, {})["claim"] = {
-                "timestamp": ts_str,
-                EVENT_ID_KEY: ev.get(EVENT_ID_KEY, ""),
-            }
-        elif ev.get("type") == EVENT_REVIEW_CLAIMED:
-            claim_info.setdefault(tid, {})["review"] = {
-                "timestamp": ts_str,
-                EVENT_ID_KEY: ev.get(EVENT_ID_KEY, ""),
-            }
-
-    sessions_by_id: dict[str, dict[str, Any]] = {}
-    unknown_sessions: set[str] = set()
+    绑定 worktree 是任务未提交改动的真实所在；解绑后该 worktree 交由回收梯处置，
+    若此时有未提交改动就会静默丢失（task-worktree-mutation-guard 现场）。绑定目录
+    失效 / 非 git 时由门自身降级为 skipped。
+    """
     try:
-        session_dir = session_runtime_dir(store.orchd_dir)
-        if session_dir.exists():
-            for f in sorted(session_dir.glob("*.json")):
-                try:
-                    data = json.loads(f.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    unknown_sessions.add(f.stem)
-                    continue
-                if not isinstance(data, dict):
-                    unknown_sessions.add(f.stem)
-                    continue
-                sid = data.get(SESSION_ID_KEY)
-                if sid:
-                    sessions_by_id[sid] = data
-                else:
-                    unknown_sessions.add(f.stem)
+        bindings = load_bindings(resolve_store_dir(store.orchd_dir))
+        entry = bindings.get(task_id) or {}
+        bound = entry.get("worktree")
+        if bound and Path(bound).is_dir():
+            return Path(bound)
     except Exception:
-        # best-effort：session runtime 目录不可用时视为「无 session 信息」，
-        # 仍按认领年龄给出 claim_age / review_age（不因基础设施降级而丢失判定）。
-        sessions_by_id = {}
-        unknown_sessions = set()
-
-    for tid, ts in sorted(state.items()):
-        if ts.status not in (STATUS_CLAIMED, STATUS_DONE, STATUS_IN_REVIEW):
-            continue
-        info = claim_info.get(tid, {})
-        for role, sid, owner in (
-            ("implementer", ts.claimed_session, ts.claimed_by),
-            ("reviewer", ts.review_claimed_session, ts.review_claimed_by),
-        ):
-            if not sid:
-                continue
-            runtime = sessions_by_id.get(sid)
-            session_state = None
-            if runtime is None:
-                session_state = (
-                    STALE_REASON_UNKNOWN
-                    if sid in unknown_sessions
-                    else STALE_REASON_MISSING_RUNTIME
-                )
-            elif not runtime.get("active", True):
-                session_state = STALE_REASON_INACTIVE
-            elif is_session_expired(runtime):
-                session_state = STALE_REASON_SESSION_EXPIRED
-            else:
-                session_state = STALE_SESSION_ACTIVE
-
-            age_s: float | None = None
-            event_id = ""
-            if role == "implementer" and ts.status == STATUS_CLAIMED:
-                claim_ev = info.get("claim") or {}
-                age_s = review_claim_age_s(claim_ev.get("timestamp"), now.isoformat() if now else None)
-                event_id = claim_ev.get(EVENT_ID_KEY, "")
-            elif role == "reviewer" and ts.status == STATUS_IN_REVIEW:
-                review_ev = info.get("review") or {}
-                claim_ts = ts.review_claimed_at or review_ev.get("timestamp")
-                age_s = review_claim_age_s(claim_ts, now.isoformat() if now else None)
-                event_id = review_ev.get(EVENT_ID_KEY, "")
-
-            # 认领侧（session 失联 + 超龄）；stuck 由下方独立循环从账本事件计算
-            # （不依赖 session runtime），两者共用同一 classify_stale_claim。
-            for decision in classify_stale_claim(
-                role=role,
-                status=ts.status,
-                age_s=age_s,
-                session_state=session_state,
-            ):
-                reason = decision["reason"]
-                if reason in STALE_SESSION_REASONS:
-                    result["sessions"].append({
-                        SESSION_ID_KEY: sid,
-                        TASK_ID_KEY: tid,
-                        "role": role,
-                        "owner": owner,
-                        "reason": reason,
-                    })
-                entry = {
-                    TASK_ID_KEY: tid,
-                    "role": role,
-                    "owner": owner,
-                    SESSION_ID_KEY: sid,
-                    "reason": reason,
-                    "clock": decision["clock"],
-                    "threshold_s": decision["threshold_s"],
-                    "age_s": decision["age_s"],
-                }
-                if event_id:
-                    entry[EVENT_ID_KEY] = event_id
-                result["claims"].append(entry)
-
-    # stuck（watchdog 的 timeout_min 级）：只看账本时间戳与任务状态，不要求
-    # session runtime（与旧 watchdog 语义一致——会话运行时不可读也要能报僵死）。
-    for tid, ts in sorted(state.items()):
-        info = claim_info.get(tid, {})
-        if ts.status == STATUS_CLAIMED:
-            role = "implementer"
-            event = info.get("claim") or {}
-            claim_ts = event.get("timestamp")
-        elif ts.status == STATUS_IN_REVIEW and ts.review_claimed_by:
-            role = "reviewer"
-            event = info.get("review") or {}
-            claim_ts = ts.review_claimed_at or event.get("timestamp")
-        else:
-            continue
-        age_s = review_claim_age_s(claim_ts, now.isoformat() if now else None)
-        for decision in classify_stale_claim(
-            role=role,
-            status=ts.status,
-            age_s=age_s,
-            timeout_min=timeout_min,
-        ):
-            if decision["reason"] not in (
-                STALE_REASON_STUCK_CLAIM,
-                STALE_REASON_STUCK_REVIEW,
-            ):
-                continue
-            entry = {
-                TASK_ID_KEY: tid,
-                "role": role,
-                "clock": decision["clock"],
-                "threshold_s": decision["threshold_s"],
-                "age_s": decision["age_s"],
-            }
-            if event.get(EVENT_ID_KEY):
-                entry[EVENT_ID_KEY] = event[EVENT_ID_KEY]
-            result["stuck"].append(entry)
-    return result
-
-
-def _session_runtime_state(store: Store, session_id: str | None) -> str | None:
-    """解析事件 session_id 的 runtime 状态；None 表示无身份（按年龄兜底）。"""
-    if not session_id:
-        return None
-    import json
-
-    from orchd.ledger import is_session_expired, session_runtime_dir
-
-    path = session_runtime_dir(store.orchd_dir) / f"{session_id}.json"
-    if not path.exists():
-        return STALE_REASON_MISSING_RUNTIME
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return STALE_REASON_UNKNOWN
-    if not isinstance(data, dict):
-        return STALE_REASON_UNKNOWN
-    if not data.get("active", True):
-        return STALE_REASON_INACTIVE
-    if is_session_expired(data):
-        return STALE_REASON_SESSION_EXPIRED
-    return STALE_SESSION_ACTIVE
+        pass
+    return Path(project_root) if project_root is not None else None
 
 
 def retract(
@@ -444,6 +289,8 @@ def retract(
     task_id: str | None = None,
     event_type: str | None = None,
     disposition: str = "abandon",
+    discard_worktree: bool = False,
+    discard_confirmed: bool = False,
 ) -> dict[str, Any]:
     """撤回事件（级联）。
 
@@ -507,7 +354,16 @@ def retract(
             raise OrchdError(
                 ErrorCode.E007,
                 "invalid_state: cannot retract FORCE_STATUS event",
-                [{EVENT_ID_KEY: target_event_id, "type": EVENT_FORCE_STATUS}],
+                [{EVENT_ID_KEY: target_event_id, "type": EVENT_FORCE_STATUS,
+                  "reason": "force_status_not_retractable",
+                  COMMAND_KEY: (
+                      "python .orchd/__main__.py force-status --task "
+                      f"{target_event.get('task_id', '<task>')} "
+                      f"--correct {target_event_id} --reason \"<纠正理由>\""
+                  ),
+                  HINT_KEY: "FORCE_STATUS 是管理员力控留痕，不可被 RETRACT 删除；"
+                            "如需撤销其状态改写，改用 FORCE_STATUS_CORRECTION"
+                            "（force-status --correct <event_id>），纠正事件入账可审计"}],
             )
 
         # E034: 撤认归属守卫（task-retract-ownership-guard）。
@@ -518,46 +374,40 @@ def retract(
         # 其「无认证」属 P2-11，根治需 1.6 Registry 认证机制，暂不在此移除。
         target_author = target_event.get("agent_id")
         if target_author is not None and target_author != agent_id and agent_id != "admin":
-            # W-2 僵尸认领接管（对称通道）：跨 agent 撤认他人 CLAIMED /
-            # REVIEW_CLAIMED 仅在目标认领已超时（stale，押注作者/会话失联）时
-            # 放行——这正是「接管僵死任务 / 僵死审查」的必要路径；未超时仍受
-            # E034 保护，防借撤认抢活或绕过独立审查。
-            # 统一时钟源（task-engine-defect-fix-unified-u10）：超时接管判定与
-            # watchdog / status 的 stale 判定共用 classify_stale_claim，禁止此处
-            # 另写 claim/review 阈值（两处时钟漂移正是本卡要消除的缺陷）。
+            # 统一真源（task-claim-lease-heartbeat）：跨 agent 撤认只在目标租约
+            # **stale**（或已被覆盖/released）时放行；active+fresh 仍受 E034 保护。
+            # 租约由 ``orchd/ledger/lease.py`` 派生（事件 + runtime 心跳），本处
+            # 不再自行比较 claim/review 阈值或 runtime 状态。
             # 事件类型严格白名单（审查返工）：超时接管通道只覆盖本守卫历史覆盖的
             # 两类「认领事件」——CLAIMED（实现认领）与 REVIEW_CLAIMED（审查认领）。
             # DONE / REVIEW_READY / REVIEW_SUBMITTED 等其余事件从未被本守卫放行，
             # 若也按 claim_age 放行，跨 agent 即可撤掉他人已完成/已批准事件
             # （2026-11-02 审查实测：DONE 与 REVIEW_SUBMITTED(APPROVED) 被误放行）。
-            _age = review_claim_age_s(target_event.get("timestamp"))
             _evt_type = target_event.get("type")
-            if _evt_type == EVENT_REVIEW_CLAIMED:
-                _stale_role = "reviewer"
-                _stale_status = STATUS_IN_REVIEW
-            elif _evt_type == EVENT_CLAIMED:
-                _stale_role = "implementer"
-                _stale_status = STATUS_CLAIMED
-            else:
-                _stale_role = None
-                _stale_status = None
+            _evt_task_id = str(target_event.get("task_id") or "")
             stale_release = False
-            _runtime_state = _session_runtime_state(
-                store, target_event.get(SESSION_ID_KEY)
-            )
-            if _stale_role is not None and _stale_status is not None:
-                if _runtime_state == STALE_SESSION_ACTIVE:
+            lease = None
+            if _evt_type in (EVENT_REVIEW_CLAIMED, EVENT_CLAIMED):
+                try:
+                    _leases = derive_leases(store)
+                except Exception:
+                    # 租约判定不可用 → fail-safe：保持 E034 拒绝（不放行跨 agent 撤认）。
                     stale_release = False
-                elif _runtime_state in (
-                    STALE_REASON_MISSING_RUNTIME,
-                    STALE_REASON_UNKNOWN,
-                    None,
-                ):
-                    stale_release = bool(classify_stale_claim(
-                        role=_stale_role, status=_stale_status, age_s=_age
-                    ))
                 else:
-                    stale_release = True
+                    lease = find_lease_for_event(
+                        _leases, task_id=_evt_task_id,
+                        event_id=str(target_event_id or ""),
+                    )
+                    # 找不到 = 该认领已被后续事件覆盖（released），不构成抢占活租约。
+                    # 但目标事件时间戳不可判（空/非字符串）时，replay 可能不落
+                    # status=claimed，租约派生为空——此时无法证明「已被覆盖」，
+                    # 保守维持 E034 拒绝（不放行借空时间戳撤他人认领）。
+                    if lease is None and not str(
+                        target_event.get("timestamp") or ""
+                    ).strip():
+                        stale_release = False
+                    else:
+                        stale_release = lease is None or lease.releasable
             if not stale_release:
                 _hint = (
                     "跨 agent 撤认需事件作者本人或 admin 操作，或目标为超时（僵尸）"
@@ -566,12 +416,12 @@ def retract(
                     f"{review_stale_timeout_s():.0f}s（{ORCHD_REVIEW_STALE_SECS_ENV} 可覆盖），"
                     f"未超时仍受本守卫保护；如确须纠正，请事件作者撤回或管理员 force-status"
                 )
-                if _runtime_state == STALE_SESSION_ACTIVE:
+                if lease is not None and lease.state == LEASE_STATE_ACTIVE:
                     _hint += (
                         "；目标会话 runtime 仍为 active：长实现无引擎写操作不等于僵尸，"
-                        "请等待其退出或由事件作者撤回"
+                        "请等待其退出或由事件作者撤回（心跳超过 lease.ttl_s 后才可按"
+                        "僵尸认领接管）"
                     )
-                _evt_task_id = str(target_event.get("task_id") or "")
                 _current_status = "unknown"
                 try:
                     _ts = store.replay().get(_evt_task_id)
@@ -604,6 +454,28 @@ def retract(
             if ev.get("task_id") == task_id and ev.get("type") not in (EVENT_RETRACT, EVENT_FORCE_STATUS):
                 cascade_ids.append(ev.get("event_id"))
 
+        # task-worktree-mutation-guard：写 RETRACT 前先过工作树变更门（fail-closed）。
+        # 级联解绑后任务 worktree 交回收梯处置；门发现未提交改动即拒绝（strict
+        # 抛 E017，事件一条也不写），显式 --discard-worktree 才先备份后丢弃。
+        # 门记录随 RETRACT 事件 details.worktree_mutation 留痕（加法式，不新增事件）。
+        mutation_record: dict[str, Any] | None = None
+        _mutation_root = _mutation_worktree_for_task(store, task_id, project_root)
+        if _mutation_root is not None:
+            from orchd.worktree.mutation import ACTION_RETRACT, guarded_tree_mutation
+
+            mutation_record = guarded_tree_mutation(
+                _mutation_root,
+                action=ACTION_RETRACT,
+                command="retract",
+                task_id=task_id,
+                agent_id=agent_id,
+                require_clean=True,
+                discard_worktree=discard_worktree,
+                # retract 只有单旗标 --discard-worktree：出现即视为显式二次确认。
+                discard_confirmed=discard_worktree or discard_confirmed,
+                mode="strict",
+            )
+
         # 逐条写 RETRACT
         retracted_events = []
         for eid in cascade_ids:
@@ -613,6 +485,8 @@ def retract(
                 reason=reason,
                 disposition=disposition,
             )
+            if mutation_record is not None:
+                retract_ev["details"] = {"worktree_mutation": mutation_record}
             store.append_event(retract_ev)
             retracted_events.append(eid)
 
@@ -659,6 +533,8 @@ def retract(
             store, project_root,
             task_id=task_id, agent_id=agent_id,
             command="retract", mode="abandon",
+            discard_worktree=discard_worktree,
+            discard_confirmed=discard_worktree or discard_confirmed,
         )
 
     result = {
@@ -668,6 +544,8 @@ def retract(
         "new_status": new_state.get(task_id, TaskState()).status,
         "disposition": disposition,
     }
+    if mutation_record is not None:
+        result["worktree_mutation"] = mutation_record
     if release_info is not None:
         result["checked_out_main"] = release_info.get("checked_out_main")
         if release_info.get("stranded"):
@@ -1008,6 +886,168 @@ def _revive_reject_surface_declarations(
                        "completed 卡的声明撤回有引擎通道，不得手改 master"),
         }],
     )
+
+
+# ------------------------------------------------------------------
+# 力控事务：鉴权 / 级联 / 纠正（task-control-plane-compensate）
+# ------------------------------------------------------------------
+
+
+def _admin_token_present() -> bool:
+    """管理员授权来源：``ORCHD_ADMIN_TOKEN`` 非空即视为持有管理员凭据。"""
+    return bool(os.environ.get(ORCHD_ADMIN_TOKEN_ENV, "").strip())
+
+
+def _session_id_of(store: Store) -> str | None:
+    """当前会话 id（身份不可读时返回 None，按 agent_id 兜底判定归属）。"""
+    try:
+        return resolve_session_identity(store.orchd_dir).get("session_id")
+    except Exception:
+        return None
+
+
+def _authorize_force_status(
+    store: Store,
+    state: dict[str, TaskState],
+    task_id: str,
+    agent_id: str,
+):
+    """力控鉴权（E034）：返回命中的在开租约（无在开认领 → None）。
+
+    授权来源（brief：持租约 owner 或 ``ORCHD_ADMIN_TOKEN``）：
+      1. 无在开租约——没有可被抢占的归属，直接放行（保持历史零回归）；
+      2. 调用者即租约 owner（session 优先，与 ``busy_leases`` 同源）；
+      3. ``agent_id == "admin"``（历史控制面身份，保留）或 ``ORCHD_ADMIN_TOKEN``
+         非空（管理员显式授权）；
+      4. 租约已 ``releasable``（对端会话已退出 / 心跳超 lease.ttl_s）——按僵尸
+         接管放行。
+    其余一律 E034 拒绝，并在 details/hint 给出申请方式。
+    """
+    leases = derive_leases(store, state)
+    lease = lease_for_task(leases, task_id)
+    if lease is None:
+        return None
+    if agent_id == "admin" or _admin_token_present():
+        return lease
+    session_id = _session_id_of(store)
+    owned = busy_leases(
+        leases, kind=lease.kind, agent_id=agent_id, session_id=session_id,
+    )
+    if any(item.task_id == task_id for item in owned):
+        return lease
+    if lease.releasable:
+        return lease
+    raise OrchdError(
+        ErrorCode.E034,
+        f"force_status_not_authorized: task '{task_id}' 的"
+        f"{'实现' if lease.kind == 'implement' else '审查'}认领仍由 "
+        f"'{lease.owner}' 持有（state={lease.state}），调用者 '{agent_id}' 无权力控",
+        [{
+            TASK_ID_KEY: task_id,
+            "reason": "force_status_not_authorized",
+            "owner": lease.owner,
+            "owner_session": lease.owner_session,
+            "lease_kind": lease.kind,
+            "lease_state": lease.state,
+            "lease_reason": lease.reason,
+            "heartbeat_age_s": lease.heartbeat_age_s,
+            "ttl_s": lease.ttl_s,
+            "caller": agent_id,
+            "auth_sources": [
+                "租约 owner 本人（同一会话）",
+                f"管理员：设置环境变量 {ORCHD_ADMIN_TOKEN_ENV} 后重试",
+                "等待对端心跳超过 lease.ttl_s（僵尸租约可接管）",
+            ],
+            COMMAND_KEY: (
+                f"python .orchd/__main__.py status  # 查看 {'stale_claims' if lease.kind != 'review' else 'stale_reviews'}"
+                " 与租约持有者"
+            ),
+            HINT_KEY: "力控鉴权失败：请由租约 owner 本人操作、或管理员设置 "
+                      f"{ORCHD_ADMIN_TOKEN_ENV} 后重试、或等待心跳过期后按僵尸接管；"
+                      "不要在无授权时改用其他通道绕过",
+        }],
+    )
+
+
+def _cascade_retract_open_claim(
+    store: Store, task_id: str, agent_id: str, reason: str, lease
+) -> list[str]:
+    """同锁内级联撤回该任务的 open 认领事件（返回被撤回的事件 id 列表）。
+
+    只撤回**在开认领事件本身**（CLAIMED / REVIEW_CLAIMED），不走 ``retract`` 的
+    「其后全部事件」级联——力控回退不改写历史实现/审查事实，只关闭当前归属。
+    disposition=retry：力控是清理动作，不应触发认领冷却。
+    """
+    if lease is None or not getattr(lease, "event_id", ""):
+        return []
+    retract_ev = _make_event(
+        task_id, agent_id, EVENT_RETRACT,
+        target_event_id=lease.event_id,
+        reason=reason,
+        disposition="retry",
+    )
+    store.append_event(retract_ev)
+    return [lease.event_id]
+
+
+def _unbind_after_cascade(store: Store, task_id: str, agent_id: str) -> dict[str, Any]:
+    """级联关认领后解绑任务 worktree（幂等；异常降级为结构化明细不阻断）。"""
+    try:
+        store_dir = resolve_store_dir(store.orchd_dir)
+        bindings = load_bindings(store_dir)
+        if task_id not in bindings:
+            return {"unbound": True, TASK_ID_KEY: task_id, "reason": "no_binding"}
+        result = unbind_task_wt(store_dir, task_id, lock_held=True)
+        result["recycle_log"] = (
+            f"force-status cascade unbind: task={task_id} by {agent_id}"
+        )
+        return result
+    except Exception as e:  # best-effort：力控不得被回收异常堵死
+        return {"unbound": False, TASK_ID_KEY: task_id, ERROR_KEY: str(e)}
+
+
+def _force_status_previous_state(ts: TaskState | None) -> dict[str, Any]:
+    """力控前派生状态快照（供 FORCE_STATUS_CORRECTION 精确还原）。"""
+    return (ts if ts is not None else TaskState()).to_dict()
+
+
+def _has_task_git_artifacts(project_root: Path, task_id: str) -> bool:
+    """任务是否留下 git 产物（任务 worktree 目录或 ``task/<id>`` 分支）。
+
+    账本型豁免（从未认领的 pending→cancelled）以「零 git 变更」为契约；但分支/工作树
+    可能由协议外或历史操作遗留，此时回收仍是必要动作（force-recycle 用例的形态）。
+    探不明按「存在」处理，交给 ``remove_task_wt`` 的安全闸判定。
+    """
+    import subprocess
+
+    from orchd.line_ctx import resolve_task_branch_for
+
+    branch = resolve_task_branch_for(project_root, task_id)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(project_root), "rev-parse", "--verify", "--quiet",
+             f"refs/heads/{branch}"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        if proc.returncode == 0:
+            return True
+    except (subprocess.SubprocessError, OSError):
+        return True
+    try:
+        from orchd.worktree import detect_layout
+
+        layout = detect_layout(project_root)
+        wt_root = layout.get("task_wt_root")
+        if wt_root is not None:
+            return any(
+                path.name.endswith(task_id) for path in Path(wt_root).glob("*")
+                if path.is_dir()
+            )
+    except Exception:  # noqa: BLE001 - 探测失败不改变回收安全闸语义
+        return False
+    return False
+
+
 def force_status(
     store: Store,
     agent_id: str,
@@ -1023,6 +1063,7 @@ def force_status(
     discard_uncommitted: bool = False,
     discard_confirmed: bool = False,
     tasks: list[dict[str, Any]] | None = None,
+    superseded_by: list[str] | None = None,
 ) -> dict[str, Any]:
     """强制设置任务状态。
 
@@ -1062,6 +1103,17 @@ def force_status(
         降级（L1 干净 remove → L2 救援提交 → L3 目录隔离 → L4 bundle+patch →
         L5 原地保留）；``force_recycle`` 只作用于未合并分支删除，不承担丢弃脏
         工作区。
+
+        ``superseded_by``（task-pending-cancel-bookkeeping）：结构化替代关系——
+        取消/关闭该卡时指明由哪些任务接替其职责（CLI ``--superseded-by`` 可重复）。
+        写入 FORCE_STATUS 事件并原样回显，便于审计「为什么这张卡没了」；自指或
+        指向未登记任务 → E007。
+
+        账本型豁免（task-pending-cancel-bookkeeping）：``(cancelled, pending)``
+        且账本中该任务从未出现认领/生命周期变更事件时，本次 force-status 是**纯
+        账本记账**——无分支、无 worktree、无 hook 归属，故跳过
+        ``release_task_lifecycle`` 与 ``remove_task_wt`` / ``hook_uninstall``
+        回收块（返回 ``git_untouched=True``），不触碰任何 git 状态。
         """
     if target_status not in _FORCE_TARGETS:
         raise OrchdError(
@@ -1086,22 +1138,29 @@ def force_status(
         )
 
     store.acquire_lock()
+    mutation_record: dict[str, Any] | None = None
     try:
         integrity_warnings = store.check_integrity()
         state = store.replay()
         ts = state.get(task_id)
         current = ts.status if ts else STATUS_PENDING
+        superseded_by_normalized = _normalize_superseded_by(superseded_by)
+        _validate_superseded_by(
+            task_id, superseded_by_normalized, _known_task_ids(tasks, store))
+        # 账本型豁免判定必须与状态读取在同一锁窗口内（避免并发认领后误判）。
+        bookkeeping_only = _is_bookkeeping_only_transition(
+            store, task_id, current, target_status)
+
+        # 力控鉴权（task-control-plane-compensate）：在开租约存在时，只有 owner /
+        # admin 凭据 / 可接管僵尸租约可执行；其余 E034（含申请方式）。
+        active_lease = _authorize_force_status(store, state, task_id, agent_id)
+        previous_state = _force_status_previous_state(ts)
 
         # "允许从" 校验矩阵（completed→pending 已移出，见复活门禁）
-        _ALLOWED_FROM = {
-            STATUS_PENDING: {STATUS_CLAIMED, STATUS_DONE, STATUS_IN_REVIEW},
-            STATUS_CLAIMED: {STATUS_PENDING},
-            STATUS_COMPLETED: {STATUS_IN_REVIEW},
-            STATUS_CANCELLED: {
-                STATUS_PENDING, STATUS_CLAIMED, STATUS_DONE, STATUS_IN_REVIEW,
-            },
-        }
-        allowed = _ALLOWED_FROM.get(target_status, set())
+        # task-rework-transaction：力控矩阵单一真源（禁止在控制面再复制白名单）。
+        from orchd.ledger.transitions import force_status_allowed_from
+
+        allowed = force_status_allowed_from().get(target_status, frozenset())
         if current not in allowed:
             in_hatch = (target_status, current) in _FORCE_ESCAPE_HATCHES
             # 复活门禁：completed→pending 严格路径（--force + --evidence-sha git 证据）
@@ -1141,6 +1200,31 @@ def force_status(
                       "allowed_from": sorted(allowed)}],
                 )
 
+        # task-worktree-mutation-guard：控制面事务也经工作树变更门（审计预检）。
+        # abandon 语义不阻断力控（解困动作不被 git 故障堵死），但把脏树清单 /
+        # 备份 sha256 / 出口写进 FORCE_STATUS.details.worktree_mutation；真正丢弃
+        # 由下方 release_task_lifecycle 的同一道门执行（双旗标授权）。
+        if not bookkeeping_only:
+            _mutation_root = _mutation_worktree_for_task(store, task_id, project_root)
+            if _mutation_root is not None:
+                from orchd.worktree.mutation import (
+                    ACTION_FORCE_STATUS,
+                    guarded_tree_mutation,
+                )
+
+                mutation_record = guarded_tree_mutation(
+                    _mutation_root,
+                    action=ACTION_FORCE_STATUS,
+                    command="force-status",
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    require_clean=True,
+                    discard_worktree=discard_uncommitted,
+                    discard_confirmed=discard_confirmed,
+                    execute_discard=False,
+                    mode="abandon",
+                )
+
         # W-5 逃生舱语义一致性：completed 终态 = 状态终态 + 代码落 main，二者由引擎一并
         # 保证。任务分支领先 main 时自动 --ff-only 快进落码后再置终态；与 main 分叉则拒绝
         # 自动合并（仅接受快进，防止静默并入错误代码）并返回冲突指引交人工。
@@ -1160,11 +1244,29 @@ def force_status(
                       GUIDANCE_KEY: "resolve_divergence_then_retry"}],
                 )
 
+        # 控制面事务（task-control-plane-compensate）：同锁内先级联关闭该任务的
+        # open CLAIMED / REVIEW_CLAIMED（只撤回认领事件本身），再把 cascade ids
+        # 写入 FORCE_STATUS，最后解绑旧 worktree。三者同属一次力控事务：
+        #   · 不留悬垂审查认领——hook 的 review_freeze 标记随 RETRACT 立即解冻；
+        #   · reviewer 之后提交得到「认领已被级联撤回 + 重新 claim」的可操作错误；
+        #   · 实现者重新 claim 时不会在旧 worktree 上重复实现。
+        cascade_reason = (
+            f"force-status {current}→{target_status}: {reason}"
+        )
+        cascade_ids = _cascade_retract_open_claim(
+            store, task_id, agent_id, cascade_reason, active_lease,
+        )
+
         event = _make_event(
             task_id, agent_id, EVENT_FORCE_STATUS,
             target_status=target_status,
             reason=reason,
         )
+        # previous_state：FORCE_STATUS_CORRECTION 的精确还原源（含 owner / 审查字段 /
+        # attempt_count），使「纠正往返」不依赖人工重建派生字段。
+        event["previous_state"] = previous_state
+        if cascade_ids:
+            event["cascade_event_ids"] = list(cascade_ids)
         if assignee:
             event["assignee"] = assignee
         # 持久化复活证据（task-force-status-revive-audit 依赖）：completed→pending 复活
@@ -1173,7 +1275,16 @@ def force_status(
             event["evidence_sha"] = evidence_sha
         if test_data:
             event["test_data"] = True
+        if superseded_by_normalized:
+            event["superseded_by"] = superseded_by_normalized
+        if mutation_record is not None:
+            # 工作树变更门留痕（加法式；不新增事件类型/不扩 CONTRACTS 字段集）。
+            event["details"] = {"worktree_mutation": mutation_record}
         store.append_event(event)
+
+        unbind_result: dict[str, Any] | None = None
+        if cascade_ids:
+            unbind_result = _unbind_after_cascade(store, task_id, agent_id)
 
         new_state = store.replay()
         store.update_checkpoint(new_state)
@@ -1182,15 +1293,17 @@ def force_status(
 
     # 生命周期终态收敛（task-pass9-lifecycle-release-invariant）：force-status 同属
     # 放弃/强制路径，abandon 模式尽力恢复主工作树 trunk 基线（best-effort 不阻断
-    # 控制面；失败降级为 stranded 明细透出）。
+    # 控制面；失败降级为 stranded 明细透出）。账本型豁免下不触 git，整块跳过。
     release_info: dict[str, Any] | None = None
-    if project_root:
+    if project_root and not bookkeeping_only:
         from orchd.gitops.guard import release_task_lifecycle
 
         release_info = release_task_lifecycle(
             store, project_root,
             task_id=task_id, agent_id=agent_id,
             command="force-status", mode="abandon",
+            discard_worktree=discard_uncommitted,
+            discard_confirmed=discard_confirmed,
         )
 
     result = {
@@ -1200,10 +1313,24 @@ def force_status(
         "new_status": target_status,
         "reason": reason,
     }
+    if superseded_by_normalized:
+        result["superseded_by"] = superseded_by_normalized
+    if cascade_ids:
+        # 级联列表随响应回显（与事件内 cascade_event_ids 同源），便于测试/审计断言。
+        result["cascade_event_ids"] = list(cascade_ids)
+    if unbind_result is not None:
+        result["worktree_unbind"] = unbind_result
+    if bookkeeping_only:
+        result["git_untouched"] = True
     if release_info is not None:
         result["checked_out_main"] = release_info.get("checked_out_main")
         if release_info.get("stranded"):
             result["stranded"] = release_info["stranded"]
+    _lifecycle_mutation = (release_info or {}).get("worktree_mutation")
+    if _lifecycle_mutation is not None:
+        result["worktree_mutation"] = _lifecycle_mutation
+    elif mutation_record is not None:
+        result["worktree_mutation"] = mutation_record
     # W-5：completed 逃生隐含的落码结果透出（merged / already_in_main / None）。
     if target_status == STATUS_COMPLETED and merge_state is not None:
         result["merge"] = merge_state
@@ -1211,7 +1338,9 @@ def force_status(
     # worktree（git worktree remove + 删分支 + 解绑，best-effort）。
     # force-recycle：显式丢弃未合并分支（缺省 False → remove_task_wt 拒绝删除
     # 未合并分支并返回 branch_delete_refused，红线保护）。
-    if target_status in TERMINAL_STATUSES and project_root:
+    if target_status in TERMINAL_STATUSES and project_root and (
+        not bookkeeping_only or _has_task_git_artifacts(project_root, task_id)
+    ):
         from orchd.worktree import remove_task_wt
 
         try:
@@ -1228,11 +1357,11 @@ def force_status(
             result["worktree_recycled"] = {
                 "removed": False,
                 "unbound": False,
-                ERROR_KEY: f"{code}: {exc}"[:300],
+                ERROR_KEY: f"{code}: {exc}"[:_ERROR_DETAIL_PREVIEW_CHARS],
                 WARNINGS_KEY: [{
                     "code": "worktree_recycle_failed",
                     TASK_ID_KEY: task_id,
-                    ERROR_KEY: f"{code}: {exc}"[:300],
+                    ERROR_KEY: f"{code}: {exc}"[:_ERROR_DETAIL_PREVIEW_CHARS],
                 }],
             }
         # L3 pre-commit hook 卸载（best-effort）：force_status 直达终态时兜底，
@@ -1244,4 +1373,342 @@ def force_status(
         result["integrity_warnings"] = integrity_warnings
     return result
 
+
+def force_status_correction(
+    store: Store,
+    agent_id: str,
+    task_id: str,
+    force_event_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    """纠正一条 FORCE_STATUS 的状态改写（写 ``FORCE_STATUS_CORRECTION``）。
+
+    task-control-plane-compensate：力控是逃生舱，但逃生舱本身也可能误操作。历史
+    语义下 FORCE_STATUS **不可被 RETRACT 删除**（审计留痕不能消失）；本函数给出一
+    条加法式纠错通道——追加一条纠正事件，把派生状态（含 owner / 审查字段 /
+    attempt_count）还原到该次力控之前，原 FORCE_STATUS 事件原样保留。
+
+    约束（fail-closed）：
+      - 纠正理由必填（空 → E007 correction_requires_reason）；
+      - 目标必须是未撤回的 FORCE_STATUS 事件，且属于同任务（invalid / mismatch）；
+      - 同一条 FORCE_STATUS 只能纠正一次（already_applied，避免来回改写）；
+      - 只能是该任务**最近一条**状态类事件（not_latest：力控后已有新状态推进时，
+        纠正会覆盖后续真实事实，拒绝并提示先处理后续事件）；
+      - 鉴权：FORCE_STATUS 事件作者本人、``admin``、或 ``ORCHD_ADMIN_TOKEN`` 持有者
+        （跨 agent 纠正 → E034 correction_not_authorized）。
+    """
+    if not (reason or "").strip():
+        raise OrchdError(
+            ErrorCode.E007,
+            "correction_requires_reason: 力控纠正必须提供 --reason（写入审计链）",
+            [{TASK_ID_KEY: task_id, "reason": "correction_requires_reason",
+              "force_event_id": force_event_id,
+              HINT_KEY: "纠正是留痕动作，必须写明为何要撤销本次力控"}],
+        )
+
+    store.acquire_lock()
+    try:
+        integrity_warnings = store.check_integrity()
+        events = store._read_ledger_lines(from_line=1)
+        retracted = store._collect_retracted_event_ids()
+        target = next(
+            (ev for ev in events if ev.get("event_id") == force_event_id), None,
+        )
+        if (
+            target is None
+            or target.get("type") != EVENT_FORCE_STATUS
+            or force_event_id in retracted
+        ):
+            raise OrchdError(
+                ErrorCode.E007,
+                f"correction_target_invalid: '{force_event_id}' 不是未撤回的 FORCE_STATUS 事件",
+                [{TASK_ID_KEY: task_id, "force_event_id": force_event_id,
+                  "reason": "correction_target_invalid",
+                  HINT_KEY: "用 status / 账本查询确认事件类型与 id；RETRACT 只能撤回普通事件"}],
+            )
+        if target.get("task_id") != task_id:
+            raise OrchdError(
+                ErrorCode.E007,
+                f"correction_target_mismatch: 事件 '{force_event_id}' 不属于任务 '{task_id}'",
+                [{TASK_ID_KEY: task_id, "force_event_id": force_event_id,
+                  "event_task_id": target.get("task_id"),
+                  "reason": "correction_target_mismatch"}],
+            )
+        corrected = next(
+            (
+                ev for ev in events
+                if ev.get("type") == EVENT_FORCE_STATUS_CORRECTION
+                and ev.get("correction_of") == force_event_id
+                and ev.get("event_id") not in retracted
+            ),
+            None,
+        )
+        if corrected is not None:
+            raise OrchdError(
+                ErrorCode.E007,
+                f"correction_already_applied: FORCE_STATUS '{force_event_id}' 已被纠正"
+                f"（{corrected.get('event_id')}）",
+                [{TASK_ID_KEY: task_id, "force_event_id": force_event_id,
+                  "existing_correction": corrected.get("event_id"),
+                  "reason": "correction_already_applied",
+                  HINT_KEY: "同一条力控事件只允许纠正一次；如仍需调整，请重新走 force-status"}],
+            )
+
+        # 最近一条状态类事件必须是目标 FORCE_STATUS（否则纠正会覆盖后续真实推进）。
+        _status_types = {
+            EVENT_CLAIMED, EVENT_DONE, EVENT_REVIEW_READY, EVENT_REVIEW_SUBMITTED,
+            EVENT_FORCE_STATUS, EVENT_FORCE_STATUS_CORRECTION,
+        }
+        latest: dict[str, Any] | None = None
+        for ev in events:
+            if ev.get("task_id") != task_id:
+                continue
+            if ev.get("event_id") in retracted:
+                continue
+            if ev.get("type") in _status_types:
+                latest = ev
+        if latest is None or latest.get("event_id") != force_event_id:
+            raise OrchdError(
+                ErrorCode.E007,
+                f"correction_not_latest: FORCE_STATUS '{force_event_id}' 之后已有新的状态推进"
+                f"（{latest.get('event_id') if latest else None} / "
+                f"{latest.get('type') if latest else None}），不能纠正",
+                [{TASK_ID_KEY: task_id, "force_event_id": force_event_id,
+                  "latest_event_id": (latest or {}).get("event_id"),
+                  "latest_type": (latest or {}).get("type"),
+                  "reason": "correction_not_latest",
+                  HINT_KEY: "先处置（retract / 再 force）最新状态推进，再纠正旧力控"}],
+            )
+
+        if (
+            agent_id not in ("admin", target.get("agent_id"))
+            and not _admin_token_present()
+        ):
+            raise OrchdError(
+                ErrorCode.E034,
+                f"correction_not_authorized: 只有力控作者 '{target.get('agent_id')}'、"
+                f"admin 或 {ORCHD_ADMIN_TOKEN_ENV} 持有者可以纠正 '{force_event_id}'",
+                [{TASK_ID_KEY: task_id, "force_event_id": force_event_id,
+                  "owner": target.get("agent_id"), "caller": agent_id,
+                  "reason": "correction_not_authorized",
+                  HINT_KEY: f"申请方式：由原操作者纠正，或管理员设置 {ORCHD_ADMIN_TOKEN_ENV} 后重试"}],
+            )
+
+        previous_state = target.get("previous_state")
+        restored_status: Any = None
+        if isinstance(previous_state, dict):
+            restored_status = previous_state.get("status")
+        if restored_status not in TASK_STATUSES:
+            restored_status = target.get("previous_status")
+        if restored_status not in TASK_STATUSES:
+            raise OrchdError(
+                ErrorCode.E007,
+                f"correction_unrestorable: FORCE_STATUS '{force_event_id}' 缺少可还原的状态快照"
+                "（历史事件无 previous_state）",
+                [{TASK_ID_KEY: task_id, "force_event_id": force_event_id,
+                  "reason": "correction_unrestorable",
+                  HINT_KEY: "旧事件无法精确还原；请用 force-status 显式设置目标状态"}],
+            )
+
+        event = _make_event(
+            task_id, agent_id, EVENT_FORCE_STATUS_CORRECTION,
+            correction_of=force_event_id,
+            reason=reason,
+            previous_status=restored_status,
+        )
+        if isinstance(previous_state, dict):
+            event["restored_state"] = previous_state
+        store.append_event(event)
+        new_state = store.replay()
+        store.update_checkpoint(new_state)
+    finally:
+        store.release_lock()
+
+    result = {
+        "corrected": True,
+        TASK_ID_KEY: task_id,
+        "correction_of": force_event_id,
+        "correction_event_id": event.get("event_id"),
+        "force_target_status": target.get("target_status"),
+        "restored_status": restored_status,
+        "new_status": new_state.get(task_id, TaskState()).status,
+        "reason": reason,
+    }
+    if integrity_warnings:
+        result["integrity_warnings"] = integrity_warnings
+    return result
+
 # task-errexit-weak-polish-batch: E007 hint polish placeholder
+
+# ── P7 编排下沉 AC1：批量确认单清单 ─────────────────────────────────────────
+# 一次调用覆盖「主工作树文档提交请求 / 共享面写入 / 远端推送」三段，输出**单一**
+# 待确认清单；本函数只读（git status / rev-list），绝不执行提交或推送。
+PENDING_CONFIRM_SECTIONS: tuple[str, ...] = (
+    "worktree_docs_commit",
+    "shared_surface_writes",
+    "remote_push",
+)
+_SHARED_SURFACE_PREFIX = ".orchd/shared/"
+_DOC_PATH_PREFIXES = ("docs/", "design/", "changelog.d/")
+_DOC_PATH_EXACT = frozenset({
+    "IDEAS.md", "CHANGELOG.md", "ROADMAP.md", "README.md",
+    "AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md", ".orchd/_master.json",
+})
+_DOC_SUFFIXES = (".md", ".markdown", ".rst", ".txt")
+_PUSH_LOG_LIMIT = 10
+
+
+def _git_read(project_root: Path, *argv: str, timeout: int = 20):
+    """只读 git 调用；git 缺席 / 超时 / 非仓库一律返回 None（不抛）。"""
+    try:
+        return subprocess.run(
+            ["git", "-C", str(project_root), *argv],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        return None
+
+
+def _worktree_status_entries(project_root: Path) -> list[dict[str, str]] | None:
+    """主工作树 porcelain 条目（None = git 不可用，区别于「干净」的空列表）。"""
+    proc = _git_read(project_root, "status", "--porcelain=v1", "--untracked-files=all")
+    if proc is None or proc.returncode != 0:
+        return None
+    entries: list[dict[str, str]] = []
+    for line in (proc.stdout or "").splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        path = line[3:].strip()
+        if " -> " in path:  # 重命名行取目标路径
+            path = path.split(" -> ", 1)[1]
+        path = path.replace("\\", "/").strip('"')
+        if not path:
+            continue
+        if code == "??":
+            state = "untracked"
+        elif code[0] != " ":
+            state = "staged"
+        else:
+            state = "modified"
+        entries.append({"path": path, "state": state, "code": code.strip()})
+    return entries
+
+
+def _is_doc_path(path: str) -> bool:
+    """文档提交请求判定：docs/ design/ changelog.d/ + 仓库根说明文档 + _master。"""
+    norm = path.replace("\\", "/")
+    if norm in _DOC_PATH_EXACT:
+        return True
+    if any(norm.startswith(prefix) for prefix in _DOC_PATH_PREFIXES):
+        return True
+    return "/" not in norm and norm.endswith(_DOC_SUFFIXES)
+
+
+def _remote_push_section(project_root: Path) -> dict[str, Any]:
+    """远端推送段：当前分支相对 upstream 的领先提交（无 upstream 显式留痕）。"""
+    branch_proc = _git_read(project_root, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = (branch_proc.stdout or "").strip() if branch_proc is not None and branch_proc.returncode == 0 else None
+    up_proc = _git_read(
+        project_root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"
+    )
+    upstream = (up_proc.stdout or "").strip() if up_proc is not None and up_proc.returncode == 0 else None
+    if not upstream:
+        return {
+            COUNT_KEY: 0, BRANCH_KEY: branch, "upstream": None, "commits": [],
+            "reason": "no_upstream" if branch else "git_unavailable",
+            HINT_KEY: (
+                "当前分支无 upstream：先 git push -u <remote> <branch> 建立追踪，"
+                "之后本段才会列出待推送提交"
+                if branch else "git 不可用（非仓库 / git 缺席）"
+            ),
+        }
+    count_proc = _git_read(project_root, "rev-list", "--count", "@{u}..HEAD")
+    raw_count = (count_proc.stdout or "").strip() if count_proc is not None and count_proc.returncode == 0 else ""
+    count = int(raw_count) if raw_count.isdigit() else 0
+    commits: list[dict[str, str]] = []
+    if count:
+        log_proc = _git_read(
+            project_root, "log", f"-n{_PUSH_LOG_LIMIT}", "--format=%h%x1f%s", "@{u}..HEAD"
+        )
+        for line in ((log_proc.stdout or "").splitlines() if log_proc is not None else []):
+            sha, _, subject = line.partition("")
+            if sha.strip():
+                commits.append({"sha": sha.strip(), "subject": subject.strip()})
+    return {
+        COUNT_KEY: count, BRANCH_KEY: branch, "upstream": upstream,
+        "commits": commits, "reason": None,
+    }
+
+
+def pending_confirm_bundle(project_root: str | Path) -> dict[str, Any]:
+    """AC1：一次确认覆盖三段写动作的单一待确认清单（只读，不执行）。
+
+    返回 ``pending_confirm.sections``（``worktree_docs_commit`` /
+    ``shared_surface_writes`` / ``remote_push``）+ 单一 ``confirmation``
+    （稳定 id + 人确认后执行的合并命令）。所有计数为 0 时
+    ``requires_confirmation=False``。
+    """
+    root = Path(project_root)
+    status_entries = _worktree_status_entries(root)
+    git_available = status_entries is not None
+    shared_items = [
+        entry for entry in (status_entries or [])
+        if entry["path"].startswith(_SHARED_SURFACE_PREFIX)
+    ]
+    doc_items = [
+        entry for entry in (status_entries or [])
+        if not entry["path"].startswith(_SHARED_SURFACE_PREFIX)
+        and _is_doc_path(entry["path"])
+    ]
+    push = _remote_push_section(root)
+    sections: dict[str, dict[str, Any]] = {
+        "worktree_docs_commit": {
+            COUNT_KEY: len(doc_items),
+            "items": doc_items,
+            "action": "主工作树文档改动确认后提交（docs/design/changelog.d/根说明文档/_master）",
+        },
+        "shared_surface_writes": {
+            COUNT_KEY: len(shared_items),
+            "items": shared_items,
+            "action": "共享面（.orchd/shared/**）写入与文档提交一并确认",
+        },
+        "remote_push": push,
+    }
+    item_count = len(doc_items) + len(shared_items) + int(push[COUNT_KEY])
+    confirm_paths = [entry["path"] for entry in doc_items + shared_items]
+    if confirm_paths:
+        add_cmd = "git -C {} add -- {}".format(
+            shlex.quote(str(root)),
+            " ".join(shlex.quote(path) for path in confirm_paths),
+        )
+    else:
+        add_cmd = f"git -C {shlex.quote(str(root))} add -u"
+    command = (
+        f'{add_cmd} && git -C {shlex.quote(str(root))} commit -m "<确认消息>"'
+        f' && git -C {shlex.quote(str(root))} push'
+    )
+    digest = hashlib.sha256(
+        json.dumps(sections, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        .encode("utf-8")
+    ).hexdigest()[:16]
+    return {
+        OK_KEY: True,
+        "project_root": str(root),
+        "git_available": git_available,
+        "pending_confirm": {
+            "version": 1,
+            "sections": sections,
+            "item_count": item_count,
+            "requires_confirmation": item_count > 0,
+            "confirmation": {
+                "id": digest,
+                COMMAND_KEY: command,
+                "executes": False,
+                HINT_KEY: "清单只读生成、未执行任何写动作；确认后由人执行 command（或分步提交/推送）",
+            },
+        },
+    }

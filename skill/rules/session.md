@@ -51,8 +51,10 @@ guide:
 1. **清审查积压**：`python .orchd/__main__.py status` 存在 in_review 且审查未被认领 → 以当前会话指纹领取
 2. **领实现任务**：`python .orchd/__main__.py request` → 人工确认 → `python .orchd/__main__.py claim`
 3. 三者皆空 → **立即停止并报告**，不自行重试 `request`、不自行 `claim`、不 `--auto-claim`；等待用户下一条指令（引擎分配为准，无候选即停）
+- **等审查结论用阻塞等待，不要轮询**：任务 done 后等 reviewer 出结论时，用 `python .orchd/__main__.py status <id> --wait --timeout 180`（引擎内按账本事件阻塞，返回 `wait` 子对象：`changed` / `timed_out` / `waited_s` / `trigger`）；**超时是正常返回**，原命令再调一次即可。不要以固定间隔反复 `status` + 宿主的 Wait 工具——那会触发宿主的同参工具 stuck-loop 兜底，且结论延迟完全取决于宿主的轮询节奏。`status --text` 与 done/review 返回的 `next_action` 已携带该命令（宿主侧自动继承），无需手工拼 id。
 - **自动执行时"清审查"为硬默认（2026-09-20 用户裁定）**：无人值守 / 连续自动跑圈时，池内凡有**可领审查**（in_review 且审查未被认领），**必须先走完审查闭环（claim review → `review` 提交结论 → 尚有 code 阶段则继续到 merged）再领实现**——"清审查"= **做完**，不是只认领；不得把优先级 1 当成一句可跳过的提示。
 - **禁止以点名 claim 绕过审查优先**：池内存在可领审查时，**不得用 `claim --task <pending-id>` 摘实现任务**——`request` 有 `review_first` 闸门（`candidate: null` + `next_action: "review_first"` + `blocked_by: "review_priority"`），而 `claim --task` 只按该任务自身状态分流（pending → 实现认领）、**不查全局审查积压**，点名即绕过（2026-09-20 实测：3 个 in_review 因此积压数小时未被领，`request` 早已给出 review_first 而从未被触发）。仅当审查**确实无人可领**（任务 `reviewers` 名单不含本指纹 / 已被他指纹认领 / 本会话 E011 busy）时，才落到优先级 2。
+- **包内豁免（2026-11-10 修订 2026-09-20 裁定）**：同 source 多卡任务包存在**可领的下一张**时，实现优先于清审查——`request` 不返回 `review_first`，而是返回包内实现候选并以 `review_deferred`（`reason: "package_priority"`，含 `count` / `task_ids`）留痕；无此类候选时仍按上述审查优先硬默认执行。判据真源 `orchd/packages.py::claimable_package_card`（状态层面：pending + 无在手兄弟 + 依赖已满足）。
 - **摄入（intake）为手动触发**：仅在用户明确指定处理某条/某批 pending 时执行摄入协议 v2（见 rules/intake.md）；**agent 不得主动摄入 IDEAS.md 的 pending 条目**（2026-08-05 用户裁定：摄入需主动指定，不作为领取任务处理）
 
 ## 在途冲突与候选可见性（2026-09-12）
@@ -71,10 +73,11 @@ guide:
 - **确认闸门（task-claim-confirm-gate，2026-08-14）**：无 `--confirm` 时 claim 仅输出预览（`confirm_required: true` + 任务基本信息 / 当前状态 / git 状况 / 将执行动作 / 预期校验），**不写事件、不建分支**——防误领/误执行；核对无误后加 `--confirm` 真正执行（写 CLAIMED 事件 + 建分支）。
 - **auto-claim 默认禁用（2026-08-16）**：`request --auto-claim` 无人值守自动认领**默认拒绝**（E032 `auto_claim_disabled`），仅当 `_master.json` 顶层 `config.allow_auto_claim` 显式为 `true`（用户明确授权）时 agent 才可调用。agent **不得**擅自用 `--auto-claim` 连续领任务绕过人工确认。
 - **共享上下文按需（1.1，2026-08-07）**：claim 默认不附加 shared 上下文——仅高风险领域任务（mod-core 或 files_to_edit 含 orchd/ 引擎文件 / .orchd/_master.json）自动附 conventions.md；architecture.md 仅任务 files_to_read 显式引用时提供。需要完整上下文时显式 `--with-context` 附加全部。
-- **返工增量读（A5，2026-09-13，读取纪律）**：rework（被 CHANGES_REQUESTED 打回）后重领实现时，**优先消费 claim 响应已附带的 `review_comments` 与变更文件（git diff），不重读全部 `files_to_read`**——claim 响应已含上轮审查意见与实现基线，重读全文既耗时又偏离返工焦点；仅在 `review_comments` / `previous_changes` 缺失或需确认具体上下文时，才按 `files_to_read` 定向补读。
+- **返工增量读（A5，2026-09-13，读取纪律）**：rework（被 CHANGES_REQUESTED 打回）后重领实现时，**优先消费 claim 响应已附带的 `review_comments` 与变更文件（git diff），不重读全部 `files_to_read`**——claim 响应已含上轮审查意见与实现基线，重读全文既耗时又偏离返工焦点；仅在 `review_comments` / `previous_changes` 缺失或需确认具体上下文时，才按 `files_to_read` 定向补读。**存根不是证据替代品（task-review-context-compression）**：`review_comments` 中 `[R…]` 开头的是历史轮存根（轮序 / 时间 / 类型 / verdict / 完整 `event_id` / `chars` + 一句话结论），最后一项才是最新一轮原文；需要历史证据时用 `review --show --task <id> --event <event_id>` 回读原文，不得仅凭存根结论下判定。
 - **失败处理**：claim 失败 CLI exits non-zero with `{"error": {code: E008-E011, ...}}`；**停止并报告失败原因，不自行重试**（不把 task id 加 `--exclude` 后回 request 重试——引擎分配为准，无候选/失败即停，等待用户下一条指令）。
 - **审查期实现者冻结（R1-b，2026-08-07）**：任务进入 review（REVIEW_CLAIMED）后，任务分支上的 commit 被 L3 hook 拒绝（E017）——审查基线保护；需补提交时先让 reviewer retract 审查。
 - **`claim --type` 取值域**（task-session-start-token-handoff）：审查认领时 `--type` 实际取值为 `spec` / `code`（**不含 `review`**）。`spec` = 规格审查阶段（验收标准/边界/设计），`code` = 代码审查阶段（实现质量/测试/越界），`unified` 单阶段模式下**省略** `--type`（guide.py 生成 `claim --task X --type {phase}` 时 phase 取自任务 `review_phase` 字段；unified 分支不附加该参数，与 `_review_step_guidance` 口径一致）。实现任务认领不传 `--type`（默认识别为实现）。
+- **增量文件由 done 自动提交（task-delta-integrity，2026-11-17）**：`.orchd/shared/deps.d/<task>.json`、`.orchd/shared/census.d/<task>.json` 这类**增量目录**文件的写权限来自 `surfaces.engine_managed_writes` 的目录前缀放行，**不要求声明进 files_to_edit**（pre-commit 与 done 自动提交两条路径同口径）。但增量只有进入任务分支提交，merge 点 materialize 才能折叠进快照（它只读主工作树的增量目录）。故 done 的自动提交范围已自动并入「本任务 id 的增量文件」（派生单一真源 = `orchd/surfaces.py::task_delta_files`，响应 `commit.delta_committed` 可见）。实现者**不要**手改 `deps.json`/`census` 基线，也无需为增量单独 `git add`；若写的是别人的 `<other-task>.json` 则不会被并入（只认本任务 id）。**deps 片段 schema 见 `rules/surfaces.md` §2.2**（六键模板可复制；片段写坏时 E007 会归因到该片段并回带 `template`）。
 
 ## 身份约定（会话级指纹）
 
@@ -91,6 +94,16 @@ agent 会话用**会话级指纹**作为身份 id：12 位 hex（SHA-256 短哈�
 - **E021 豁免**：12 位 hex 形态的 agent_id 视为自动化会话身份，不与人名 `git user.name` 硬比对，`claim` / `done` / `review` 不触发 E021 `identity_mismatch` warning。
 - **指纹 vs 具名身份**：宿主受管自动化会话用指纹作身份锚定；具名 agent 身份（如 `marvis-1`、`workbuddy-1`）用于人工可追溯场景。
 
+### 复合身份（A 方案，task-identity-composite-derive）
+
+- 公式：`session_id = sha256("orchd-session:" + ORCHD_SESSION_ID + suffix)`，`suffix = (":" + host_conv_id) if host_conv_id else ""`，`fingerprint = session_id[:12]`。`host_conv_id` 为空时逐字节等于旧单源公式（零回归）；非空时同一 `ORCHD_SESSION_ID` 在不同对话得到不同指纹。
+- 来源链：S0 `ORCHD_SESSION_ID`（必需；缺失即无身份，即使有对话码也不造身份）；S1 宿主对话码 allowlist（默认 `CODEBUDDY_SESSION_ID` → `CLAUDE_SESSION_ID`，首个非空）；S2 `ORCHD_CONVERSATION_ID`（显式最高优先）。`ORCHD_HOST_CONV_ENVS`（逗号分隔）只做运行时追加，不改默认清单；引擎不读任意 `*_SESSION_ID`。
+- runtime 四字段：`identity_source` ∈ explicit / explicit+host / explicit+override；`identity_scope` ∈ conversation / workspace；`host_conversation_id` 脱敏「前 8 位…（长度）」；`legacy_token_fingerprint` = 旧单源 sha256 前缀（迁移对账）。审计事件只追加 `identity_source` / `identity_scope` / `legacy_token_fingerprint` 三个**可选**键，历史事件零迁移。
+- 三档模式：`ORCHD_IDENTITY_DERIVE=auto`（默认）/ `host`（对话码优先，`identity_source=explicit+override`）/ `legacy`（强制旧公式、回滚通道）；非法值按 auto 继续并在 `session current` 报 `identity_derive_invalid` 告警（不阻断）。
+- `identity_scope=workspace`（宿主未提供每对话码）时 `session current` 输出 `identity_scope_unscoped` 告警（不阻断）处置三出口：① 注入 `ORCHD_CONVERSATION_ID` 或让宿主提供每对话码（`CODEBUDDY_SESSION_ID` / `CLAUDE_SESSION_ID`，追加清单见 `ORCHD_HOST_CONV_ENVS`）后重跑 `session current` 确认 `warnings` 为空；② 接受 workspace 级身份（单对话场景可接受）；③ 设 `ORCHD_IDENTITY_DERIVE=legacy` 回滚旧行为。
+- E034 存量接管三出口：① `ORCHD_IDENTITY_DERIVE=legacy` 以旧身份重入并自撤（作者自撤不受 E034）；② 等 24h TTL 过期后重入；③ admin `force-status` 回收。升级后首次 `session current` 可能 E033（旧 runtime 不在复合身份名下），按上述出口处置。
+- 归属判定：`_owns_task` 以 (claimed_session, claimed_by) 双比；同 token 不同对话是两个 runtime、互不 owning，旧指纹的在途认领不再 owning。
+
 ## 会话 TTL 与在握任务（task-e033-ttl-docs；task-session-zombie-ttl-single-source 起 doctor 不再有独立时钟）
 
 - **ledger 会话 TTL（24h）**：`last_seen` 超过 TTL（默认 24h = 1440min，`ORCHD_SESSION_TTL_MIN` 可覆盖）→ 惰性过期为 E033（reason=session_expired），判定即生效、不删文件；`last_seen` 仅写命令续命，只读命令不碰。
@@ -100,3 +113,19 @@ agent 会话用**会话级指纹**作为身份 id：12 位 hex（SHA-256 短哈�
 - **一键取号**：`python .orchd/__main__.py session start` 返回 token，执行其 `inject_action`（PowerShell：`$env:ORCHD_SESSION_ID="<token>"`；bash：`export ORCHD_SESSION_ID="<token>"`）即完成注入；`session current` 复用 token，无需重复 start。
 - **读路径顺手卫生**：`status` / `watchdog` 会清理**账本判死**（`last_seen` 超 TTL 或 `active=false`）的 session 文件与 orphan session lock——久置未操作后会话消失属正常，直接重 `session start` 即可（勿当事故）。活跃会话（TTL 内或持 live flock）的身份文件不会被顺手清掉。
 - **自审恒阻断与审查 lineage 硬门**（2026-11-02 review-subagent-hard-block P0 收口；口径真源 rules/review.md「审查者身份约定」）：claim review 时实现指纹 == 当前指纹即 `E016 self_review_blocked` 拒绝（submit 侧复判一次），request 候选与 review_priority 恒排除自审任务；**无任何降级档**——config 级与任务级开关已从引擎删除。审查者会话须 `kind=reviewer` 且 `parent_session_id` = 该任务最后一次 DONE 的会话 id（该会话由引擎在 `done` 成功时 mint 并随 `review_handoff` 交接，宿主把 `prompt` 原样交给 subagent 即可；DONE 事件 `agent_id=claimed_by`、`session_id`=执行 done 的调用方会话，故 expected parent 即执行 done 的实现会话），缺失/伪造同样 E016（`details.reason` ∈ `lineage_missing` / `kind_not_reviewer` / `lineage_mismatch`；claim 与 submit 双检）；旧账本 DONE 缺 session_id 时 fail-closed，仅无引擎身份的 SDK 直连不判定（CLI 写命令在更早 E033 拦截）。**三条禁止**（自铸 session token 自用 / 手设 `ORCHD_SESSION_ID` / 复用他人 token）与「无 subagent 能力即 `retract` 后停止并上报」不变；审查 comments 首句写明 subagent 来源（`实现会话 <指纹> spawn 的独立 subagent，审查指纹 <指纹>`）。引擎语义 / 门禁行为 / 错误码语义 / 状态机类任务一律由当前会话 spawn 的独立 subagent 审查，无例外。
+<!-- BEGIN GENERATED: claim-lease -->
+| 阈值 | 注册表默认 | 环境变量 | 判据 |
+|------|------|------|------|
+| 心跳 TTL | 1800s | `ORCHD_LEASE_TTL_SECS` | 心跳年龄 ≥ TTL ⇒ `stale`（`heartbeat_expired`） |
+| 实现兜底 | 600s | `ORCHD_CLAIM_STALE_SECS` | runtime 不可读 ⇒ 认领年龄兜底（`claim_age`） |
+| 审查兜底 | 300s | `ORCHD_REVIEW_STALE_SECS` | runtime 不可读 ⇒ 审查认领年龄兜底（`review_age`） |
+
+- 租约状态：`active` / `stale` / `released`；种类：`implement` / `review`。
+- 上表恒为注册表默认，本块 env 无关：环境变量只经 `policy.limits.get` 作用于消费点（判活/释放时读取生效值），宿主与引擎仓因此拿到同一份文本。
+- 心跳写入路径：**任一成功写事件**（`_touch_session_last_seen`）把 `heartbeat_at` 与 `last_seen` 同步推进；显式 `session heartbeat` 同字段续租。
+- 审查侧另写 `review_heartbeat_at`（只由 `review --heartbeat` 写入），实现写事件不得替审查租约续命。
+- `last_seen` 不参与判活：它还被只读命令（`status` / `session current`）刷新；租约取认领时刻与显式心跳字段（`heartbeat_at` / `review_heartbeat_at`）的最大值。
+- TTL 环境变量非法（不可解析 / 非正 / 空）静默回退注册表默认 1800s（与 `policy._env_value` 同口径），policy 叶域不留痕。
+- `releasable`：active 会话下仅 `heartbeat_expired` 可释放；runtime 不可读时按兜底年龄判可释放。
+- 证据：`tests/test_claim_lease.py`、`tests/test_lease_heartbeat_auto.py`、`tests/test_policy_limits.py`、`tests/contract/test_generated_docs.py::test_freshness_host_rule_blocks_are_env_independent`。
+<!-- END GENERATED: claim-lease -->

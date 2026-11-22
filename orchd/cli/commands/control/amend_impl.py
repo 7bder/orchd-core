@@ -12,6 +12,59 @@ from .amend_patch_fields import _amend_patch_fields
 from .amend_persist_commit import _amend_persist_commit
 from .amend_register_gate import _amend_register_gate
 
+#: 提交未执行但**不算失败**的降级理由：no_changes 无条件成功；not_on_main 是
+#: 分支守卫的既有降级；not_a_git_repo / git_unavailable 是「本机不具备提交通道」
+#: （如临时目录跑单测、PATH 缺 git），回滚只会抹掉合法写入，语义更差。
+_COMMIT_DEGRADE_REASONS = (
+    "no_changes", "not_on_main", "not_a_git_repo", "git_unavailable",
+    "no_paths",
+)
+
+
+def _amend_persist_transactional(
+    persist, result: dict[str, Any], *, master_path: Path, **kwargs: Any,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """D9 变更即事务：master 落盘 + 自动提交，提交失败则回滚到调用前字节。
+
+    ``amend``（含设计元数据写）在语义上是「一次事务」：只改不提交会让 main 常驻
+    ``M .orchd/_master.json``，随后所有 ``claim`` 撞 E017。本包装层在提交失败
+    （``performed=False`` 且理由不在 :data:`_COMMIT_DEGRADE_REASONS`）时把 master
+    恢复成调用前字节，并在响应里留 ``commit_rollback``（不静默）。
+
+    Args:
+        persist: 实际落盘段（``_amend_persist_commit`` 或其等价实现）。
+        result: 落盘段首参（amend 变更摘要，落盘段会就地补 ``commit`` 等键）。
+        master_path: canonical master 路径。
+        **kwargs: 透传给 ``persist`` 的关键字参数。
+
+    Returns:
+        ``(result, proposal_consumed)``；回滚时额外带 ``commit_rollback``。
+    """
+    original: bytes | None = None
+    try:
+        original = master_path.read_bytes()
+    except OSError:
+        original = None
+    result, proposal_consumed = persist(result, master_path=master_path, **kwargs)
+    commit = result.get("commit") if isinstance(result, dict) else None
+    if isinstance(commit, dict) and commit.get("performed") is False \
+            and commit.get("reason") not in _COMMIT_DEGRADE_REASONS:
+        restored = False
+        if original is not None:
+            try:
+                master_path.write_bytes(original)
+                restored = True
+            except OSError:
+                restored = False
+        result["commit_rollback"] = {
+            "reason": commit.get("reason"),
+            "restored": restored,
+            "message": ("amend 已改但提交失败：master 已回滚到调用前字节，"
+                        "不保留「已改未提交」半态"),
+            "hint": "确认 git 环境（工作区/索引可写）后重跑；未重跑前改动不存在",
+        }
+    return result, proposal_consumed
+
 
 # ── 终态共享面声明裁剪通道（code review 修复，task-shared-surface-admission）──
 # revive 拒绝旧 fragments/generated 声明时给出的迁移命令必须**可执行**：终态卡走
@@ -20,12 +73,40 @@ from .amend_register_gate import _amend_register_gate
 # 面路径」；任何其它字段变化/新增/非共享面路径仍走原矩阵（E007 行为不变）。
 _PRUNE_EXCLUDED_FLAGS = (
     "files_to_edit", "exempt_files", "remove_exempt_files", "depends_on",
+    "remove_depends_on",
     "verify_command", "verify_command_file", "reviewers", "files_to_read",
     "acceptance_criteria", "brief", "name", "verify_timeout_seconds",
     "additional_sources", "revise_terminal", "register", "allow_shared_write",
     "refresh_surface", "remove_refresh_surface",
 )
 _PRUNE_SURFACE_MODES = frozenset({"fragments", "generated"})
+
+
+def _persist_rework_audit(
+    *, store: Any, patch_task: str | None, decl_changes: Any,
+    agent_id: str, result: dict[str, Any],
+) -> dict[str, Any] | None:
+    """把返工窗口内的声明变更落成 DECLARATION_REWORK 审计事件。
+
+    master 持久化成功后才调用；审计失败不回滚已成功的 amend，但必须在结果
+    中显式告警，避免轨迹静默丢失。
+    """
+    if not patch_task or not decl_changes:
+        return None
+    try:
+        from orchd.onboard.lifecycle.rework import record_declaration_audit
+
+        audit = record_declaration_audit(
+            store, patch_task, decl_changes, agent_id=agent_id)
+        if audit is not None:
+            result["rework_declaration_audit"] = {
+                "event_id": audit.get("event_id"),
+                "count": len(decl_changes),
+            }
+        return audit
+    except Exception as exc:  # noqa: BLE001 - 审计失败须可见
+        result["rework_audit_warning"] = str(exc)
+        return None
 
 
 def _surface_prune_plan(
@@ -196,7 +277,9 @@ def _apply_surface_prune(
             payload += "\n"
     except OSError:
         pass
-    lock = intake_lock_acquire(orchd_dir, agent_id)
+    # D10-2：amend 的声明变更按字段并集追加、重复提交同一批字段即 no-op，
+    # 故属幂等写：撞锁只自动重试一次（非幂等命令仍单次尝试，避免第二份写）。
+    lock = intake_lock_acquire(orchd_dir, agent_id, idempotent=True)
     synced: list[str] = []
     try:
         store.acquire_lock()
@@ -260,11 +343,27 @@ def _apply_surface_prune(
 
 
 
+def _fold_amend_conflict_guards(result, guards) -> None:
+    """把 amend 事中门的留痕折叠进响应既有的条件键 ``degraded_guards``（D4/AC5）。
+
+    形态对齐 ``orchd/split/amend.py`` 的既有语义：该键只在非空时出现，**不新增
+    顶层响应键**。``split/amend`` 内部不感知写集冲突，故由本调用方在 ``amend()``
+    返回后合并——条目生产者仍是事中门 ``amend_patch_fields``，此处只负责落键。
+    """
+    entries = [g for g in (guards or ()) if isinstance(g, dict)]
+    if not isinstance(result, dict) or not entries:
+        return
+    bucket = result.get("degraded_guards")
+    result["degraded_guards"] = (
+        list(bucket) if isinstance(bucket, list) else []
+    ) + entries
+
+
 # ── generated 面受控刷新通道（task-surface-refresh-channel）──────────────
 # 声明域之外的第二通道：--refresh-surface / --remove-refresh-surface 只改任务的
 # surface_refresh 数组（内存 master），不碰 files_to_edit/exempt_files；准入矩阵
 # 在 _amend_register_gate 的 _surface_refresh_gate 里统一复算。
-_REFRESH_STATUSES = frozenset({"pending", "claimed"})
+from orchd.ledger.transitions import surface_refresh_statuses as _surface_refresh_statuses
 
 
 def _amend_surface_refresh(
@@ -275,6 +374,10 @@ def _amend_surface_refresh(
     状态矩阵：pending/claimed 放行；in_review/completed 一律 E007（终态卡不得
     再刷新，避免审查后偷渡生成物）。同面重复声明 = 覆盖（更新 reason）。
     """
+    # task-declare-derive（L2）：声明由 diff 派生——先自动纳入引擎自生成面
+    # （本任务 changelog 片段 / generated 产物），再输出剩余缺口的单一修复命令。
+    # 接入点在本段（编排器必调、且早于 patch 应用），不改编排器结构契约。
+    _amend_declare_derive(args, master=master, project_root=project_root)
     adds = [str(n).strip() for n in
             (getattr(args, "refresh_surface", None) or ()) if str(n).strip()]
     removes = [str(n).strip() for n in
@@ -325,7 +428,7 @@ def _amend_surface_refresh(
     except Exception:
         state = {}
     status = getattr(state.get(task_id), "status", "pending")
-    if status not in _REFRESH_STATUSES:
+    if status not in _surface_refresh_statuses():
         raise OrchdError(
             ErrorCode.E007,
             f"invalid_state: 任务 {task_id} 当前为 {status} 态，"
@@ -360,6 +463,172 @@ def _amend_surface_refresh(
     else:
         target.pop(_surfaces.SURFACE_REFRESH_FIELD, None)
 
+def _patched_declare_kinds(args) -> tuple[set[str], set[str], set[str]]:
+    """本 patch 触及的声明面（D7-3）。
+
+    Returns:
+        ``(kinds, removed_paths, refresh_surfaces)``——``kinds`` 为该 patch 正在
+        增删的声明字段种类（``declare.KIND_*`` 值），``removed_paths`` 为本次撤回
+        的路径集合（归一化后），``refresh_surfaces`` 为本次增删的 generated 面名。
+    """
+    from orchd import declare as _declare
+    from orchd.declare import normalize_path
+
+    kinds: set[str] = set()
+    removed: set[str] = set()
+    if getattr(args, "files_to_edit", None):
+        kinds.add(_declare.KIND_FILES_TO_EDIT)
+    if getattr(args, "remove_files_to_edit", None):
+        kinds.add(_declare.KIND_FILES_TO_EDIT)
+        for path in args.remove_files_to_edit:
+            key = normalize_path(path)
+            if key:
+                removed.add(key)
+    if getattr(args, "exempt_files", None):
+        kinds.add(_declare.KIND_EXEMPT_FILES)
+    if getattr(args, "remove_exempt_files", None):
+        kinds.add(_declare.KIND_EXEMPT_FILES)
+        for path in args.remove_exempt_files:
+            key = normalize_path(path)
+            if key:
+                removed.add(key)
+    surfaces = {
+        str(n).strip()
+        for n in list(getattr(args, "refresh_surface", None) or ())
+        + list(getattr(args, "remove_refresh_surface", None) or ())
+        if str(n).strip()
+    }
+    if surfaces:
+        kinds.add(_declare.KIND_REFRESH_SURFACE)
+    return kinds, removed, surfaces
+
+
+def _derive_report(args, *, plan, adopted, fix_command: str) -> dict[str, Any]:
+    """把派生事实渲染成 amend 可见报表（D7-3：按本次 patch 过滤 + --quiet-derive）。
+
+    ``plan`` 里长期挂着历史 stale/missing（``trunk..task/<id>`` 全量对拍的结果），
+    原样打印会让每次 amend 都像有大量缺口要处理。此处只把**与本次 patch 字段相关**
+    的条目留在 ``plan``，其余降为低噪 ``warnings``（仍然可见、可检索，不静默丢弃）。
+    ``--quiet-derive`` 时整份 plan 不出现在报表（只留 adopted/fix_command），
+    报表仍由调用方打到 stderr（可见面不消失，只是变精简）。
+
+    Args:
+        args: amend 的 argparse 命名空间（读 patch 字段与 ``quiet_derive``）。
+        plan: :class:`orchd.declare.DeclarePlan` 派生事实。
+        adopted: ``declare.apply_engine_generated`` 的纳入结果。
+        fix_command: 单一修复命令（整份 plan 口径，不受过滤影响）。
+
+    Returns:
+        报表 dict：``adopted`` / ``fix_command`` /（非 quiet 时）``plan`` /
+        有历史噪声时的 ``warnings``。
+    """
+    from orchd import declare as _declare
+
+    kinds, removed_paths, refresh_surfaces = _patched_declare_kinds(args)
+    plan_dict = plan.as_dict()
+    related_missing = [
+        gap for gap in plan.missing
+        if gap.kind in kinds
+        or (gap.kind == _declare.KIND_REFRESH_SURFACE and gap.surface in refresh_surfaces)
+    ]
+    noisy_missing = [gap for gap in plan.missing if gap not in related_missing]
+    related_stale = [p for p in plan.stale if p in removed_paths]
+    noisy_stale = [p for p in plan.stale if p not in removed_paths]
+    warnings = {
+        "reason": "derive_historical_noise",
+        "hint": "以下条目来自全量派生、与本次 patch 字段无关（历史 stale/missing），"
+        "不改写声明；需要处置时用 --remove-files-to-edit / --remove-exempt-files 定向撤回",
+        "missing": [gap.as_dict() for gap in noisy_missing],
+        "stale": noisy_stale,
+    }
+    warnings_count = len(noisy_missing) + len(noisy_stale)
+    plan_view = {
+        **plan_dict,
+        "missing": [gap.as_dict() for gap in related_missing],
+        "stale": related_stale,
+        "patch_fields": sorted(kinds),
+    }
+    report: dict[str, Any] = {"adopted": adopted, "fix_command": fix_command}
+    if not getattr(args, "quiet_derive", False):
+        report["plan"] = plan_view
+    if warnings_count:
+        report["warnings"] = warnings
+    return report
+
+
+def _amend_declare_derive(
+    args, *, master, project_root: Path,
+) -> dict[str, Any] | None:
+    """amend 期 L2 派生（AC1/AC3）：声明由真实 diff 派生，引擎自生成面自动纳入。
+
+    派生源 = ``git diff <trunk>..task/<id>``（amend 在主工作树执行，HEAD 是 trunk，
+    任务改动在任务分支上）。只自动纳入**引擎自生成**路径：本任务 changelog 片段 →
+    ``exempt_files``、注册表 generated 面产物 → ``surface_refresh``；并把 fragments
+    面的 ``--allow-shared-write`` 放行与派生理由补进 args（否则同一 amend 会被准入
+    闸门判 `fragments_surface_rejected`）。普通未声明路径**不**自动写，只随响应给出
+    **一条** amend 修复命令，由人确认（真正的越界写不会因派生混入）。
+
+    Returns:
+        派生报告（``plan`` / ``adopted`` / ``fix_command``）；无 --task 或任务不存在
+        时返回 ``None``（不改变既有 amend 语义）。
+    """
+    task_id = getattr(args, "task", None)
+    task_id = str(task_id) if task_id else ""
+    if not task_id or not project_root:
+        return None
+    target = next(
+        (t for t in (master.tasks or [])
+         if isinstance(t, dict) and t.get("id") == task_id),
+        None,
+    )
+    if target is None:
+        return None
+    from orchd import declare as _declare
+    from orchd import surfaces as _surfaces
+    from orchd.line_ctx import resolve_task_branch_for, resolve_trunk_for
+
+    specs = _surfaces.load_surfaces(project_root)
+    plan = _declare.derive_plan(
+        target, project_root, base=resolve_trunk_for(project_root),
+        head=resolve_task_branch_for(project_root, task_id), specs=specs,
+    )
+    entries = _declare.engine_generated_entries(plan, specs)
+    adopted = _declare.apply_engine_generated(target, entries)
+    if adopted["exempt_files"] or adopted["surface_refresh"]:
+        allow = list(getattr(args, "allow_shared_write", None) or [])
+        for path in entries["exempt_files"]:
+            if path not in allow:
+                allow.append(path)
+        if allow:
+            args.allow_shared_write = allow
+        if not str(getattr(args, "reason", None) or "").strip():
+            args.reason = "declare: amend 期由 diff 派生（引擎自生成面自动纳入）"
+        # 纳入了新声明 → 用同一份 diff 事实重算缺口（不重复读 git）。
+        plan = _declare.derive_plan(
+            target, project_root, base=plan.base, head=plan.head,
+            specs=specs, status_map=dict(plan.derived),
+        )
+    report = _derive_report(
+        args, plan=plan, adopted=adopted, fix_command=_declare.fix_command(plan),
+    )
+    # 单一修复命令是**可见面**：不改变 amend 响应结构（编排器拼接契约冻结），
+    # 经 stderr 结构化留痕（与 _log_decl_withdraw 同风格，异常静默跳过）。
+    # --quiet-derive 时 report 本身已不含 plan，故同一打印通道保持精简留痕，
+    # 不做成「quiet = 什么都不打」（否则 flag 的可见面无从兑现）。
+    import json
+    import sys
+
+    try:
+        print(
+            "orchd ▸ [declare-derive] "
+            + json.dumps(report, ensure_ascii=False),
+            file=sys.stderr,
+        )
+    except Exception:
+        pass
+    return report
+
+
 def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
     """增量更新 snapshot，依据状态约束矩阵过滤变更。
 
@@ -372,8 +641,9 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
     from orchd.worktree import resolve_canonical_project_root
 
     (register_path, master, master_path, orchd_dir, store, project_root,
-     read_head, revise_terminal) = _amend_admission(
-        args, orchd_dir, master, store)
+     read_head, revise_terminal, register_provenance,
+     register_scope, register_existing_hits) = _amend_admission(
+         args, orchd_dir, master, store)
     pruned = _amend_surface_prune(
         args=args, master=master, store=store, orchd_dir=orchd_dir,
         master_path=master_path, project_root=project_root, agent_id=agent_id,
@@ -385,13 +655,29 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
     patch_task = _amend_patch_fields(
         args=args, master=master, store=store, project_root=project_root,
         revise_terminal=revise_terminal)
+    from orchd.split.amend_persist import AmendScope
+
+    # 同一 AmendScope 实例同时供注册门禁、surface 门禁与 split.amend 消费；
+    # 补丁路径与注册路径并集（正常不会同时出现，保留显式合并语义）。
+    _scope_ids = set(register_scope.ids) if register_scope is not None else set()
+    if patch_task:
+        _scope_ids.add(str(patch_task))
+    scope = (
+        AmendScope(
+            frozenset(_scope_ids),
+            "patch" if patch_task and register_scope is None else
+            ("register" if patch_task is None else "mixed"),
+        )
+        if _scope_ids else None
+    )
     (changed, dry_run_results, dry_run_skipped,
      register_warnings) = _amend_register_gate(
         orchd_dir=orchd_dir, master=master, store=store,
         project_root=project_root, revise_terminal=revise_terminal,
-        scope_task=patch_task,
+        scope=scope,
         allow_shared_write=getattr(args, "allow_shared_write", None),
-        surface_reason=getattr(args, "reason", None))
+        surface_reason=getattr(args, "reason", None),
+        companion=not bool(getattr(args, "no_companion", False)))
 
     # 校验通过后执行 amend（写入 snapshot + checkpoint；透传终态文本修订通道）。
     # task-concurrent-amend-lost-update：release_lock=False 使准入写锁穿越
@@ -409,7 +695,7 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
             reason=getattr(args, "reason", None),
             expected_head=read_head,
             release_lock=False,
-            scope_task=patch_task,
+            scope_task=scope,
         )
         if isinstance(result, dict):
             held_lock = result.pop("_intake_lock", None)
@@ -422,17 +708,34 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
         # 原子写只解决了「撕裂」，本路此前仍比账本低一档——写完 tmp 不 fsync、rename 不
         # 争用重试。现统一到 _persist_master_durable 的同一硬化序（含顺序与理由）。
         # 文本形态与现状一致（无尾换行），不新增幻影脏。
-        result, proposal_consumed = _amend_persist_commit(
+        result, proposal_consumed = _amend_persist_transactional(
+            _amend_persist_commit,
             result,
+            master_path=master_path,
             proposal_consumed=proposal_consumed,
             master=master,
-            master_path=master_path,
             patch_task=patch_task,
             register_path=register_path,
-            changed=changed,
-            project_root=project_root,
-            register_warnings=register_warnings,
+            changed=changed, from_intent=getattr(args, "_from_intent_applied", False),
+            project_root=project_root, register_warnings=register_warnings,
+            extra_commit_paths=[
+                str(item.get("path") or "") for item in register_warnings or []
+                if item.get("type") == "closeout_manifest" and item.get("path")
+            ],
         )
+        # AC5：返工窗口内的声明变更在 master 持久化成功后落审计事件；
+        # 失败不回滚已成功的 amend，但显式告警而非静默丢轨迹。
+        _decl_changes = getattr(args, "_rework_declaration_changes", None)
+        # D9-3 不留半态：提交失败已回滚 master（改动不存在）时不再落 URL 审计，
+        # 否则账本 replay 与 canonical 分叉。
+        if not result.get("commit_rollback"):
+            _persist_rework_audit(
+                store=store,
+                patch_task=patch_task,
+                decl_changes=_decl_changes,
+                agent_id=agent_id,
+                result=result,
+            )
     finally:
         # 写+提交原子区出口：无论提交成败释放准入写锁（amend 内异常路径已自释，
         # 此处 held_lock 为 None，不重复释放）。
@@ -444,6 +747,11 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
             except Exception:
                 pass
 
+    # write-conflict-concurrency-design D4：amend 事中门的写集重叠留痕在此落键
+    # （既有条件键 degraded_guards，不新增顶层响应键）；与 dry-run 段同处出口侧，
+    # 确保 amend() / persist 已完整返回后才合并，避免被后续重写覆盖。
+    _fold_amend_conflict_guards(
+        result, getattr(args, "_amend_conflict_guards", None))
     if dry_run_results:
         result["verify_dry_run"] = dry_run_results
     if dry_run_skipped:
@@ -454,8 +762,29 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
     # ① --register：恒写 canonical，registered=true（一条龙注册）。
     # ② amend --master 指向非 canonical：仅写该 master 所在 orchd_dir，不落当前
     #    canonical → registered=false + 明确 hint（不再用 amended:true 暗示已注册）。
-    if register_path is not None:
-        result["registered"] = True
+    if register_path is not None or getattr(args, "_from_intent_applied", False):
+        # task-register-from-intent（Phase 2）：--from-intent --apply 与 --register 走同一
+        # 注册语义（恒写 canonical、registered=true；B2 单一写盘路径）。
+        # D9-3：提交失败已回滚 master（canonical 里并没有该任务）时不能对外宣称注册
+        # 成功，否则用户按 registered=true 继续推进会在后续 claim 撞「任务不存在」。
+        _rollback = result.get("commit_rollback") or {}
+        if _rollback.get("restored"):
+            result["registered"] = False
+            result["hint"] = (
+                "注册未生效：提交失败，master 已回滚到调用前字节（任务未注册）。"
+                + (f"草稿已归档到 {proposal_consumed}，请移回原 proposal 路径后重试。"
+                   if proposal_consumed else "请确认 git 环境后重试。"))
+        else:
+            result["registered"] = True
+        # task-register-derive-defaults：注册期派生 provenance 仅进结果体/CLI 输出
+        # （不写 master、不改事件格式，见设计 §3.6-5）。
+        if register_provenance:
+            result["register_provenance"] = register_provenance
+        # AC2：注册详情必须可断言「本次只命中提案新卡」——存量卡命中数恒为 0。
+        result["details"] = {
+            "existing_hits": register_existing_hits,
+            "scope_ids": sorted(scope.ids) if scope is not None else [],
+        }
         # 消费留痕：consumed=False 属「注册已成功、草稿清理失败」，草稿仍在会被
         # 卫生门禁点名（可见而非静默），故不升级为注册失败；响应的 proposal_consumed
         # 字段是该状态的唯一出口。
@@ -474,4 +803,9 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
                 "amend --master 指向非 canonical master：本次仅写该 master 所在 orchd_dir，"
                 "未写入当前 canonical。如需注册，请把任务并入 canonical .orchd/_master.json "
                 "后重跑裸 amend，或用 `amend --register <proposal.json>` 显式注册。")
+    if isinstance(result, dict):
+        result["scope"] = (
+            scope.as_dict() if scope is not None
+            else {"ids": [], "channel": "none"}
+        )
     return result

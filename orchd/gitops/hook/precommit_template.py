@@ -236,9 +236,20 @@ else
     done
 fi
 if [ "$_ORCHD_ENGINE_ONLY" != "yes" ]; then
-    # 2) R1-b 审查期实现者冻结：任务分支上最后 review 事件是 REVIEW_CLAIMED
-    #    （审查进行中，无后续 REVIEW_SUBMITTED / RETRACT）→ 拒绝提交，保护审查基线。
-    if [ -f "$LEDGER" ]; then
+    # 2) R1-b 审查期实现者冻结：criterion = 派生的 review-freeze.json
+    #    （task-control-plane-compensate）。引擎在每次账本 append 后物化该标记
+    #    （claim / review ready / review claimed / review submitted / force-status
+    #    / retract 均会更新），hook 不再 grep 原始账本——只读一次同根标记文件。
+    #    标记缺失（旧安装 / 测试夹具直写 ledger）时保留原始账本回退，零回归。
+    REVIEW_FREEZE="$(dirname "$LEDGER")/review-freeze.json"
+    if [ -f "$REVIEW_FREEZE" ]; then
+        if grep -F "\"$TASK_ID\"" "$REVIEW_FREEZE" >/dev/null 2>&1; then
+            echo "orchd E017: review in progress, commit blocked on $BRANCH"
+            echo "任务正在审查中（review-freeze 派生标记）。请等待 reviewer 提交结论，或先执行 retract 撤回审查再提交。"
+            echo "无绕过通道：git commit --no-verify 被 git 代理拒绝（红线 #1）；请等 reviewer 结论或 orchd retract 后再提交"
+            exit 1
+        fi
+    elif [ -f "$LEDGER" ]; then
         LAST_REVIEW=$(grep -F "\\"task_id\\":\\"$TASK_ID\\"" "$LEDGER" 2>/dev/null | grep -E '"type":"(REVIEW_CLAIMED|REVIEW_SUBMITTED|RETRACT)"' | tail -1)
         case "$LAST_REVIEW" in
             *REVIEW_CLAIMED*)
@@ -287,7 +298,8 @@ ALLOWED_TMP="${{TMPDIR:-/tmp}}/orchd-hook-allowed-$$"
 MERGE_PARENT_TMP="${{TMPDIR:-/tmp}}/orchd-hook-merge-parent-$$"
 MERGE_FLAG_TMP="${{TMPDIR:-/tmp}}/orchd-hook-merge-flag-$$"
 MERGE_LIST_TMP="${{TMPDIR:-/tmp}}/orchd-hook-merge-list-$$"
-trap 'rm -f "$STAGED_TMP" "$ALLOWED_TMP" "$MERGE_PARENT_TMP" "$MERGE_FLAG_TMP" "$MERGE_LIST_TMP"' EXIT
+ENGINE_WRITES_TMP="${{TMPDIR:-/tmp}}/orchd-hook-engine-writes-$$"
+trap 'rm -f "$STAGED_TMP" "$ALLOWED_TMP" "$MERGE_PARENT_TMP" "$MERGE_FLAG_TMP" "$MERGE_LIST_TMP" "$ENGINE_WRITES_TMP"' EXIT
 trap 'exit 130' INT TERM HUP
 if ! git diff --cached --name-only --no-renames -z > "$STAGED_TMP" 2>/dev/null; then
     echo "[orchd E020] staged 列表获取失败（git diff 异常）→ best-effort 放行（未校验范围，禁止静默）" >&2
@@ -395,6 +407,46 @@ if [ "$SCOPE_MODE" = "dynamic" ] && [ "$_SC_SKIP_RESOLVER" != "yes" ]; then
     fi
 fi
 
+# 3b2) 引擎物化提交白名单（AC2）：仅 bound 模式 + 引擎内部物化标记
+#      （merge_run._commit_materialize 注入 ORCHD_SURFACE_MATERIALIZE）时，
+#      允许注册表中 engine_managed_writes 声明的主产物（快照/基线）与增量目录。
+#      任务分支（dynamic）永不进入本段；agent 手工提交无该标记；集合单一
+#      真源 = orchd.surfaces.engine_managed_writes（与 done 提交、越界守卫同源）。
+: > "$ENGINE_WRITES_TMP" 2>/dev/null || true
+if [ "$SCOPE_MODE" = "bound" ] && [ -n "${{ORCHD_SURFACE_MATERIALIZE:-}}" ]; then
+    _EW_PY=""
+    for _CAND in python python3 py; do
+        if command -v "$_CAND" >/dev/null 2>&1; then
+            _EW_PY="$_CAND"
+            break
+        fi
+    done
+    _EW_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
+    if [ -n "$_EW_PY" ] && [ -n "$_EW_ROOT" ]; then
+        "$_EW_PY" - "$_EW_ROOT" > "$ENGINE_WRITES_TMP" 2>/dev/null <<'ORCHD_HOOK_ENGINE_WRITES'
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+for base in (root, root / ".orchd"):
+    if (base / "orchd" / "__init__.py").is_file():
+        sys.path.insert(0, str(base))
+        break
+from orchd.surfaces import engine_managed_writes
+
+for item in engine_managed_writes(root):
+    # 二进制写：避免 Windows 文本模式把 \\n 翻成 \\r\\n，导致 shell 逐行匹配失败。
+    sys.stdout.buffer.write((item + "\\n").encode("utf-8"))
+ORCHD_HOOK_ENGINE_WRITES
+        if [ $? -ne 0 ]; then
+            : > "$ENGINE_WRITES_TMP"
+            echo "[orchd E020] 引擎物化写集解析失败（materialize 提交未获额外放行）" >&2
+        fi
+    else
+        echo "[orchd E020] 引擎物化写集解析跳过：未找到解释器或仓库根" >&2
+    fi
+fi
+
 # 3c) merge 操作状态与父侧带入集（task-engine-defect-fix-unified-u6）：
 #     判定与 commit 层同源——内联 import 引擎实现
 #     （orchd/gitops/commit.py::merge_in_progress / _merge_parent_side_paths），
@@ -498,7 +550,23 @@ for FILE in "$@"; do
         else
 {FILES_CHECK}
 {EXEMPTS_CHECK}
+            # 空声明（如引擎内部临时 hook）也必须有至少一条命令，
+            # 否则 POSIX sh 拒绝空 else 复合列表（syntax error near `fi`）。
+            :
         fi
+    fi
+    # 引擎物化提交白名单（非物化 / 任务分支时 ENGINE_WRITES_TMP 为空）
+    if [ "$IN_SCOPE" != "yes" ] && [ -s "$ENGINE_WRITES_TMP" ]; then
+        while IFS= read -r AP; do
+            if [ -n "$AP" ]; then
+                if [ "$FILE" = "$AP" ]; then IN_SCOPE=yes; break; fi
+                case "$AP" in
+                    */)
+                        case "$FILE" in "$AP"*) IN_SCOPE=yes; break ;; esac
+                        ;;
+                esac
+            fi
+        done < "$ENGINE_WRITES_TMP"
     fi
     if [ "$IN_SCOPE" != "yes" ]; then
         # merge 父侧带入分档（u6）：命中父侧带入集 → MERGE_CARRIED（仅本次 merge
@@ -527,9 +595,14 @@ if [ -n "$OUT_OF_SCOPE" ]; then
     else
 {STATIC_ALLOWED_ECHO}
 {STATIC_EXEMPT_HEADER}{STATIC_EXEMPT_ECHO}
+        # 同上：空静态列表时保持 else 分支语法有效（仅诊断信息缺失）。
+        :
     fi
     echo ""
     echo ""
+    if [ "$SCOPE_MODE" = "dynamic" ]; then
+        echo "[orchd E020] 快照/共享面禁写：请改写为对应面的增量文件（<delta_dir>/<task_id>.json），或走 surface_refresh 声明" >&2
+    fi
 {E020_ESCAPE_BLOCK}
     echo "无绕过通道：git commit --no-verify 被 git 代理拒绝（红线 #1，E020 是唯一守门人）；请按上方合规步骤收口"
     exit 1

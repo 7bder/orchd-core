@@ -21,6 +21,7 @@ from .content import (
     _precommit_hook_content,
     _precommit_hook_params,
     _run_hook_shell,
+    normalize_scope_declarations,
     probe_hook_runtime,
     ref_tx_hook_content,
     resolve_hook_shell,
@@ -252,6 +253,80 @@ def _write_precommit_hook(
             "ref_tx_hook": ref_tx}
 
 
+def ensure_hook_current(
+    project_root: Path,
+    task_id: str,
+    files_to_edit: list[str] | None,
+    exempt_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """claim/done/merge 前置：安装 hook 的模板哈希 vs 当前模板（AC1）。
+
+    读已安装 pre-commit 的 ``orchd-template-hash`` 烘焙行（安装期由
+    :func:`orchd.gitops.hook.content._inject_template_hash` 写入）与当前
+    :func:`orchd.gitops.hook.content.template_fingerprint` 比较：
+
+    - 未安装 / 非 git 仓 → ``{"checked": False, ...}``（不动作）；
+    - 宿主自有 hook（无 orchd 归属标记）→ owner-aware 跳过（不写不删）；
+    - 哈希相同 → ``{"checked": True, "rebaked": False, "reason": "current"}``；
+    - 哈希不同（模板演进 / 旧版烘焙）→ 用当前模板重烘焙（复用 hook_install
+      全流程：运行时双检 / 共享锁 / 原子写 / 自检），返回 ``rebaked: True``。
+
+    永不抛异常：异常收敛为结构化 ``{"checked": False, "reason": "error", ...}``
+    （前置增强项，失败不阻断主流程——仍由 done/merge 的既有门禁兜底）。
+    """
+    try:
+        from orchd.gitops.hook.content import baked_template_hash, template_fingerprint
+
+        if not (project_root / ".git").exists():
+            return {"checked": False, "reason": "not_a_git_repo"}
+        from orchd.gitops.hook.paths import _resolve_hooks_dir_checked
+        from .runtime import _is_orchd_hook
+
+        hooks_dir, fail = _resolve_hooks_dir_checked(project_root, "hook_current")
+        if fail is not None:
+            return {"checked": False, "reason": "hooks_dir_unavailable",
+                    "error": fail.get("reason")}
+        hook_path = hooks_dir / _HOOK_FILENAME
+        if not hook_path.is_file():
+            return {"checked": False, "reason": "not_installed",
+                    "path": str(hook_path)}
+        if not _is_orchd_hook(hook_path):
+            return {"checked": False, "reason": "foreign_hook_present",
+                    "path": str(hook_path)}
+        installed = hook_path.read_text(encoding="utf-8", errors="replace")
+        current = template_fingerprint()
+        baked = baked_template_hash(installed)
+        if baked == current:
+            return {"checked": True, "rebaked": False, "reason": "current",
+                    "template_hash": current, "path": str(hook_path)}
+        if files_to_edit is None:
+            # 无声明上下文（如 merge 前置）：只比较不重烘焙——静态回退列表
+            # 不能凭空重建（空列表会把无分支回退路径的允许面抹掉）。
+            return {"checked": True, "rebaked": False,
+                    "reason": "stale_template_no_context",
+                    "baked_before": baked, "template_hash": current,
+                    "path": str(hook_path),
+                    "hint": "模板已演进：下次 claim/done 前置将带声明上下文重烘焙"}
+        from orchd.gitops.hook.install import hook_install
+
+        result = hook_install(project_root, task_id, files_to_edit,
+                              exempt_files or [])
+        return {
+            "checked": True,
+            "rebaked": bool(result.get("installed")),
+            "reason": "stale_template" if result.get("installed")
+            else result.get("reason", "rebake_failed"),
+            "baked_before": baked,
+            "template_hash": current,
+            "path": str(hook_path),
+            "install": {"installed": result.get("installed")},
+        }
+    except Exception as exc:  # noqa: BLE001 - 前置增强项不阻断主流程
+        return {"checked": False, "reason": "error",
+                "error": f"{type(exc).__name__}: {exc}"}
+
+
+
 def hook_install(
     project_root: Path,
     task_id: str,
@@ -339,9 +414,15 @@ def hook_install(
     if fail is not None:
         return fail
     exempt = exempt_files or []
+    # task-fragment-scope-consistency：安装期静态允许面按注册表归一（bound 模式
+    # 也放行本任务片段，且剔除目录式/他人片段声明）。动态侧由 resolver 同源派生。
+    # 归一内联进渲染调用（不新增语句）——hook_install 受「搬移语句级等价」守卫
+    # 约束，编排器语句数必须恒为 9。
     # 烘焙块 → 模板渲染 → 落盘/自检/强制层；调用顺序与起点逐条一致。
     hook_content = _precommit_hook_content(
-        **_precommit_hook_params(project_root, task_id, files_to_edit, exempt))
+        **_precommit_hook_params(
+            project_root, task_id,
+            *normalize_scope_declarations(project_root, task_id, files_to_edit, exempt)))
     return _write_precommit_hook(hooks_dir, hooks_path, hook_content, project_root)
 
 

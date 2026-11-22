@@ -44,6 +44,7 @@ from orchd.guards import (
     load_guards_config,
 )
 from orchd.repo_role import is_engine_repo
+from orchd.surfaces_delta import DeltaError, face_config, merged_view
 
 __all__ = (
     "DEFAULT_DEPS_REL",
@@ -164,10 +165,41 @@ def _table_as_sets(
     return {owner: set(targets) for owner, targets in table.items()}
 
 
+def _face_config(project_root: Path, policy: DepsPolicy):
+    """宿主 policy → 面配置（增量目录 = 快照同父目录的 ``deps.d/``）。"""
+    return face_config(
+        project_root,
+        "deps",
+        snapshot=policy.deps_rel,
+        root_dir=policy.root,
+        package=policy.package,
+    )
+
+
+def merged_deps_graph(
+    project_root: str | Path, policy: DepsPolicy
+) -> tuple[deps_query.DepsGraph, tuple[str, ...]]:
+    """门禁图 = 快照 ∪ ``deps.d/*``（与 ``deps check`` 同一双读口径）。
+
+    Raises:
+        DeltaError: 坏快照 / 坏增量 / 同键冲突 / 缺快照（结构化）。
+    """
+    view = merged_view(project_root, "deps", _face_config(Path(project_root), policy))
+    if view.missing_snapshot:
+        raise DeltaError(REASON_NO_DEPS, f"依赖真源不存在：{policy.deps_rel}")
+    try:
+        graph = deps_query.decode(view.document)
+    except ValueError as exc:
+        raise DeltaError(
+            REASON_GRAPH_UNAVAILABLE, f"合并视图不可解码：{exc}", path=policy.deps_rel
+        ) from exc
+    return graph, view.task_ids
+
+
 def scan_dependency_direction(
     project_root: Path, policy: DepsPolicy
 ) -> DependencyDirectionScan:
-    """扫描宿主依赖方向（读 deps.json + AST），返回结构化违规。"""
+    """扫描宿主依赖方向（读 快照 ∪ 增量 + AST），返回结构化违规。"""
     deps_path = project_root / policy.deps_rel
     root_dir = project_root / policy.root
     if not deps_path.is_file():
@@ -179,9 +211,13 @@ def scan_dependency_direction(
             f"deps guard 降级（no_root）：扫描根目录不存在：{policy.root}"
         )
     try:
-        graph = deps_query.load(str(deps_path))
-    except (ValueError, OSError) as exc:
-        raise RuntimeError(f"deps guard 降级（bad_deps）：deps.json 非法：{exc}") from exc
+        graph, _ = merged_deps_graph(project_root, policy)
+    except DeltaError as exc:
+        # 归因到实际失败文件：坏增量片段曾被读成「deps.json 坏了」。
+        subject = f"{exc.path}：" if exc.path else ""
+        raise RuntimeError(
+            f"deps guard 降级（bad_deps）：{subject}{exc.message}"
+        ) from exc
 
     edges = deps_query.ast_edges(root=root_dir, package=policy.package)
     actual = {
@@ -219,10 +255,7 @@ def scan_dependency_direction(
             + ", ".join(sorted(f"{o} -> {t}" for o, t in overlap)[:8])
         )
 
-    try:
-        cycle_components = deps_query.cycles(path=str(deps_path))
-    except (ValueError, OSError) as exc:
-        raise RuntimeError(f"deps guard 降级（bad_deps）：deps.json 非法：{exc}") from exc
+    cycle_components = deps_query._sccs(graph.forward_top)
 
     return DependencyDirectionScan(
         undeclared=tuple(coverage["undeclared"]),
@@ -243,7 +276,9 @@ def gate_policy(project_root: str | Path) -> tuple[DepsPolicy, str]:
     entry = next((entry for entry in config.entries if entry.name == "deps"), None)
     if entry is None:
         return DepsPolicy(), MODE_OFF
-    return parse_policy(entry.options), entry.mode
+    # AC2 接线：policy.guard_ceiling 只降不升；缺省 policy 时 effective == entry.mode。
+    effective = config.effective_mode("deps", entry.mode)["effective_mode"]
+    return parse_policy(entry.options), effective
 
 
 @dataclass(frozen=True)
@@ -263,6 +298,42 @@ class DepsGateDecision:
     graph: deps_query.DepsGraph | None = None
     reason: str = ""
     message: str = ""
+    delta_tasks: tuple[str, ...] = ()
+    #: 坏图归因：失败对象相对路径（快照或具体增量片段）与结构化问题列表。
+    error_path: str = ""
+    error_is_delta: bool = False
+    problems: tuple[dict[str, object], ...] = ()
+
+
+def _delta_dir_rel(policy: DepsPolicy) -> str:
+    """增量目录（与 ``surfaces_delta.face_config`` 同口径：快照同级 ``deps.d``）。"""
+    return (Path(policy.deps_rel).parent / "deps.d").as_posix()
+
+
+def _attribution(exc: DeltaError, policy: DepsPolicy,
+                 project_root: Path) -> tuple[str, bool]:
+    """把失败归到**实际读取对象**上，而不是笼统归到 deps.json。
+
+    坏片段曾被渲染成「deps.json 不可用」，让人按快照去改（错误对象）；
+    这里按 ``exc.path`` 是否落在增量目录区分片段 / 快照。
+    """
+    raw = (exc.path or exc.first.path or policy.deps_rel).replace("\\", "/")
+    rel = raw
+    try:
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            rel = candidate.resolve().relative_to(
+                Path(project_root).resolve()).as_posix()
+    except (OSError, ValueError):
+        pass
+    delta_dir = _delta_dir_rel(policy)
+    abs_delta = (Path(project_root) / delta_dir).resolve().as_posix()
+    is_delta = any(
+        item == delta_dir or item.startswith(delta_dir + "/")
+        or item == abs_delta or item.startswith(abs_delta + "/")
+        for item in {raw, rel}
+    )
+    return rel, is_delta
 
 
 def decide_gate(project_root: str | Path) -> DepsGateDecision:
@@ -296,19 +367,33 @@ def decide_gate(project_root: str | Path) -> DepsGateDecision:
             message=f"依赖真源不存在：{policy.deps_rel}（deps 门禁跳过）",
         )
     try:
-        graph = deps_query.load(str(deps_path))
-    except (ValueError, OSError) as exc:
+        graph, delta_tasks = merged_deps_graph(root, policy)
+    except DeltaError as exc:
         status = GATE_HARD if mode == MODE_HARD else GATE_WARN
+        error_path, is_delta = _attribution(exc, policy, root)
+        subject = (
+            f"deps 增量片段不可用（{error_path}）"
+            if is_delta
+            else f"deps.json 不可用（{error_path}）"
+        )
         return DepsGateDecision(
             status=status,
             mode=mode,
             is_engine=engine,
             policy=policy,
             reason=REASON_GRAPH_UNAVAILABLE,
-            message=f"deps.json 不可用（{policy.deps_rel}）：{exc}",
+            message=f"{subject}：{exc.message}",
+            error_path=error_path,
+            error_is_delta=is_delta,
+            problems=tuple(exc.details()),
         )
     return DepsGateDecision(
-        status=GATE_OK, mode=mode, is_engine=engine, policy=policy, graph=graph
+        status=GATE_OK,
+        mode=mode,
+        is_engine=engine,
+        policy=policy,
+        graph=graph,
+        delta_tasks=delta_tasks,
     )
 
 

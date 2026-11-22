@@ -25,6 +25,9 @@ ROADMAP_FILE = "ROADMAP.md"
 
 # 任务池 / 账本 / 检查点
 MASTER_FILE = "_master.json"
+# v3 定义归档件（task-master-archive-intake-commit）：与 _master.json 同族的摄入
+# 产物，归档写入后必须随 intake 提交入库，否则 clone 后终态定义永久丢失。
+MASTER_ARCHIVE_FILE = "_master-archive.json"
 LEDGER_FILE = "_ledger.jsonl"
 LEDGER_ARCHIVE_FILE = "_ledger.archive.jsonl"
 # 账本后端库文件（sqlite 适配器经 ``orchd.storage.sqlite_db_path`` 派生，
@@ -38,6 +41,9 @@ LESSONS_STAGED_FILE = "lessons.staged.jsonl"
 
 # 布局 / 合并确认 / 会话 worktree 绑定
 LAYOUT_FILE = ".layout.json"
+# hook 运行时安装/卸载锁与降级标记（运行时根为 ``.orchd-runtime``）
+HOOK_LOCK_FILE = "hook.lock"
+HOOK_DEGRADED_FILE = "hook_runtime_degraded.json"
 MERGE_ACKS_FILE = "merge-acks.json"
 SESSION_WORKTREES_FILE = "session-worktrees.json"
 

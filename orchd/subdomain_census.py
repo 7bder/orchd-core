@@ -108,6 +108,18 @@ DECLARED_SUBPACKAGES: dict[str, SubdomainDecision] = {
             "orchd/cli/commands/control/roundtrip.py",
             "orchd/cli/commands/control/commands.py",
             "orchd/cli/commands/control/register.py",
+            # task-design-tier-persist：注册期仓库级不变式（closeout 清单覆盖 / 提案
+            # schema / verify 既有红归因）纯规则域，由 declarations 调用。
+            "orchd/cli/commands/control/invariants.py",
+            # P5（task-closure-host-parity）新增的 `package` 命令模块：`package closure`
+            # 是分发层 host-parity 门禁的 CLI 入口（done 前置 `_guard_host_parity_first`
+            # 与 `tests/contract/test_host_parity.py` 同源判据）。此前只漏登记、并非越界
+            # 新增；P8 本卡同批补登，清零 `subdomain_unaccounted` 的存量红。
+            "orchd/cli/commands/package.py",
+            # task-feature-manifest 新增的 `features` 命令模块：`features list / check`
+            # 是特性清单真源（orchd/features/manifest.py）的 CLI 入口，全覆盖门禁
+            # 与 `tests/test_feature_manifest.py` 同源判据；同批登记，不留存量红。
+            "orchd/cli/commands/features.py",
         ),
         reason="命令模块的对外面由通用门（help AST + 名字集对拍）与 CLI 行为测试覆盖",
     ),
@@ -167,6 +179,9 @@ DECLARED_SUBPACKAGES: dict[str, SubdomainDecision] = {
             "orchd/gitops/guard/lifecycle.py",
             "orchd/gitops/guard/restore.py",
             "orchd/gitops/guard/write.py",
+            # task-scope-failure-taxonomy（D2）：过度降级放行与任务脏文件投影两域。
+            "orchd/gitops/guard/override.py",
+            "orchd/gitops/guard/scope.py",
         ),
         reason="写操作红线守卫；行为面由 tests/test_gitops_guard.py 与 gitops 行为测试覆盖",
     ),
@@ -317,16 +332,48 @@ OTHER_PACKAGE_REASONS: dict[str, str] = {
                       " tests/test_milestone_pkg.py 守卫",
     "orchd/onboard": "任务生命周期层根；子域 lifecycle、lifecycle/core 各自决策",
     "orchd/onboard/lifecycle": "生命周期入口/钩子域；子域 core 已按模块决策",
+    "orchd/policy": "策略阈值单一真源（residual-convergence 地基，"
+                    "task-policy-limits-registry）；行为面由 tests/test_policy_limits.py 覆盖",
     "orchd/report": "汇报渲染域；结构由 test_pkg_contract 守卫，行为面见 tests/test_report*.py",
     "orchd/review": "两阶段审查域（W8-4 子包化）；行为面由 tests/test_review*.py 覆盖",
     "orchd/spec": "校验域；行为面由 tests/test_spec_pkg.py 与 spec 测试覆盖",
     "orchd/storage": "存储后端域（file/sqlite）；行为面由 tests/test_storage*.py 覆盖",
     "orchd/worktree": "工作树域根；子域 layout、recycle、lifecycle 各自决策",
     "orchd/worktree/lifecycle": "工作树生命周期编排域；行为面由 tests/test_worktree*.py 覆盖",
+    # P5/P7 批次新增的两个引擎侧包（合并时漏登，P8 同批清零 subdomain 存量红）：
+    "orchd/draft": "任务卡编译器 Phase 0 只读诊断域（task-draft-check-command）；"
+                   "行为面由 tests/test_draft.py 覆盖",
+    "orchd/gate": "L3 裁决层一次求值入口（task-gate-single-pass）；"
+                  "行为面由 tests/contract/test_gate_single_pass.py 覆盖",
+    # task-feature-manifest 新增的引擎侧包：特性清单单一真源（manifest.py 数据 +
+    # check 全覆盖门禁）；行为面由 tests/test_feature_manifest.py 覆盖。
+    "orchd/features": "特性清单真源域（task-feature-manifest，纯数据 + 全覆盖门禁）；"
+                      "行为面由 tests/test_feature_manifest.py 覆盖",
+    # task-design-tier-persist：设计绑定核心域（meta / policy / service / check），
+    # 结构契约由 tests/pkg_contract_data.py + test_pkg_contract 守卫。
+    "orchd/design": "设计文档分级与绑定域（meta/policy/service/check）；"
+                    "行为面由 tests/test_design*.py 覆盖",
+    # task-verify-budget-unify：验证层（selection/coverage/planner）稳定导入面。
+    "orchd/verify": "验证预算与计划域（selection/coverage/planner）；"
+                    "行为面由 tests/test_verify*.py 覆盖",
 }
 
 # 顶层单文件模块（`orchd/*.py`）：每个都要有理由——「第 6 个域」最常见的形态就是根目录新增一个文件。
 TOP_LEVEL_MODULE_REASONS: dict[str, str] = {
+    # task-red-items-view：红项归属只读派生视图（不建第二真源）。
+    "orchd/red_items.py": "红项归属派生（基线/审计/变更落地只读视图）；"
+    "行为面由 tests/test_red_items.py 覆盖",
+    # task-intake-from-intent-switch：注册通道采纳侧车遥测（best-effort，不阻断）。
+    "orchd/register_telemetry.py": "注册通道采纳侧车遥测（只写 runtime jsonl）；"
+    "行为面由 tests/test_register_telemetry.py 覆盖",
+    # task-surface-writer-format：生成面单一写入口（编码/行尾/原子写契约）。
+    "orchd/surface_writer.py": "生成面单一写入口（UTF-8 + LF + 原子写）；"
+    "行为面由 tests/test_surface_writer.py 覆盖",
+    # task-shared-surface-snapshot：共享面增量读写与 merge 点物化。
+    "orchd/surfaces_delta.py": "共享面增量（快照 ∪ 增量）读写；"
+    "行为面由 tests/test_surfaces_delta*.py 覆盖",
+    "orchd/surfaces_delta_materialize.py": "共享面增量 merge 点物化（锁 + CAS + 原子写）；"
+    "行为面由 tests/test_surfaces_delta*.py 覆盖",
     "orchd/__init__.py": "包入口（版本号 + git 分支导出）",
     "orchd/__main__.py": "CLI 入口壳（与 .orchd/__main__.py 同职责）",
     # task-stale-red-guards：前序包新增的两个常量真源单文件（顶层模块登记补齐）。
@@ -344,6 +391,8 @@ TOP_LEVEL_MODULE_REASONS: dict[str, str] = {
     "orchd/migrate.py": "schema 迁移命令；行为面由迁移相关测试覆盖",
     "orchd/nogit.py": "无 git 模式降级；行为面由 tests/test_nogit*.py 覆盖",
     "orchd/parallel_face.py": "共享核心面与子域并行面；由 test_concurrency 覆盖",
+    "orchd/packages.py": "同 source 包谓词（中立低层，serial_busy_siblings 迁入）；"
+    "由 tests/test_packages.py 覆盖",
     "orchd/pool.py": "就绪池/冲突检测（核心面已抽到 parallel_face.py）；由 test_pool 覆盖",
     "orchd/registry.py": "registry 读写；行为面由 registry 相关测试覆盖",
     "orchd/registry_file.py": "registry 文件后端；随 registry 域测试覆盖",
@@ -366,6 +415,13 @@ TOP_LEVEL_MODULE_REASONS: dict[str, str] = {
     "（未登记 SHARED_ENTRY_TESTS，判据只在 pytest / 全量档生效）",
     "orchd/subpackage_guard.py": "拆包子包入口登记守卫；由 test_subpackage_entry_guard 覆盖",
     "orchd/subproc.py": "子进程封装；行为面由各调用方测试覆盖",
+    # L0/L2/L5 三层入口（P1/P5 批次合并时漏登，P8 同批清零 subdomain 存量红）：
+    "orchd/facts.py": "L0 事实层唯一生产入口（task-facts-single-source）；"
+    "由 tests/contract/test_facts_single_source.py 覆盖",
+    "orchd/declare.py": "L2 声明层派生真源（task-declare-derive）；"
+    "由 tests/contract/test_declare_derive.py 覆盖",
+    "orchd/package_closure.py": "L5 分发静态闭包与 host-parity 门禁（task-closure-host-parity）；"
+    "由 tests/contract/test_host_parity.py + test_release_self_contained.py 覆盖",
 }
 
 

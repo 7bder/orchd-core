@@ -72,6 +72,9 @@ class Store(_StoreReadMixin, _StoreChecksMixin, _StoreWriteMixin, _StoreApplyMix
         # 注：orchd 命令均为短进程，写路径（append → update_checkpoint）
         # 在文件锁内完成，校准必发生在 append 之后，故内存计数准确。
         self._line_count: int | None = None
+        # 与后端 ``replace_generation`` 配对：全量替换（compact/sync 重建）会
+        # 绕过 append 的 ``+1`` 维护，代际变化即令缓存失效（防读回旧行数）。
+        self._line_count_gen = 0
         # replay 违规收集列表：显式注解，避免 mypy 从首次空列表赋值推断出空类型。
         self._replay_violations: list[dict[str, Any]] = []
 

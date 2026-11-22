@@ -19,6 +19,7 @@ from orchd.contracts.events import (
     STATUS_DONE,
     STATUS_IN_REVIEW,
     STATUS_PENDING,
+    STATUS_WAIT_TIMEOUT_S,
 )
 from .digest import _ENTRY_CMD
 from .paths import read_for, template_for
@@ -48,6 +49,8 @@ def _summarize(
         STATUS_IN_REVIEW: 0, STATUS_COMPLETED: 0, STATUS_CANCELLED: 0,
     }
     my_claimed: list[str] = []
+    # 本 agent 已 done、等审查结论的任务（host 侧继承 status --wait 的聚焦目标）。
+    my_done: list[str] = []
     first_unclaimed_review: str | None = None
     first_unclaimed_review_phase: str | None = None
     # task-review-independence-enforce：焦点审查任务是否要求独立审查（claim_review
@@ -65,6 +68,8 @@ def _summarize(
         counts[s] = counts.get(s, 0) + 1
         if s == STATUS_CLAIMED and agent_id and ts and ts.claimed_by == agent_id:
             my_claimed.append(tid)
+        if s == STATUS_DONE and agent_id and ts and ts.claimed_by == agent_id:
+            my_done.append(tid)
         if s == STATUS_IN_REVIEW:
             if agent_id and ts and ts.review_claimed_by == agent_id:
                 counts["my_in_review"] = counts.get("my_in_review", 0) + 1
@@ -84,6 +89,7 @@ def _summarize(
     first_rework_tid = rework_cards[0].task.get("id", "") if rework_cards else None
     counts["total"] = len(tasks)
     counts["my_claimed"] = my_claimed
+    counts["my_done"] = my_done
     counts["rework"] = rework
     counts["first_rework_tid"] = first_rework_tid
     counts["first_unclaimed_review"] = first_unclaimed_review
@@ -93,6 +99,12 @@ def _summarize(
     counts["my_review_tid"] = my_review_tid
     counts["my_review_phase"] = my_review_phase
     return counts
+
+
+def _my_done_tid(c: dict[str, Any]) -> str | None:
+    """本 agent 已 done、等待审查结论的聚焦任务；没有则 None。"""
+    done = c.get("my_done") or ()
+    return done[0] if done else None
 
 
 def _classify(
@@ -128,10 +140,19 @@ def _classify(
     if c.get("my_claimed"):
         return {"step": "done", "focus_tid": c["my_claimed"][0]}
     if c.get(STATUS_IN_REVIEW, 0) > 0:
+        # request 包内豁免（idea:request-package-review-exemption §3.2）：同 source 多卡包
+        # 存在「状态层面可领」的下一张时，实现优先于清审查——与 request 侧共用
+        # orchd.packages.claimable_package_card 同一纯谓词，保证两层口径不漂移。
+        # 位置固定在 my_review_tid / my_claimed 之后，持审查/持实现优先顺序不变。
+        from orchd.packages import claimable_package_card
+
+        if claimable_package_card(state, tasks):
+            return {"step": "request_impl", "focus_tid": None}
         if c.get("first_unclaimed_review"):
             return {"step": "claim_review", "focus_tid": c["first_unclaimed_review"]}
-        # 审查已被他人领取：本 agent 无可做之事 → 等待（不再产出 request_review 死路）
-        return {"step": "wait_review", "focus_tid": None}
+        # 审查已被他人领取：本 agent 无可做之事 → 等待（不再产出 request_review 死路）。
+        # 优先聚焦本 agent 自己的 done 任务：status --wait 才有明确的等待对象。
+        return {"step": "wait_review", "focus_tid": _my_done_tid(c)}
     if c.get("rework", 0) > 0 and not c.get("my_claimed"):
         return {"step": "rework_first", "focus_tid": c.get("first_rework_tid")}
     if c[STATUS_PENDING] > 0 and not c.get("my_claimed"):
@@ -139,7 +160,7 @@ def _classify(
         # 任务在实现，本 agent 永远拿不到 request_impl，与 request 的候选结论打架）
         return {"step": "request_impl", "focus_tid": None}
     if c[STATUS_CLAIMED] > 0 or c[STATUS_DONE] > 0:
-        return {"step": "wait_review", "focus_tid": None}
+        return {"step": "wait_review", "focus_tid": _my_done_tid(c)}
     if c[STATUS_CANCELLED] > 0:
         return {"step": "optional_cancel", "focus_tid": None}
     if c[STATUS_COMPLETED] > 0 and c[STATUS_COMPLETED] == c["total"]:
@@ -354,7 +375,10 @@ def _impl_step_guidance(
             "command": f"{_ENTRY_CMD} request",
             "hint": (
                 f"有 {c['rework']} 个返工任务待认领（已被审查打回）：优先处理避免积压，"
-                "认领后请先读 review_comments 中的前次审查意见。"
+                "认领后请先读 review_comments：`[R…]` 开头的是历史轮存根（含完整 "
+                "event_id 与 chars，仅作导航索引），最后一项才是最新一轮原文；需要历史"
+                "证据时用 review --show --task <id> --event <event_id> 回读原文，"
+                "不得仅凭存根结论判定。"
             ),
         }
     if step == "request_impl":
@@ -397,13 +421,28 @@ def _terminal_step_guidance(
     始终返回非 None（含兜底），是 _derive 分发链的最后一环。
     """
     if step == "wait_review":
+        tid = _my_done_tid(c)
+        if tid:
+            wait_cmd = (
+                f"{_ENTRY_CMD} status {tid} --wait "
+                f"--timeout {int(STATUS_WAIT_TIMEOUT_S)}"
+            )
+            hint = (
+                f"任务 {tid} 已提交待审查：用上面的阻塞等待代替轮询（引擎内按账本"
+                f"事件返回；超时 wait.timed_out=true 时再调一次）。"
+            )
+        else:
+            wait_cmd = f"{_ENTRY_CMD} status"
+            hint = (
+                "有任务正在实现或已提交待审查：等待实现者 done 或审查者 review，"
+                f"用 {_ENTRY_CMD} status --text 查看最新进展。"
+            )
         return {
             "step": "wait_review",
             "read": read_for("wait_review"),
             "template": [],
-            "command": f"{_ENTRY_CMD} status",
-            "hint": "有任务正在实现或已提交待审查：等待实现者 done 或审查者 review，"
-                    f"用 {_ENTRY_CMD} status --text 查看最新进展。",
+            "command": wait_cmd,
+            "hint": hint,
         }
     if step == "optional_cancel":
         return {
@@ -444,3 +483,61 @@ def _terminal_step_guidance(
         ),
         "degraded": {"kind": "no_branch_matched", "fallback_step": "check_status"},
     }
+
+
+# --------------------------------------------------------------------------- #
+# 设计绑定 step（design §7.3 / task-design-cli-link）
+# --------------------------------------------------------------------------- #
+_DESIGN_STEP_HINTS: dict[str, str] = {
+    "design_check": (
+        "设计引用需复核：先跑 design check --strict，按 issues 的 label 修文档或补 design link。"
+    ),
+    "design_review": (
+        "设计卡待批准：approve 须由 done 交接的 reviewer 会话执行，作者自批 E050 恒拒绝。"
+    ),
+    "design_stale": (
+        "设计正文哈希与 refs 不一致（stale）：design sync 刷新 cards 视图后重跑 design check。"
+    ),
+}
+
+def design_step_guidance(step: str, task_id: str | None = None) -> dict[str, Any] | None:
+    """设计绑定三类 step 的引导构造（design_check / design_review / design_stale）。
+
+    每个分支返回字面 ``step`` 键：引导层词表的「死词汇」判据是 AST 扫
+    ``"step": "<literal>"`` 位点，动态键会被误判为无构造分支。
+
+    Args:
+        step: step 名；非设计类 step 返回 ``None``（由调用方回退）。
+        task_id: 可选的聚焦任务 id，用于替换命令里的 ``<task-id>`` 占位。
+
+    Returns:
+        ``{step, read, template, command, hint}``；非设计类 step 为 ``None``。
+    """
+    tid = task_id or "<task-id>"
+    if step == "design_check":
+        return {
+            "step": "design_check",
+            "read": read_for("design_check"),
+            "template": template_for("designer", "two_phase"),
+            "command": f"{_ENTRY_CMD} design check --task {tid} --strict",
+            "hint": _DESIGN_STEP_HINTS["design_check"],
+        }
+    if step == "design_review":
+        return {
+            "step": "design_review",
+            "read": read_for("design_review"),
+            "template": template_for("design-reviewer", "two_phase"),
+            "command": f"{_ENTRY_CMD} design approve --task {tid} --evidence <evidence>",
+            "hint": _DESIGN_STEP_HINTS["design_review"],
+        }
+    if step == "design_stale":
+        return {
+            "step": "design_stale",
+            "read": read_for("design_stale"),
+            "template": template_for("designer", "two_phase"),
+            # 本 step 的操作对象是 design_id（design sync --design），不是 task_id：
+            # 早期实现误把 task_id 灌进 --design，命令语义错位。
+            "command": f"{_ENTRY_CMD} design sync --design <design-id>",
+            "hint": _DESIGN_STEP_HINTS["design_stale"],
+        }
+    return None

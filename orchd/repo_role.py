@@ -40,3 +40,16 @@ def is_engine_repo(project_root: Path | None) -> bool:
         return False
     root = Path(project_root)
     return (root / _ENGINE_REGISTRY_MODULE).is_file() and (root / _ENGINE_TESTS_DIR).is_dir()
+
+
+#: 两个运行面（设计 §4.5）：等价矩阵必须各自双跑，不跨面直接对比。
+FACE_ENGINE = "engine"
+FACE_HOST = "host"
+
+
+def runtime_face(project_root: Path | None) -> str:
+    """运行面：引擎仓 = :data:`FACE_ENGINE`，宿主 = :data:`FACE_HOST`。
+
+    两面的门禁差异是合法差异；等价矩阵按此分层后**各自双跑**，差异项进白名单并标条件。
+    """
+    return FACE_ENGINE if is_engine_repo(project_root) else FACE_HOST

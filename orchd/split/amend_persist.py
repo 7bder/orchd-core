@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+from collections.abc import Iterable
+
 from orchd.contracts.task_schema import (
+    DESIGN_ID_FIELD,
     EXEMPT_FILES_FIELD,
     FILES_TO_EDIT_FIELD,
     ID_FIELD,
+    KIND_FIELD,
     MODULE_FIELD,
     NAME_FIELD,
     VERIFY_COMMAND_FIELD,
@@ -28,6 +33,107 @@ import re
 from .common import _SAFE_MODULE_ID_RE, _validate_module_id
 from .validate import _TERMINAL_REVISION_EVENT_REASON
 
+@dataclass(frozen=True)
+class AmendScope:
+    """本次 amend 的唯一作用域对象（注册派生 / 补丁共用）。
+
+    ``ids`` 是本次真实变更任务集合；``channel`` 只用于响应与审计展示。
+    旧接口的 ``scope_task`` 字符串经 :func:`normalize_scope` 归一为本对象，
+    五个消费点（route/persist/register-gate/surface-admission/surface-refresh）
+    必须消费同一实例，避免“注册路径按全量、门禁按单任务”的分裂。
+    """
+
+    ids: frozenset[str]
+    channel: str = "amend"
+
+    def allows(self, task_id: str) -> bool:
+        return str(task_id) in self.ids
+
+    def filter(self, task_ids: Iterable[str]) -> list[str]:
+        return [str(tid) for tid in task_ids if self.allows(tid)]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ids": sorted(self.ids), "channel": self.channel}
+
+
+def normalize_scope(
+    scope: str | AmendScope | Iterable[str] | None,
+) -> AmendScope | None:
+    """把旧 ``scope_task`` 字符串/集合归一为 :class:`AmendScope`（None 保留全量）。"""
+    if scope is None:
+        return None
+    if isinstance(scope, AmendScope):
+        return scope
+    if isinstance(scope, str):
+        return AmendScope(frozenset({scope}), "patch")
+    return AmendScope(frozenset(str(item) for item in scope), "register")
+
+
+def scope_allows(scope: str | AmendScope | Iterable[str] | None, task_id: str) -> bool:
+    normalized = normalize_scope(scope)
+    return normalized is None or normalized.allows(task_id)
+
+
+def declaration_gate_scope(
+    new_tasks: list[str],
+    updated_tasks: list[str],
+    scope_task: str | AmendScope | Iterable[str] | None = None,
+) -> set[str]:
+    """声明形态门禁（E003）的扫描集合单一真源。
+
+    ``scope_task`` 非空（``--task`` 补丁 / design 字段写入）时，本次真实变更集
+    恒为该任务——与 ``control/amend_register_gate.py`` 的 ``changed`` 收敛口径
+    同源。快照失同步时 ``existing_tasks`` 近乎为空，master 中大量存量卡会被
+    误判成 ``new_tasks``；若不收敛，grandfather 豁免对「伪新卡」失效，任何补登
+    都会被存量目录式声明锁死（task-review-handoff-identity-pin 实测：121 张
+    存量卡 / 157 处声明 → amend 全线不可用，而 validate 仍 valid=true）。
+
+    ``scope_task=None``（裸 amend / --register）保持全量语义，零回归。
+    """
+    scope = normalize_scope(scope_task)
+    if scope is not None:
+        return set(scope.ids)
+    return set(new_tasks) | set(updated_tasks)
+
+
+def dir_glob_declaration_errors(
+    tasks: list[dict[str, Any]], changed_ids: set[str],
+) -> list[dict[str, Any]]:
+    """E003 目录式/通配符声明的唯一检出实现（供 permit 与契约负控复用）。"""
+    errors: list[dict[str, Any]] = []
+    for task in tasks:
+        tid = task.get(ID_FIELD, "")
+        if tid not in changed_ids:
+            continue
+        for h in detect_dir_or_glob_declarations(task):
+            errors.append({
+                "task_id": tid,
+                "field": h["field"],
+                "path": h["path"],
+                KIND_FIELD: h[KIND_FIELD],
+                "message": (
+                    f"{h['field']} 声明的路径 '{h['path']}' 为"
+                    f"{'目录式' if h[KIND_FIELD] == 'directory' else '通配符'}声明，"
+                    "注册被拒绝（intake.md step 4 禁目录式/通配符声明，"
+                    "须展开为具体文件路径）"
+                ),
+            })
+    return errors
+
+
+def validate_dir_glob_declarations(
+    tasks: list[dict[str, Any]], changed_ids: set[str],
+) -> None:
+    """变更集内存在目录式/通配符声明时抛 E003（唯一原子）。"""
+    errors = dir_glob_declaration_errors(tasks, changed_ids)
+    if errors:
+        raise OrchdError(
+            ErrorCode.E003,
+            "schema_validation_failed: 声明形态校验失败（目录式/通配符声明被拒）",
+            errors,
+        )
+
+
 def _amend_persist(
     *,
     orchd_dir: Path,
@@ -43,6 +149,7 @@ def _amend_persist(
     terminal_text_revisions: list[dict[str, Any]],
     conflict_warnings: list[dict[str, Any]],
     pruned_modules: list[str],
+    scope_task: str | AmendScope | Iterable[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """amend 落盘段：质量校验与声明门禁 + 告警 + 快照重写 + 审计（原 L963-1208）。
 
@@ -100,36 +207,25 @@ def _amend_persist(
         quality_warnings, master.tasks, _terminal_ids
     )
 
+    # 设计绑定注册硬门（design §8.1 / §13）：L2/L3 缺 design_refs、L1 缺 note、
+    # refs 指向不存在卡 → E044/E059；本批设计卡的 card map/伞包 → E052/E055。
+    # 只对本次新增/修订卡生效（存量迁移不锁死），hard 抛 A 通道，warn 并入告警。
+    quality_warnings.extend(_design_register_gate_blocking(
+        project_root=project_root,
+        tasks=tasks,
+        new_tasks=new_tasks,
+        updated_tasks=updated_tasks,
+    ))
+
     # task-decl-dir-notation-guard（AC3）：声明形态门禁——对本次新增或声明
     # 变更的任务检出目录式/通配符声明 → E003 拒绝注册。存量未变更任务不触发
     # （grandfather 豁免，返工时即被拦自愈）。detect_dir_or_glob_declarations
     # 是唯一检出原语（spec.py），与消费点前缀匹配复用，禁双写。
-    _changed_ids = set(new_tasks) | set(updated_tasks)
-    _dir_glob_errors: list[dict[str, Any]] = []
-    for task in tasks:
-        tid = task.get(ID_FIELD, "")
-        if tid not in _changed_ids:
-            continue
-        hits = detect_dir_or_glob_declarations(task)
-        for h in hits:
-            _dir_glob_errors.append({
-                "task_id": tid,
-                "field": h["field"],
-                "path": h["path"],
-                "kind": h["kind"],
-                "message": (
-                    f"{h['field']} 声明的路径 '{h['path']}' 为"
-                    f"{'目录式' if h['kind'] == 'directory' else '通配符'}声明，"
-                    "注册被拒绝（intake.md step 4 禁目录式/通配符声明，"
-                    "须展开为具体文件路径）"
-                ),
-            })
-    if _dir_glob_errors:
-        raise OrchdError(
-            ErrorCode.E003,
-            "schema_validation_failed: 声明形态校验失败（目录式/通配符声明被拒）",
-            _dir_glob_errors,
-        )
+    # task-review-handoff-identity-pin：收敛到本次真实变更集，避免快照失同步把
+    # 存量卡误判为「新任务」后误伤其历史目录式声明。判据见
+    # :func:`declaration_gate_scope`，与注册门禁的 changed 收敛同源。
+    _changed_ids = declaration_gate_scope(new_tasks, updated_tasks, scope_task)
+    validate_dir_glob_declarations(tasks, _changed_ids)
 
     # Bug #20a（2026-08-27）：files_to_edit / exempt_files 路径存在性校验。
     # 摄入时检测声明了但不存在的路径，写入 conflict_warnings 供人工核对。
@@ -305,3 +401,72 @@ def _is_new_test_file_path(fp: str) -> bool:
     """
     normalized = fp.replace("\\", "/")
     return normalized.startswith("tests/test_") and normalized.endswith(".py")
+
+
+def _design_register_gate_blocking(
+    *,
+    project_root: Path,
+    tasks: list[dict[str, Any]],
+    new_tasks: list[str],
+    updated_tasks: list[str],
+) -> list[dict[str, Any]]:
+    """注册期设计绑定硬门（§8.1）：返回 warn 档告警，hard 档直接抛 A 通道。
+
+    只校验本次新增/修订卡：全仓 validate 仍走 ``spec.quality`` 的告警视图，
+    避免迁移期存量卡把整个 amend 判红。
+    """
+    from orchd.design import check as design_check
+    from orchd.design import meta as design_meta
+    from orchd.design.policy import PolicyError, load_policy
+
+    scope = {str(tid) for tid in (new_tasks or [])} | {
+        str(tid) for tid in (updated_tasks or [])}
+    if not scope:
+        return []
+    orchd_dir = project_root / ".orchd"
+    if not orchd_dir.is_dir():
+        orchd_dir = project_root
+    try:
+        policy = load_policy(orchd_dir)
+    except PolicyError:
+        # 策略非法属通道 B（E056），由 spec.quality 的 ValidationError 呈现。
+        return []
+    level = design_check.gate_level(policy, "register")
+    if level == "off":
+        return []
+    issues = design_check.gate_register(tasks, policy, scope_ids=scope)
+
+    documents: dict[str, str] | None = None
+    for task in tasks:
+        if task.get(KIND_FIELD) != "design" or str(task.get(ID_FIELD)) not in scope:
+            continue
+        if documents is None:
+            documents = design_check.design_documents(project_root, tasks, policy)
+        design_id = str(
+            task.get(DESIGN_ID_FIELD)
+            or str(task.get(ID_FIELD) or "")[5:]
+        )
+        text = documents.get(design_id)
+        if not text:
+            continue
+        try:
+            meta = design_meta.parse_meta(text)
+            card_map = design_meta.parse_card_map(text)
+        except design_meta.DesignFormatError:
+            continue  # E057 由 spec.quality 呈现
+        if card_map is not None:
+            issues.extend(design_check.check_card_map(
+                card_map, design_id=design_id,
+                version=str(meta.get("version") or "")))
+
+    if not issues:
+        return []
+    if level == "warn":
+        return [{
+            "code": issue.label,
+            "path": f"$.tasks.design_gate:{issue.path}",
+            "message": (f"design_gate_warning({issue.label}, enforce=warn): "
+                        f"{issue.message}"),
+        } for issue in issues]
+    design_check.raise_gate_issues(issues)
+    return []
