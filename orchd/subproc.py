@@ -38,7 +38,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any
+
+from orchd.constants import ORCHD_STRICT_ENV_ENV
 
 # Git Bash 常见安装路径（优先于 PATH 中的 bash——后者可能命中 WSL bash，
 # 路径语义不同且依赖 WSL 环境，实测 bash -n 报 rc=127）
@@ -79,6 +82,116 @@ def find_bash() -> str | None:
     if p and _is_git_for_windows_bash(p):
         return p
     return None
+
+
+# ── hook 解释器统一解析（engine-red-noise-closeout C1，设计 D1/D2）─────────
+# 三处（subproc / doctor / conftest）此前各自判断 shell 能力，缺环境时 hook 用例
+# 成片抛 FileNotFoundError 淹没真实红。收敛到 :func:`resolve_hook_shell` 单一入口：
+# 解析顺序 ORCHD_HOOK_SHELL → PATH sh → Git for Windows 已知 sh 路径，返回
+# ``(path, source)`` 供诊断。只做路径解析 + 静态可执行性判定，**不启动子进程**——
+# 冒烟（sh -c 'exit 0'）仍由 hook 安装域的 probe_hook_runtime 负责，职责不重叠。
+
+#: hook 解释器环境变量名（与 gitops.hook.content.ORCHD_HOOK_SHELL_ENV 同值）。
+ORCHD_HOOK_SHELL_ENV = "ORCHD_HOOK_SHELL"
+
+#: 解析来源标签：env（显式覆盖）/ path（PATH sh）/ git（Git for Windows 已知路径）
+#: / missing（全部落空）/ broken（解析到但不可执行，静态判定）。
+HOOK_SOURCE_ENV = "env"
+HOOK_SOURCE_PATH = "path"
+HOOK_SOURCE_GIT = "git"
+HOOK_SOURCE_MISSING = "missing"
+HOOK_SOURCE_BROKEN = "broken"
+
+# Git for Windows 的 sh.exe 已知安装位置（含 x86 变体，设计 §5）。
+# 相对路径基于常见环境变量，避免把盘符/安装目录硬编码进判定逻辑。
+_GIT_SH_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("ProgramFiles", "Git/bin/sh.exe"),
+    ("ProgramFiles", "Git/usr/bin/sh.exe"),
+    ("ProgramW6432", "Git/bin/sh.exe"),
+    ("ProgramW6432", "Git/usr/bin/sh.exe"),
+    ("ProgramFiles(x86)", "Git/bin/sh.exe"),
+    ("ProgramFiles(x86)", "Git/usr/bin/sh.exe"),
+    ("LOCALAPPDATA", "Programs/Git/bin/sh.exe"),
+    ("LOCALAPPDATA", "Programs/Git/usr/bin/sh.exe"),
+)
+
+
+def _executable_or_none(path: str) -> str | None:
+    """静态判定路径存在且可执行（不启动子进程）；否则返回 None。"""
+    try:
+        return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def resolve_hook_shell() -> tuple[str | None, str]:
+    """统一解析 hook 解释器，返回 ``(path, source)``（设计 D2 唯一入口）。
+
+    解析顺序：
+
+    1. ``ORCHD_HOOK_SHELL`` 显式覆盖 → ``(path, "env")``；路径不可执行时
+       ``(path, "broken")``（保留作者意图，交上层显式报告）；
+    2. PATH 中的 ``sh`` → ``(path, "path")``；
+    3. Windows 上 Git for Windows 已知 ``sh.exe`` 路径（含 x86 变体）→
+       ``(path, "git")``；
+    4. 全部落空 → ``(None, "missing")``（fail-closed，不猜）。
+
+    本函数只做路径解析 + 静态可执行性判定，**不启动任何子进程**：缺环境时
+    conftest 据此单点 skip/fail，而不是让数百个 hook 用例各自抛 FileNotFoundError。
+    """
+    override = (os.environ.get(ORCHD_HOOK_SHELL_ENV) or "").strip()
+    if override:
+        return (override, HOOK_SOURCE_ENV if _executable_or_none(override) else HOOK_SOURCE_BROKEN)
+    found = shutil.which("sh")
+    if found:
+        return (found, HOOK_SOURCE_PATH)
+    if sys.platform == "win32":
+        for env_name, rel in _GIT_SH_CANDIDATES:
+            base = (os.environ.get(env_name) or "").strip()
+            if not base:
+                continue
+            candidate = str(Path(base) / rel)
+            if _executable_or_none(candidate):
+                return (candidate, HOOK_SOURCE_GIT)
+    return (None, HOOK_SOURCE_MISSING)
+
+
+def hook_shell_preflight(strict: bool | None = None) -> dict[str, str]:
+    """会话级 hook 环境预检决策（设计 D1），供 conftest fixture 消费。
+
+    ``strict=None`` 时读取 ``ORCHD_STRICT_ENV=1`` 环境变量；否则用显式入参
+    （测试可注入做正负控制）。返回 ``{"status", "reason", "shell", "source"}``：
+
+    - 环境可用 → ``status="ok"``；
+    - 缺 sh（missing / broken）且非严格 → ``status="skip"``，reason 为**一条**
+      可操作说明（skip hook 用例写明原因）；
+    - 缺 sh 且严格（``ORCHD_STRICT_ENV=1``）→ ``status="fail"``，由调用方
+      ``pytest.fail`` 触发**单点失败**，不启动子进程、不产生成片 FileNotFoundError。
+    """
+    shell, source = resolve_hook_shell()
+    if source in (HOOK_SOURCE_MISSING, HOOK_SOURCE_BROKEN):
+        if strict is None:
+            strict = os.environ.get(ORCHD_STRICT_ENV_ENV) == "1"
+        if source == HOOK_SOURCE_BROKEN:
+            detail = (
+                f"ORCHD_HOOK_SHELL 指向不可执行路径（{shell}）"
+            )
+        else:
+            detail = (
+                "PATH 无 sh 且未设置 ORCHD_HOOK_SHELL，Git for Windows 已知路径亦未命中"
+            )
+        reason = (
+            "hook 解释器不可用（source=" + source + "）：" + detail + "。"
+            "修复：安装 Git for Windows 并确保 sh 在 PATH，或设置 "
+            "ORCHD_HOOK_SHELL=<可用 sh 路径>；需要 CI 严格失败时设 ORCHD_STRICT_ENV=1。"
+        )
+        return {
+            "status": "fail" if strict else "skip",
+            "reason": reason,
+            "shell": shell or "",
+            "source": source,
+        }
+    return {"status": "ok", "reason": "", "shell": shell or "", "source": source}
 
 
 # ── 原生快速通道：白名单 token 翻译 + POSIX-only 判定 ──────────────────

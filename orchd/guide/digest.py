@@ -36,19 +36,20 @@ NEXT_ACTION_REVIEW_FIRST: str = "review_first"  # request 有可领审查：优�
 NEXT_ACTION_REVIEW_TAKEOVER: str = "review_takeover"  # 僵尸审查认领：可接管
 NEXT_ACTION_AWAIT_REVIEW: str = "await_review"  # done 收尾 lessons 待审核
 # 本会话已领审查未提交（review_claimed_by == 自己）：先提交手上的结论，不谈领新任务。
-# task-guidance-review-priority-fix 补登记：此前 submit_review 只有 step 词表条目而无
-# 对应 next_action 取值 → request 在「已持有审查认领」时只能产 review_first，把会话引向
-# 他任务的审查（必被 claim 的 E011 review busy 拒绝），手上的认领就此悬空未提交。
+# task-guidance-review-priority-fix 补登记：此前 submit_review 无 next_action 取值 →
+# 持有审查认领时只能产 review_first，手上认领悬空（claim 侧会 E011 review busy）。
 NEXT_ACTION_SUBMIT_REVIEW: str = "submit_review"
-# 本会话已持有实现认领（claimed）且池中存在他人在审：先 done 收尾，不再产 review_first。
-# task-feedback-request-review-priority-align：request 原实现先查全局 in_review，与
-# _classify 的 my_claimed 优先顺序打架，agent 按 review_first 去 claim 会被 E011 拒。
+# 本会话已持有实现认领且池中存在他人在审：先 done 收尾（task-feedback-request-review-
+# priority-align：request 先查全局 in_review，与 _classify my_claimed 优先序冲突 → E011）。
 NEXT_ACTION_DONE: str = "done"
 # design §7.3：设计绑定四类 next_action → step 的单一映射（task-design-cli-link）。
 NEXT_ACTION_DESIGN_LINK: str = "design_link"
 NEXT_ACTION_DESIGN_APPROVE: str = "design_approve"
 NEXT_ACTION_DESIGN_SYNC: str = "design_sync"
 NEXT_ACTION_DESIGN_SCAFFOLD: str = "design_scaffold"
+NEXT_ACTION_BASELINE_INIT: str = "orchd guards baseline init --kind {kind}"  # 基线类命令出口
+NEXT_ACTION_BASELINE_UPDATE: str = "orchd guards baseline update --kind {kind} --reason <text>"
+NEXT_ACTION_BASELINE_RATCHET_CONFLICT: str = "先修正棘轮方向；确需放宽请走既有 waiver 审计"
 
 NEXT_ACTION_TO_STEP: dict[str, str] = {
     NEXT_ACTION_EXIT: "stop_wait",
@@ -73,9 +74,8 @@ def step_for_next_action(next_action: str | None) -> str:
     未登记取值返回 ``check_status`` 是**降级**语义：映射覆盖率由测试锁定
     （新增 next_action 取值而未登记 → 测试失败），不在运行期静默猜测。
     """
-    if not next_action:
-        return "check_status"
-    return NEXT_ACTION_TO_STEP.get(next_action, "check_status")
+    return NEXT_ACTION_TO_STEP.get(next_action or "", "check_status")
+
 
 
 def _quote_value(value: str) -> str:

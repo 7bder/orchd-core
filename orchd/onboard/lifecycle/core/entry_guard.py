@@ -45,55 +45,40 @@ def _guard_shared_entry_coverage(
 ) -> None:
     """共享入口改动的 verify 覆盖门禁（E039，task-shared-entry-verify-gate）。
 
-    三条判定规则，同一错误码（救济路径一致），由 details.rule 区分：
+    四条规则同码不同 rule（``details.rule`` 区分）：
 
-    - ``registry``：任务分支**实际改动** ∩ 登记表（:mod:`orchd.shared_entries` 的
-      ``SHARED_ENTRY_TESTS``）非空时，登记表为该入口指定的既有测试文件必须全部出现在
-      ``verify_command`` 的 pytest 目标里；
-    - ``global_shared_file``（形态 A，task-global-shared-file-verify-rule）：改动
-      ``GLOBAL_SHARED_FILES`` 里的**全局共享文件**（如 ``tests/conftest.py``，影响面无法
-      枚举）时，pytest 目标中至少要有**一个基线既有**（本任务动手前已存在于基线分支，基线
-      由 :func:`_resolve_baseline_ref` 解析）的测试文件——全量 pytest 禁入 verify_command，
-      形态 A 是预算约束下可实现的弱约束替代。
+    - ``registry``：任务实际改动 ∩ ``SHARED_ENTRY_TESTS`` 非空时，该入口登记的既有
+      测试文件必须全部出现在 ``verify_command`` 的 pytest 目标里；
+    - ``global_shared_file``（task-global-shared-file-verify-rule）：改动
+      ``GLOBAL_SHARED_FILES``（如 ``tests/conftest.py``）时，目标至少含一个**基线既有**
+      测试文件（基线由 :func:`_resolve_baseline_ref` 解析）——全量 pytest 禁入，形态 A
+      是预算约束下的弱约束替代；
+    - ``subpackage_entry``（task-decl-subpackage-test-anchor）：拆包子包入口既无 E039 键、
+      不在 ``CLI_COMMAND_MODULE_EXEMPT`` / ``SUBPACKAGE_ENTRY_EXEMPT``、子树无锚点、又非
+      纯重导出时阻断；只针对本任务实际触及的入口，无关缺口记 ``degraded_guards`` 留痕；
+    - ``drift_closure``：见 :func:`_record_drift_closure`（判定面在 ``orchd.drift_closure``）。
 
-    - ``subpackage_entry``（task-decl-subpackage-test-anchor）：拆包子包入口（非顶层
-      ``orchd/**/__init__.py``）既无 E039 键（含尾斜杠包级通配）、不在``CLI_COMMAND_MODULE_EXEMPT``
-      / ``SUBPACKAGE_ENTRY_EXEMPT``、子树无锚点、又非纯重导出时阻断——把 W6-C8 的「拆包后
-      原单键失明」从人工补录变成机判。该规则与 ``verify_command`` **无关**（入口决策
-      问题，不是覆盖问题），故判定在「空 verify early return」之前；只阻断本任务实际触及的
-      入口，无关缺口记 ``degraded_guards`` 留痕不阻断（防误伤其它任务）。
+    「实际改动」= 分支已提交 diff ∪ 工作树未提交改动（task-shared-entry-gate-coverage-
+    hardening）：只看已提交 diff 会让「共享入口留在工作树未提交」整段逃出视野。
 
-    「实际改动」= **分支已提交 diff ∪ 工作树未提交改动**（task-shared-entry-gate-coverage-
-    hardening）。只看已提交 diff 有实测漏检：引擎直到本链路靠后阶段
-    （:func:`_commit_and_verify_integrity` → ``ensure_committed``）才 auto-commit，故
-    「提交了无关文件、把共享入口留在工作树未提交」的任务会整段逃出视野（实测同仓库
-    ``task_branch_files=['other.py']`` 而 ``list_tracked_changes=['orchd/cli/__init__.py']``）。
+    **判定口径（R3，task-e039-plan-coverage）**：优先消费
+    :func:`orchd.shared_entries.plan_coverage` / :func:`plan_baseline_test_coverage` 的
+    collect-only 证据（要求登记测试至少一个 selected node；目录级目标只在未收窄且
+    ``plan.tier == full`` 时算超集）；plan 不可用回落 legacy 正则并记 ``degraded_guards``。
 
-    **判定口径（R3，task-e039-plan-coverage）**： ``registry`` 与形态 A 优先消费
-    :func:`orchd.shared_entries.plan_coverage` / :func:`plan_baseline_test_coverage`
-    的可执行证据——用命令自身的选择参数跑 ``pytest --collect-only``，要求登记测试文件至少
-    有一个 selected node（``pytest tests/test_gitops.py -k merge_parent_side`` 命中 ≥1
-    节点即视为覆盖）；目录级目标只有在**未收窄**（且 ``plan.tier == full``）时才算超集。
-    plan 不可用（无 pytest 段 / 未识别选项 / ``--lf`` / 收集失败）时回落 legacy 正则，
-    并记 ``degraded_guards``（``shared_entry_coverage_plan`` / not_applicable）留痕。
+    **适用范围（task-host-guard-repo-scope）**：``registry`` 与 B1/B2（drift / 生成物）
+    只对引擎仓评估；宿主布局直接跳过（不留痕），``global_shared_file`` 与
+    ``subpackage_entry`` 语义不变。
 
-    **适用范围（task-host-guard-repo-scope）**：``registry`` 与 B1/B2（drift / 生成物）只对
-    引擎仓评估（:func:`orchd.repo_role.is_engine_repo`）。宿主引擎在 ``.orchd/orchd``、登记
-    测试与生成器不随包，硬套会 E039 误阻断并刷降级噪音；宿主布局直接跳过（不留痕）。
-    ``global_shared_file`` 与 ``subpackage_entry`` 语义不变。
+    fail-open（同族守卫多为 fail-closed）：本门禁防「漏跑既有测试」，而「未触及入口」与
+    「改动清单取不到」在 best-effort 的 :func:`orchd.worktree.task_branch_files` 下不可区分，
+    取不到即阻断会卡死 flat 布局等正常任务——故退化为按 ``files_to_edit`` 判定、两者皆空
+    放行、形态 A 基线 ref 不可解析时跳过；但**留痕不静默**（E030 / not_applicable，
+    task-e039-escape-hatch-bypass-fix）。兜底前提 = 越界 / 声明门禁自身 fail-closed
+    （用例 ``tests/test_done.py::TestDoneGuardFailClosed``）。
 
-    为什么这里 fail-open（同族其它守卫多为 fail-closed）：本门禁防「漏跑既有测试」，而
-    「未触及入口」与「改动清单取不到」在 best-effort 的
-    :func:`orchd.worktree.task_branch_files` 下不可区分——取不到就阻断会把 flat
-    布局等正常任务卡死。故取不到改动清单时退化为用声明的 ``files_to_edit`` 判定（声明
-    通常覆盖实际改动），两者皆空则放行；形态 A 的基线 ref 全不可解析时同样跳过（fail-open），
-    但**留痕不静默**（task-e039-escape-hatch-bypass-fix，pass6 Q-2）：记 ``degraded_guards``
-    （E030 / not_applicable）。该 fail-open 的兜底前提=越界 / 声明门禁自身 fail-closed，锁定
-    用例见 ``tests/test_done.py::TestDoneGuardFailClosed``。
-
-    空 ``verify_command``（task-e039-gate-self-injury-fix，pass5 N-4）：不静默放行——改动
-    命中受管入口时记 ``degraded_guards``（E030 / not_applicable），把「门禁没在守」变成可
-    检索事实；仍不阻断（存量 / 纯文档任务可能本就没有 verify_command）。
+    空 ``verify_command``（task-e039-gate-self-injury-fix，pass5 N-4）：命中受管入口时记
+    ``degraded_guards``（E030 / not_applicable），不静默放行也不阻断。
     """
     verify_cmd = str(task_def.get("verify_command") or "")
     # 仓角色（task-host-guard-repo-scope）：registry（E039）与 drift/generated 是引擎仓
@@ -379,17 +364,24 @@ def _guard_shared_entry_coverage(
 
 
 def _drift_skip_keys(changed: list[str], verify_cmd: str) -> set[str]:
-    """B1 应跳过的共享入口 key = E039 已判「改了入口但 verify_command 未覆盖登记测试」的那些。
+    """B1（AC4）应跳过的共享入口 key：缺口一律不跳过，只保留显式伪缺口语义。
 
     **空 ``verify_command`` 一律不跳过**：此时 ``missing_shared_entry_tests`` 会把全部触及 key 都
     报成缺口，而 E039 本身并不判（只记 not_applicable 后放行）——照抄跳过集会吞掉「没有 verify
     可依赖」这种最需要提示的场景（spec 一审打回项）。
+
+    ``missing_shared_entry_tests`` 只遍历 ``SHARED_ENTRY_TESTS`` 内、``required_test`` 非空的
+    登记条目，故真实缺口（未覆盖登记测试）**不得**进入跳过集，否则「跳过」会绕过 E039 的缺口
+    提示。保留 ``required_test`` 为空时的跳过语义仅覆盖「显式伪缺口」形态；当前结构下该分支
+    不可达，判据与注释同源（见 tests/test_onboard.py::TestDriftClosureSkipKeys）。
     """
     if not verify_cmd:
         return set()
+    gaps = missing_shared_entry_tests(changed, verify_cmd)
     return {
-        str(gap.get("shared_entry") or "")
-        for gap in missing_shared_entry_tests(changed, verify_cmd)
+        str(gap["shared_entry"])
+        for gap in gaps
+        if gap.get("shared_entry") and not gap.get("required_test")
     }
 
 

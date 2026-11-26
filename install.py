@@ -405,10 +405,14 @@ def _resolve(src_name: str) -> Path:
 
 
 def _copy_tree(src: Path, dst: Path) -> None:
-    """整目录拷贝（dst 已存在则先清空再拷贝，避免残留陈旧文件）。"""
+    """整目录拷贝（dst 已存在则先清空再拷贝，避免残留陈旧文件）。
+
+    跳过 ``__pycache__`` / ``*.pyc``：字节码是可再生产物，并行门禁（如 hygiene
+    清理缓存）在拷贝途中删掉源目录会让 ``copytree`` 半路 WinError 3。
+    """
     if dst.exists():
         shutil.rmtree(dst)
-    shutil.copytree(src, dst)
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
 
 def _clean_pycache(root: Path) -> None:

@@ -105,6 +105,9 @@ SHARED_ENTRY_TESTS: dict[str, tuple[str, ...]] = {
     ".githooks/pre-push": (
         "tests/test_gate_ci_wiring.py",
         "tests/test_prepush_gate.py",
+        # 2026-11-23 task-release-evidence-digest：freshness 段由 warn-only 升
+        # fail-closed，既有断言该段的测试必须随 hook 改动一起跑。
+        "tests/test_surface_freshness.py",
     ),
     # 2026-09-19 task-shared-entry-gate-coverage-hardening（自举）：规则文件自身即被
     # 多个既有测试断言的共享入口——两个文件名带「drift」的护栏读它并断言已登记内容，
@@ -675,6 +678,25 @@ def registered_test_covered(required: str, targets: Iterable[str]) -> bool:
     return required_file in files
 
 
+def registered_test_files(entry: str, registry: Mapping[str, Sequence[str]] | None = None,
+                          ) -> tuple[str, ...]:
+    """入口 → 登记测试文件（``::node`` 归一、去重保序）；检查与提示共用的唯一真源。"""
+    table = SHARED_ENTRY_TESTS if registry is None else registry
+    files: dict[str, None] = {}
+    for test in table.get(entry, ()):
+        files.setdefault(registered_test_file(test).replace("\\", "/"), None)
+    files.pop("", None)
+    return tuple(files)
+
+
+def entry_coverage_gaps(entries: Mapping[str, Sequence[str]], touched: Iterable[str],
+                        covered: Iterable[str]) -> list[dict[str, str]]:
+    """登记入口 × 已覆盖目标 → 缺口行（缺失名单只取自 :func:`registered_test_files`）。"""
+    covered_set = {str(path).replace("\\", "/") for path in covered}
+    return [{"shared_entry": entry, "required_test": test} for entry in touched
+            for test in registered_test_files(entry, entries) if test not in covered_set]
+
+
 def shared_entry_key_matches(entry: str, path: str) -> bool:
     """登记键是否命中某个仓库相对路径（尾斜杠键 = 包级通配）。
 
@@ -715,19 +737,13 @@ def shared_entry_coverage_gaps(
         # 超集逃逸口：跑全量 ⇒ 每个登记测试都被执行（无论是否逐个列出）。
         return []
     targets = set(verify_command_test_targets(verify_command))
-    gaps: list[dict[str, str]] = []
-    for entry in sorted(entries):
-        # 键匹配语义（精确 / 尾斜杠通配）收敛在 shared_entry_key_matches 单一真源。
-        if not any(shared_entry_key_matches(entry, path) for path in changed):
-            continue
-        for test in entries[entry]:
-            # 登记值可带 ``path::node`` 切片（D3）：切片视为覆盖该文件，其余精确匹配。
-            if not registered_test_covered(test, targets):
-                gaps.append({
-                    "shared_entry": entry,
-                    "required_test": registered_test_file(test),
-                })
-    return gaps
+    # 键匹配语义（精确 / 尾斜杠通配）收敛在 shared_entry_key_matches 单一真源；
+    # 缺口行与提示面同源（entry_coverage_gaps + registered_test_files）。
+    touched = [
+        entry for entry in sorted(entries)
+        if any(shared_entry_key_matches(entry, path) for path in changed)
+    ]
+    return entry_coverage_gaps(entries, touched, targets)
 
 
 def missing_shared_entry_tests(
@@ -968,11 +984,7 @@ def plan_coverage(
         if any(shared_entry_key_matches(entry, path) for path in changed)
     ))
     required = tuple(sorted({
-        # 登记值允许 ``path::node`` 切片（D3）：collect-only 证据按**文件**取证。
-        registered_test_file(test).replace("\\", "/")
-        for entry in touched
-        for test in entries[entry]
-        if registered_test_file(test)
+        test for entry in touched for test in registered_test_files(entry, entries)
     }))
     if not touched:
         # 未触及受管入口 ⇒ 无需取证（也不算降级噪音）。
@@ -1028,12 +1040,7 @@ def plan_coverage(
             reason="collect_only_zero_execution",
             touched=touched,
             required=required,
-            gaps=tuple(
-                {"shared_entry": entry, "required_test": registered_test_file(test)}
-                for entry in touched
-                for test in entries[entry]
-                if registered_test_file(test)
-            ),
+            gaps=tuple(entry_coverage_gaps(entries, touched, ())),
         )
     if any(selection.maxfail is not None for selection in selections):
         # ``-x`` / ``--maxfail``：首个失败即中止，「目录目标 ⇒ 所有文件都跑过」不成立；
@@ -1110,12 +1117,7 @@ def plan_coverage(
         touched=touched,
         required=required,
         selected=tuple(selected),
-        gaps=tuple(
-            {"shared_entry": entry, "required_test": registered_test_file(test)}
-            for entry in touched
-            for test in entries[entry]
-            if registered_test_file(test) and registered_test_file(test) not in chosen
-        ),
+        gaps=tuple(entry_coverage_gaps(entries, touched, chosen)),
     )
 
 

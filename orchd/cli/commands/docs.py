@@ -306,6 +306,32 @@ def _cmd_docs_list(args: argparse.Namespace) -> tuple[dict, int]:
     return payload, 0 if not problems else 2
 
 
+def _deps_freshness(root: Path) -> dict:
+    """deps 面新鲜度（D4）：只观测，stale 只 warn 不阻断内容判定。"""
+    from orchd.surfaces_delta import Stale, Unknown, freshness
+
+    try:
+        state = freshness(root, "deps")
+    except Exception as exc:  # noqa: BLE001 - 新鲜度不可算即降级，不影响内容比对
+        return {"face": "deps", "status": "unknown",
+                "reason": f"{type(exc).__name__}: {exc}"}
+    if isinstance(state, Stale):
+        return {
+            "face": "deps",
+            "status": "stale",
+            "reason": "inputs_digest_mismatch",
+            "expected": state.expected,
+            "actual": state.actual,
+            "fix_command": (
+                "python .orchd/__main__.py deps sync --point merge --apply；"
+                "python .orchd/__main__.py docs sync --point merge"
+            ),
+        }
+    if isinstance(state, Unknown):
+        return {"face": "deps", "status": "unknown", "reason": state.reason}
+    return {"face": "deps", "status": "fresh"}
+
+
 def _cmd_docs_check(args: argparse.Namespace) -> tuple[dict, int]:
     """``docs check``：逐产物内容比对（0 干净 / 1 漂移 / 2 配置错）。
 
@@ -321,6 +347,8 @@ def _cmd_docs_check(args: argparse.Namespace) -> tuple[dict, int]:
     if problems:
         return {"ok": False, "command": "docs check", "errors": problems}, 2
     host = _host_layout(root)
+    # 先判新鲜度、再判内容（D4）：stale 只进 warnings 与 fix_command，不改退出码。
+    fresh_state = _deps_freshness(root)
     drift: list[dict] = []
     pending: list[dict] = []
     skipped: list[str] = []
@@ -377,9 +405,16 @@ def _cmd_docs_check(args: argparse.Namespace) -> tuple[dict, int]:
         "pending_materialize": pending,
         "branch": branch,
         "strict": strict,
+        "freshness": fresh_state,
     }
     if snapshot_warnings:
         payload["warnings"] = snapshot_warnings
+    if fresh_state.get("status") == "stale":
+        payload.setdefault("warnings", []).append({
+            **fresh_state,
+            "check": "freshness",
+            "message": "deps 快照的 inputs_digest 与当前 AST 不一致（快照可能陈旧）",
+        })
     if block_config_error:
         payload["errors"] = [
             f"{item['id']}: {item.get('reason')} {item.get('message', '')}".strip()

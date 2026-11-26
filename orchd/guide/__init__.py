@@ -1,8 +1,8 @@
 """orchd/guide/__init__.py — 引擎侧无感用户流程引导（task-guide-seamless-guidance）。
 
-聚合入口只保留 docstring + ``GUIDANCE_STEPS`` + 重导出：paths / digest / stage /
-flow / errors / rules 六域各自持有实现，重导出保持对象 identity（按对象打点/调用生效）。
-引导以 ``guidance`` 字段随所有命令响应注入：纯函数、加法式、best-effort，语言中文。
+聚合入口只保留 docstring + ``GUIDANCE_STEPS`` + 重导出：paths / digest / stage / flow /
+errors / rules 六域各自持有实现，重导出保持对象 identity（按对象打点/调用生效）。引导以
+``guidance`` 字段随所有命令响应注入：纯函数、加法式、best-effort，语言中文。
 """
 # E008/E009 claim语义归位 - guide table already correct per N1
 from __future__ import annotations
@@ -10,9 +10,8 @@ from __future__ import annotations
 from typing import Any
 
 # 拆包（file-split-program W5-G1/G2/G3）：paths / digest / stage / flow / errors / rules
-# 六域已迁出为子模块。聚合入口退化为「docstring + GUIDANCE_STEPS + 重导出」，
-# 不再持有任何 orchd 绝对导入；errors/rules 的 orchd 依赖由子模块函数级惰性导入。
-# 重导出保持「旧路径零断裂」：外部取到的仍是子模块同一对象（identity 不变）。
+# 六域已迁出；聚合入口退化为「docstring + GUIDANCE_STEPS + 重导出」，不再持有 orchd 绝对
+# 导入（errors/rules 用函数级惰性导入）；重导出保持旧路径零断裂且对象 identity 不变。
 from .digest import (
     CONTEXT_DIGEST_FILES,
     NEXT_ACTION_AWAIT_REVIEW,
@@ -27,6 +26,9 @@ from .digest import (
     NEXT_ACTION_DESIGN_SYNC,
     NEXT_ACTION_TO_STEP,
     NEXT_ACTION_WAIT,
+    NEXT_ACTION_BASELINE_INIT,
+    NEXT_ACTION_BASELINE_UPDATE,
+    NEXT_ACTION_BASELINE_RATCHET_CONFLICT,
     _ENTRY_CMD,
     _T0_CMDS,
     _T1_CMDS,
@@ -127,9 +129,7 @@ from .stage import (
     lesson_review_guidance,
     stop_wait_guidance,
 )
-# 引导语义：{step, read, template, command, hint}（step 取值单一事实源见 GUIDANCE_STEPS）。
-# step=下一步动作；read=知识路由（规则文件路径数组，可空）；template=方法路由；
-# command=建议 orchd 命令；hint=一句话理由。引擎不读 rules/ 内容，read/template 仅为字符串路径。
+# 引导语义 {step, read, template, command, hint}：step 词表见 GUIDANCE_STEPS，引擎不读 rules/ 内容。
 
 # guidance step 词表与旁路导航映射（单一事实源，task-guide-step-vocab-and-routing-fix）
 # 本集合登记 guidance 的 step 全部可能取值；tests/test_guidance_sync.py 以此为准，

@@ -29,11 +29,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import statistics
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+from orchd.constants import (
+    ORCHD_FULL_REGRESSION_EVIDENCE_ENV,
+    ORCHD_FULL_REGRESSION_FILE_ENV,
+)
 
 __all__ = (
     "DIGEST_EXCLUDES",
@@ -92,10 +98,21 @@ def read_input(orchd_dir: Path | str, key: str) -> dict[str, Any] | None:
     这是三份输入文件的**唯一读取点**：门禁与命令面一律经本函数（或经
     :func:`build_facts` 的归一化视图）取值，不得自行 ``read_text + json.loads``
     做独立判定。
+
+    ``regression`` 支持 CI / 异机发布落点：环境变量
+    ``ORCHD_FULL_REGRESSION_EVIDENCE`` 指向下载的 artifact 时优先读它；
+    该路径缺失/损坏即视为「无证据」（返回 ``None``，调用方回退全量执行），
+    不再偷偷回读仓库内旧文件——避免把远端缺失伪装成本机已覆盖。
     """
     name = INPUT_FILES.get(key)
     if name is None:
         raise KeyError(f"未知的事实输入：{key}（合法：{sorted(INPUT_FILES)}）")
+    if key == "regression":
+        override = os.environ.get(ORCHD_FULL_REGRESSION_EVIDENCE_ENV) or os.environ.get(
+            ORCHD_FULL_REGRESSION_FILE_ENV
+        )
+        if override:
+            return _read_json(Path(override))
     return _read_json(Path(orchd_dir) / name)
 
 

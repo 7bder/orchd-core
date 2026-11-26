@@ -30,12 +30,13 @@ from __future__ import annotations
 import ast
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from orchd import policy
+from orchd.policy import limits as policy_limits
 from orchd.guards import (
     MODE_OFF,
     GuardEvalContext,
@@ -45,6 +46,7 @@ from orchd.guards import (
 )
 from orchd.ledger import _write_text_atomic
 from orchd.lockfile import ExclusiveFileLock
+from orchd.metrics import input_digest
 from orchd.surface_writer import CENSUS_JSON, write_json_surface
 
 # 基线 schema 版本、默认普查目录 / 只降不升目录 / 阈值 / 基线路径，均与引擎同构。
@@ -85,10 +87,18 @@ class CensusGuardConfigError(ValueError):
 class CensusWriteBlocked(ValueError):
     """写基线会放宽棘轮且未显式 ``force_raise``（``raised`` / ``new_over`` 记明细）。"""
 
-    def __init__(self, message: str, *, raised: list[str], new_over: list[str]) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        raised: list[str],
+        new_over: list[str],
+        ratchet: list[dict[str, Any]] | None = None,
+    ) -> None:
         super().__init__(message)
         self.raised = raised
         self.new_over = new_over
+        self.ratchet = ratchet or []
 
 
 @dataclass(frozen=True)
@@ -262,6 +272,7 @@ def scan_python(project_root: Path, policy: CensusPolicy) -> dict[str, Any]:
         "functions": functions,
         "classes": classes,
         "totals": root_totals(files, policy.ratchet_roots),
+        "inputs_digest": input_digest(project_root, sorted(files)),
     }
 
 
@@ -272,9 +283,13 @@ def in_ratchet(rel: str, ratchet_roots: tuple[str, ...]) -> bool:
 
 
 def build_baseline(census: Mapping[str, Any], policy: CensusPolicy) -> dict[str, Any]:
-    """由一次普查生成基线（``files`` 为全量快照，``functions`` 只登记超阈值项）。"""
+    """由一次普查生成基线（``files`` 为全量快照，``functions`` 只登记超阈值项）。
+
+    普查结果带 ``inputs_digest`` 时原样落入基线（源码树摘要）；手构 census
+    （无该键）时基线同样不写摘要——旧文件 / 降级路径按「未知」处理。
+    """
     functions = census.get("functions") or {}
-    return {
+    baseline: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "policy": policy.as_baseline_policy(),
         "files": {rel: lines for rel, lines in sorted((census.get("files") or {}).items())},
@@ -287,6 +302,10 @@ def build_baseline(census: Mapping[str, Any], policy: CensusPolicy) -> dict[str,
             census.get("totals") or root_totals(census.get("files") or {}, policy.ratchet_roots)
         ),
     }
+    digest = census.get("inputs_digest")
+    if isinstance(digest, str) and digest:
+        baseline["inputs_digest"] = digest
+    return baseline
 
 
 def load_baseline_file(path: Path) -> dict[str, Any]:
@@ -717,6 +736,69 @@ def _raise_plan(
     return raised, new_over
 
 
+def _ratchet_entry(
+    target: str, kind: str, old: float, new: float, *, write: bool,
+) -> dict[str, Any]:
+    command = (
+        f"orchd policy waive --kind census_force_raise --target {target} --reason <理由>"
+    )
+    decision = policy_limits.ratchet_decide(
+        kind, old, new, {"write": write, "waiver_command": command}
+    )
+    return {"target": target, **decision.as_dict()}
+
+
+def ratchet_decisions(
+    previous: Mapping[str, Any],
+    fresh: Mapping[str, Any],
+    policy_: CensusPolicy,
+    *,
+    write: bool = False,
+) -> list[dict[str, Any]]:
+    """把一次基线放宽逐条交给统一分级棘轮（task-ratchet-tiered）。
+
+    只对**增长**条目出判定（ok 条目也在内，便于报告完整）；``block`` 表示越过
+    ``limits`` 里的 ``hard_max``，调用方必须拒绝写入，waiver 也不放行。
+    """
+    out: list[dict[str, Any]] = []
+    previous_files = previous.get("files") or {}
+    fresh_files = fresh.get("files") or {}
+    for key, cap in sorted(previous_files.items()):
+        current = fresh_files.get(key)
+        if current is not None and current > cap and in_ratchet(
+            key, policy_.ratchet_roots
+        ):
+            out.append(
+                _ratchet_entry(f"files:{key}", "census.file_max_lines", cap, current,
+                               write=write)
+            )
+    for key, current in sorted(fresh_files.items()):
+        if key not in previous_files and current > policy_.file_max:
+            out.append(
+                _ratchet_entry(
+                    f"files:{key}", "census.file_max_lines", policy_.file_max,
+                    current, write=write,
+                )
+            )
+    previous_totals = previous.get("totals") or {}
+    fresh_totals = fresh.get("totals") or {}
+    for root, current in sorted(fresh_totals.items()):
+        cap = previous_totals.get(root)
+        if cap is not None and current > cap:
+            out.append(
+                _ratchet_entry(f"totals:{root}", "census.total_lines", cap, current,
+                               write=write)
+            )
+    return out
+
+
+def ratchet_blocked(
+    decisions: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """筛出越过硬上限的判定（调用方拒绝写入，waiver 不放行）。"""
+    return [item for item in decisions if item.get("status") == policy_limits.RATCHET_BLOCK]
+
+
 def baseline_delta(
     previous: Mapping[str, Any],
     fresh: Mapping[str, Any],
@@ -759,6 +841,7 @@ def baseline_delta(
         "totals": totals,
         "raised": raised,
         "new_over": new_over,
+        "ratchet": ratchet_decisions(previous, fresh, policy, write=True),
         "requires_waiver": list(new_over),
         "summary": (
             f"新增 {len(added)} / 删除 {len(removed)} / 变更 {len(changed)} 个文件"
@@ -783,20 +866,32 @@ def write_baseline(
     fresh = build_baseline(census, policy)
     raised: list[str] = []
     new_over: list[str] = []
+    decisions: list[dict[str, Any]] = []
     if baseline_path.is_file():
         previous = load_baseline_file(baseline_path)
         raised, new_over = _raise_plan(previous, fresh, policy)
+        decisions = ratchet_decisions(previous, fresh, policy, write=True)
+    blocked = ratchet_blocked(decisions)
+    if blocked:
+        raise CensusWriteBlocked(
+            "写基线越过 hard_max（waiver 也不放行；请拆分文件/函数）",
+            raised=raised,
+            new_over=new_over,
+            ratchet=decisions,
+        )
     if (raised or new_over) and not force_raise:
         raise CensusWriteBlocked(
             "写基线会放宽棘轮（默认只许收紧；调高须显式 force_raise）",
             raised=raised,
             new_over=new_over,
+            ratchet=decisions,
         )
     dump_baseline_file(fresh, baseline_path)
     return {
         "baseline": policy.baseline_rel,
         "raised": raised,
         "new_over": new_over,
+        "ratchet": decisions,
         "force_raise": force_raise,
     }
 

@@ -22,6 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from orchd import surfaces
+from orchd.docsgen.merge_refresh import (
+    head_sha as _head_sha,
+    refresh_dependency_graph_after_merge as _refresh_dependency_graph_after_merge_impl,
+    rollback_generated_artifact as _rollback_generated_artifact,
+    untrack_regression_evidence as _untrack_regression_evidence,
+)
 from orchd.errors import ErrorCode, OrchdError
 from orchd.gitops import main_worktree_root
 from orchd.gitops.guard.restore import restore_worktree_paths
@@ -97,28 +103,6 @@ def _generate_in_main_worktree(root: Path, artifact: str) -> str:
     """
     return _generate_docs_artifacts(root, [artifact])[artifact]
 
-
-def _rollback_generated_artifact(root: Path, artifact: str) -> None:
-    """把生成物恢复到 HEAD；HEAD 中不存在则从索引与工作树移除。
-
-    merge 后刷新是独立提交：失败时不能把 staged 生成物留在主工作树，否则
-    当前活跃任务的 hook 会持续拦截后续无关提交。tracked 文件走受管还原
-    （``git checkout HEAD --``）；首次生成的新文件没有 HEAD 版本，改为从
-    索引移除并删除工作树文件。
-    """
-    target = Path(root) / artifact
-    probe = subprocess.run(
-        ["git", "-C", str(root), "cat-file", "-e", f"HEAD:{artifact}"],
-        capture_output=True, timeout=30,
-    )
-    if probe.returncode == 0:
-        restore_worktree_paths(Path(root), [artifact])
-        return
-    subprocess.run(
-        ["git", "-C", str(root), "rm", "--cached", "--ignore-unmatch", "--", artifact],
-        check=True, capture_output=True, timeout=30,
-    )
-    target.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -499,21 +483,6 @@ def _materialize_census(
     return written, list(deleted), delta
 
 
-def _head_sha(root: Path) -> str:
-    """当前 HEAD 短哈希（审计记录用；取不到时返回空串，不阻断 merge）。"""
-    try:
-        completed = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return (completed.stdout or "").strip() if completed.returncode == 0 else ""
-
 
 def _record_materialize(root: Path, task_id: str, outcomes: list[dict[str, Any]]) -> None:
     """把本次 merge 物化结果写到运行时记录（status --audit-merge 可回看）。
@@ -665,6 +634,7 @@ def _commit_materialize(
         )
     finally:
         shutil.rmtree(hooks_dir, ignore_errors=True)
+
 
 
 def _rollback_materialize(
@@ -926,6 +896,8 @@ def _materialize(
                 )
             )
         _record_materialize(root, task_id, outcomes)
+        # 证据出库（design D5）：任务分支禁写证据面，故索引移除落在 merge 点。
+        _untrack_regression_evidence(root, task_id, degraded)
         return outcomes
     finally:
         lock.release()
@@ -938,91 +910,19 @@ def _refresh_dependency_graph_after_merge(
 ) -> None:
     """（legacy 兼容入口）merge 成功后刷新 dependency-graph 并提交。
 
-    新链路改由 :func:`_materialize` 统一材料化（硬失败语义）；本函数保留旧
+    新链路改由 :func:`_materialize` 统一材料化（硬失败语义）；本入口保留旧
     degraded 行为供既有调用方/单测兼容，不再由 ``_finish_merge_run`` 调用。
-
-
-    仅在引擎仓执行：以主工作树为 cwd 重生成 ``docs/_generated/dependency-graph.md``；
-    内容有变化才写盘并做一次引擎提交（``chore(docs): ...``）。宿主仓 / 非引擎仓
-    直接跳过，避免误触 engine-only 生成器；无 git 单目录同样跳过（无提交通道）。
+    实现落 :func:`orchd.docsgen.merge_refresh.refresh_dependency_graph_after_merge`；
+    生成器 / 回滚 / 主工作树解析按既有 monkeypatch 面注入（补丁仍作用于本模块）。
     """
-    from orchd.repo_role import is_engine_repo
-
-    try:
-        root = main_worktree_root(project_root)
-    except Exception as exc:  # noqa: BLE001 - 定位主工作树失败只降级
-        degraded.append({
-            "guard": "dependency_graph_refresh",
-            "task_id": task_id,
-            "error": f"{type(exc).__name__}: {exc}",
-            "hint": (
-                "merge 已完成；dependency-graph 未刷新，"
-                "可在主工作树手工执行 docs sync --point merge"
-            ),
-        })
-        return
-    if not is_engine_repo(root):
-        return
-    try:
-        from orchd.nogit import git_available
-
-        if not git_available(Path(root)):
-            return  # 无 git 单目录：add/commit 必失败，跳过刷新避免误导性 degraded
-    except Exception:  # noqa: BLE001 - 探测失败按原路径继续，由 git 步骤自行降级
-        pass
-    artifact = ""
-    wrote = False
-    try:
-        from orchd import docs_manifest
-
-        entry = docs_manifest.by_id("dependency-graph")
-        if entry is None:
-            raise RuntimeError("dependency-graph 产物未登记")
-        artifact = entry.artifact
-        expected = _generate_in_main_worktree(Path(root), entry.artifact)
-        target = Path(root) / entry.artifact
-        current = target.read_text(encoding="utf-8") if target.is_file() else None
-        if current == expected:
-            return
-        wrote = True
-        write_text_surface(target, expected)
-        subprocess.run(
-            ["git", "-C", str(root), "add", entry.artifact],
-            check=True, capture_output=True, timeout=30,
-        )
-        subprocess.run(
-            ["git", "-C", str(root), "commit", "-m",
-             f"chore(docs): merge 后刷新 {entry.artifact}（{task_id}）",
-             "--", entry.artifact],
-            check=True, capture_output=True, timeout=30,
-        )
-    except Exception as exc:  # noqa: BLE001 - 刷新失败不阻断已完成的 merge
-        rollback_error = None
-        if wrote and artifact:
-            try:
-                _rollback_generated_artifact(Path(root), artifact)
-            except Exception as rexc:  # noqa: BLE001 - 回滚失败要单独留痕
-                rollback_error = f"{type(rexc).__name__}: {rexc}"
-        stderr = ""
-        if isinstance(exc, subprocess.CalledProcessError):
-            raw = exc.stderr or exc.stdout or b""
-            stderr = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
-        hint = (
-            "merge 已完成；刷新失败且自动回滚失败，请检查主工作树 "
-            "git status，并用 orchd restore --path <artifact> 恢复"
-            if rollback_error else
-            "merge 已完成；本次刷新已回滚；修复 hook 后可重跑 "
-            "docs sync --point merge 并提交"
-        )
-        degraded.append({
-            "guard": "dependency_graph_refresh",
-            "task_id": task_id,
-            "artifact": artifact,
-            "error": f"{type(exc).__name__}: {exc}",
-            "stderr": stderr[-500:],
-            "rollback_error": rollback_error,
-            "hint": hint,
-        })
+    _refresh_dependency_graph_after_merge_impl(
+        project_root,
+        task_id,
+        degraded,
+        resolve_root=lambda p: str(main_worktree_root(p)),
+        generate=_generate_in_main_worktree,
+        rollback=_rollback_generated_artifact,
+    )
 
 
 def branch_already_merged(project_root: Path, task_id: str) -> dict[str, Any] | None:

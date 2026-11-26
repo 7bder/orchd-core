@@ -46,7 +46,9 @@ pytest_tmp_*/
 # 入库口径——它必须随仓库分发，否则 CI 新克隆无法回读历史任务定义，且「终态
 # 集合可脱离运行时账本复算」的判据不成立（这正是本归档通道存在的理由）。
 !.orchd/_master-archive.json
-!.orchd/_full_regression.json
+# 全量回归证据出库（design D5）：运行时证据不入库，门禁改按 code_digest + 祖先；
+# CI/异机经 ORCHD_FULL_REGRESSION_EVIDENCE 指向 artifact（缺则回退全量）。
+.orchd/_full_regression.json
 !.orchd/test_baseline.json
 !.orchd/shared/
 !.orchd/IDEAS.md

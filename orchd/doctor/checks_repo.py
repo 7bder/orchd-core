@@ -17,14 +17,11 @@
 
 from __future__ import annotations
 
-import hashlib
+import importlib
 import re
 from pathlib import Path
 
-from orchd.names import (
-    MASTER_FILE,
-    SHARED_DIR,
-)
+from orchd.names import MASTER_FILE
 from orchd.doctor.checks_runtime import (
     _check_checkpoint_consistency, _check_event_schema, _check_hung_git_processes,
     _check_lessons_runtime, _check_migration_consistency,
@@ -36,18 +33,11 @@ from orchd.doctor.runtime import (
     _cat_file_batch, _make_check, _make_check_unavailable, _resolve_git_dir, _run_git,
 )
 
-
 # refs/ 根目录扫描忽略的 OS 自动生成文件（macOS Finder 会在目录内生成
 # .DS_Store、Windows 生成 Thumbs.db）：此类文件由文件系统自动再生，不属于
 # 非法 loose ref，不应误报污染健康检查；与 worktree.py _JUNK_NAMES 中
 # OS 杂项语义一致（doctor 为叶子模块，零 orchd 内部依赖，故在本文件内定义）。
 _REFS_ROOT_IGNORE = frozenset({".DS_Store", "Thumbs.db"})
-
-
-
-
-
-
 
 def check_repo(project_root: Path) -> list[dict[str, str]]:
     """检测 git 仓库完整性，返回诊断项列表（ok/fail + 提示）。
@@ -214,7 +204,6 @@ def check_repo(project_root: Path) -> list[dict[str, str]]:
         if types.get(name) in (None, "missing"):
             reachable = False
             ref_hints.append(f"{label} 对象不可达")
-
     if reachable:
         checks.append(_make_check("objects", "ok", "refs/reflog 引用对象均可达"))
     else:
@@ -224,14 +213,12 @@ def check_repo(project_root: Path) -> list[dict[str, str]]:
                 "fail",
                 "引用对象不可达：" + "；".join(ref_hints) or "对象丢失",
             ))
-
     # 5) P0-19：残留任务 worktree 空目录检测（Windows git worktree remove 不完整）。
     # 扫描根用 detect_layout 的 task_wt_root（与 prune_orphans 一致）：container →
     # 容器根；flat 无任务 worktree 概念 → 直接 ok（不再用 main_wt.parent 硬编码，
     # 避免 flat 布局误报主工作树父目录的无关 task-* 目录）。
     try:
         from orchd.worktree import detect_layout
-
         layout = detect_layout(Path(project_root))
         task_wt_root = layout.get("task_wt_root")
         if layout.get("layout") != "container" or task_wt_root is None:
@@ -274,7 +261,6 @@ def check_repo(project_root: Path) -> list[dict[str, str]]:
                 _make_check("worktree_residual", "ok", "task_wt_root 不存在"))
     except OSError:
         pass
-
     # 5b) P0-19b：stale worktree 注册（有 git 登记、工作目录已不存在 = prunable）。
     # 与 worktree_residual 方向相反：后者扫「目录存在但无 .git 登记」，本条扫
     # 「.git/worktrees 有登记但目录已删」。doctor --fix 执行 git worktree prune。
@@ -294,21 +280,17 @@ def check_repo(project_root: Path) -> list[dict[str, str]]:
         checks.append(
             _make_check("worktree_stale_registry", "ok",
                         "无 prunable worktree 注册"))
-
     # 6) in_review 任务 worktree/分支完整性（2026-08-30 分支丢失复盘 §3）：
     # in_review 是审查等待期（任务可能 idle 数小时），恰是误删高危窗口；
     # 任一 in_review 任务分支/worktree 缺失即 fail，附重建命令模板（只读不修）。
     checks.extend(_check_in_review_worktree_integrity(project_root))
-
     # 7) container 任务 worktree 不变量：._master.json 单副本（唯一权威 = 主工作树）
     checks.extend(_check_master_single_copy(project_root))
-
     # 7b) checkpoint ↔ ledger 一致性（DR-14）：滞后/超前/版本不符
     checks.extend(_check_checkpoint_consistency(project_root))
 
     # 7c) 账本事件 schema 合法性（DR-14）：坏行 / 缺字段 / 字段类型错误
     checks.extend(_check_event_schema(project_root))
-
     # 7c2) 迁移备份一致性（task-migrate-backup-atomicity）：库已导入却残留
     # 活名文件（中断迁移 / 回滚残留）即 mismatch fail，可观测不静默
     checks.extend(_check_migration_consistency(project_root))
@@ -334,6 +316,9 @@ def check_repo(project_root: Path) -> list[dict[str, str]]:
     # 支持的 v3 记 warn（非阻断，附 `orchd upgrade` 精确命令）；master 高于引擎记
     # fail（旧引擎写新 master 不可信）。
     checks.extend(_check_master_schema_version(project_root))
+
+    # 8) 宿主运行时诊断（C8/设计 §3-§6）：基线环境指纹 + 登记面，各自复用单一真源。
+    checks.extend(_check_host_runtime(project_root))
 
     return checks
 
@@ -392,19 +377,19 @@ def _check_contract_drift(project_root: Path) -> list[dict[str, str]]:
         if root != _engine_root():
             # 跨仓 / 跨工作树运行：摘要由被导入引擎的真源算得，此处比对会误报，跳过。
             continue
-        deps_json = root / ".orchd" / SHARED_DIR / "deps.json"
-        if not deps_json.is_file():
-            problems.append("生成物真源缺失：.orchd/shared/deps.json")
-            continue
-        try:
-            deps_text = deps_json.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            problems.append(f"生成物真源不可读：{deps_json.name}（{exc}）")
-            continue
-        digest = hashlib.sha256(deps_text.encode()).hexdigest()
-        if f"deps.json sha256：{digest}" not in text:
+        from orchd import deps as deps_mod
+        from orchd.metrics import input_digest
+
+        ast_edges = deps_mod.ast_edges(root=root / "orchd", package="orchd")
+        edges = sorted(
+            (owner, target)
+            for owner, targets in ast_edges.items()
+            for target in targets
+        )
+        digest = input_digest(root, edges)
+        if digest not in text:
             problems.append(
-                "生成物与 deps.json 不同步（digest 不符）："
+                "生成物与依赖真源不同步（digest 不符）："
                 "docs/_generated/dependency-graph.md"
             )
     try:
@@ -428,34 +413,47 @@ def _check_contract_drift(project_root: Path) -> list[dict[str, str]]:
             ("..." if len(problems) > 5 else ""))]
     return [_make_check(
         "contract_drift", "ok",
-        f"生成物 {len(_GENERATED_DOCS)} 个在册且带标记；manifest 登记测试文件齐备")]
+f"生成物 {len(_GENERATED_DOCS)} 个在册且带标记；manifest 登记测试文件齐备")]
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+def _check_host_runtime(project_root: Path) -> list[dict[str, str]]:
+    """宿主运行时诊断（C8）：基线环境指纹 + 登记面，各自复用单一真源（只读零子进程）。
+    基线同 ``check_test_baseline.py --diff``（``baseline_env.diff_env_gate``）；登记同
+    ``features.manifest.check``（函数内动态导入：doctor 依赖图为生成物面）；不依赖 tests/。
+    """
+    # 基线走 facts 唯一读取点；自行 read_text + json.loads 会破坏输入单一真源。
+    facts_mod = importlib.import_module("orchd.facts")
+    baseline = facts_mod.read_input(Path(project_root) / ".orchd", "baseline")
+    if baseline is None:
+        base = _make_check("baseline_env", "ok", "未登记测试基线（engine-only 资产）："
+                           "pre-push 门禁退化为要求全量全绿")
+    else:
+        try:
+            gate = importlib.import_module("orchd.guards.baseline_env")
+            reason, info = gate.diff_env_gate(baseline, Path(project_root))
+        except Exception as exc:  # noqa: BLE001 - INV-4a：判定异常转不可用项
+            base = _make_check_unavailable("baseline_env", exc, "基线环境指纹判定")
+        else:
+            keys = info.get("missing_env_keys") or info.get("differing_keys") or []
+            tail = {"env_missing": "；重录：python scripts/check_test_baseline.py --record "
+                                   ".orchd/test_baseline.json -- tests/",
+                    "ok": ""}.get(reason, "；本机与基线不可比，不参与新增失败判定")
+            base = _make_check("baseline_env", "ok" if reason == "ok" else "warn",
+                               f"基线环境指纹 reason={reason}"
+                               + (f"（{', '.join(keys)}）" if keys else "") + tail)
+    try:
+        registry = importlib.import_module("orchd.features.manifest").check()
+    except Exception as exc:  # noqa: BLE001 - INV-4a：判定异常转不可用项
+        return [base, _make_check_unavailable("registry_surface", exc, "登记面校验")]
+    c = registry.get("counts") or {}
+    summary = (f"模块 {c.get('modules')} / 命令 {c.get('commands')}"
+               f" / 特性 {c.get('features')}")
+    if registry.get("ok"):
+        return [base, _make_check("registry_surface", "ok", f"登记面一致（{summary}）")]
+    gaps = list(registry.get("remediation") or [])
+    return [base, _make_check("registry_surface", "fail",
+                              f"登记缺口 {len(gaps)} 项（{summary}）："
+                              + "；".join(gaps[:5]) + ("..." if len(gaps) > 5 else ""))]
 
 
 def _check_master_single_copy(project_root: Path) -> list[dict[str, str]]:
@@ -523,8 +521,6 @@ def _check_master_single_copy(project_root: Path) -> list[dict[str, str]]:
             "或在主工作树手工清理残留副本后重跑 claim",
         )
     ]
-
-
 
 
 def _check_in_review_worktree_integrity(

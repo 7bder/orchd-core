@@ -28,6 +28,7 @@ from orchd.guards import (
     guards_list_payload,
     load_guards_config,
 )
+from orchd.guards.baseline import baseline_kind_names, run_baseline
 
 __all__ = ("register",)
 
@@ -209,8 +210,20 @@ def _cmd_guards_init(args: argparse.Namespace) -> tuple[dict, int]:
     )
 
 
+def _cmd_guards_baseline(args: argparse.Namespace) -> tuple[dict, int]:
+    """``guards baseline init|check|update``：统一基线内核入口（check 只读）。"""
+    return run_baseline(
+        _project_root_from_cwd(),
+        command=args.baseline_command,
+        kind=args.kind,
+        path=getattr(args, "path", None),
+        force=bool(getattr(args, "force", False)),
+        reason=str(getattr(args, "reason", "") or ""),
+    )
+
+
 def register(subparsers: argparse._SubParsersAction) -> None:
-    """注册 ``guards`` 二级子命令组（list / check / init）。"""
+    """注册 ``guards`` 二级子命令组（list / check / init / baseline）。"""
     parser = subparsers.add_parser(
         "guards",
         help="宿主 guard 配置与检查：guards list / guards check <guard> / guards init",
@@ -256,3 +269,47 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         help="只打印将写入的配置，不落盘",
     )
     init_parser.set_defaults(func=_cmd_guards_init)
+
+    baseline_parser = sub.add_parser(
+        "baseline",
+        help="宿主基线内核：init / check / update（check 只读，update 必须带原因）",
+    )
+    baseline_sub = baseline_parser.add_subparsers(dest="baseline_command", metavar="<子命令>")
+    kind_choices = (*baseline_kind_names(), "all")
+
+    baseline_init = baseline_sub.add_parser(
+        "init", help="按当前工作区生成基线（已存在时默认拒绝，--force 才重写）"
+    )
+    baseline_init.add_argument(
+        "--kind", required=True, choices=baseline_kind_names(), help="基线 kind"
+    )
+    baseline_init.add_argument(
+        "--path", default=None, help="相对项目根的基线路径（默认按 kind 约定）"
+    )
+    baseline_init.add_argument("--force", action="store_true", help="已有基线时重建")
+    baseline_init.add_argument("--reason", default="", help="重建原因（--force 时必填）")
+    baseline_init.set_defaults(func=_cmd_guards_baseline)
+
+    baseline_check = baseline_sub.add_parser(
+        "check", help="只读检查基线（缺基线/损坏/平台键缺失/棘轮破坏均非零退出）"
+    )
+    baseline_check.add_argument(
+        "--kind", required=True, choices=kind_choices, help="基线 kind（all 表示逐个检查）"
+    )
+    baseline_check.add_argument(
+        "--path", default=None, help="相对项目根的基线路径（默认按 kind 约定）"
+    )
+    baseline_check.add_argument("--json", action="store_true", help="JSON 输出（默认即 JSON）")
+    baseline_check.set_defaults(func=_cmd_guards_baseline)
+
+    baseline_update = baseline_sub.add_parser(
+        "update", help="通过棘轮后原子更新基线（唯一写入口，必须带原因）"
+    )
+    baseline_update.add_argument(
+        "--kind", required=True, choices=baseline_kind_names(), help="基线 kind"
+    )
+    baseline_update.add_argument(
+        "--path", default=None, help="相对项目根的基线路径（默认按 kind 约定）"
+    )
+    baseline_update.add_argument("--reason", default="", help="更新原因（必填）")
+    baseline_update.set_defaults(func=_cmd_guards_baseline)

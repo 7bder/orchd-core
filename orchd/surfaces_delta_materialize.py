@@ -26,6 +26,7 @@ from orchd.surfaces_delta import (
     FaceConfig,
     MergedView,
     Problem,
+    edge_set_digest,
     face_config,
     load_snapshot,
     merged_view,
@@ -156,9 +157,10 @@ def materialize(
         # task-delta-integrity：零增量**不等于**快照与真源一致。原实现在此早退，
         # 未跟踪/未折叠的增量蒸发时既无折叠也无对拍（静默）。这里只做观测：
         # 计算真源与快照的差并随计划返回，不写盘、不删文件、不改变幂等语义。
+        # 补摘要落盘由 ``deps sync --point merge --apply``（trunk 显式同步）负责。
+        drift = _snapshot_drift(cfg, snapshot_document)
         return MaterializePlan(
-            face, snapshot_shown, delta_dir_shown, (), dry_run, False, (),
-            {}, _snapshot_drift(cfg, snapshot_document),
+            face, snapshot_shown, delta_dir_shown, (), dry_run, False, (), {}, drift
         )
     target = _materialize_target(cfg, view, snapshot_shown)
     changes = _table_diff(snapshot_document, target)
@@ -185,7 +187,13 @@ def _snapshot_drift(
         target = _truth_document(cfg, document)
     except ValueError:
         return ()
-    return tuple(_merged_drift(document, target))
+    drift = list(_merged_drift(document, target))
+    if document.get("inputs_digest") != target.get("inputs_digest"):
+        drift.append(
+            "inputs_digest: "
+            f"{document.get('inputs_digest')!r} -> {target.get('inputs_digest')!r}"
+        )
+    return tuple(drift)
 
 
 def _materialize_target(
@@ -327,6 +335,7 @@ def _truth_document(cfg: FaceConfig, base: Mapping[str, Any]) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "hard": hard,
         "delayed": delayed,
+        "inputs_digest": edge_set_digest(hard, delayed),
     }
     for name in _EXTENSION_TABLES:
         if name in base:

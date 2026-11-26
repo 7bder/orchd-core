@@ -70,13 +70,17 @@ def _pwsh_version(pwsh_path: str) -> str:
 def _check_hook_shell(project_root: Path | None) -> dict[str, str]:
     """hook 解释器能力项：missing → fail；degraded 记录 → warn；可用 → ok。
 
-    判定两路均复用 ``gitops.hook`` 域单一真源：:func:`probe_hook_runtime` 探测与
-    :func:`read_hook_runtime_degraded` 放行留痕。
+    路径解析与 :func:`orchd.subproc.resolve_hook_shell` **同源**（设计 D2：subproc /
+    doctor / conftest 三处共用单一 resolver，不再各自枚举 PATH / Git 候选路径）；
+    :func:`probe_hook_runtime` 只负责「解析到的解释器能否真正执行」的冒烟，两者
+    职责不重叠、无重复探测分支。
     """
     try:
         from orchd.gitops.hook.content import probe_hook_runtime
         from orchd.gitops.hook.paths import read_hook_runtime_degraded
+        from orchd.subproc import resolve_hook_shell
 
+        resolved_path, source = resolve_hook_shell()
         probe = probe_hook_runtime()
         degraded = (
             read_hook_runtime_degraded(Path(project_root))
@@ -85,28 +89,31 @@ def _check_hook_shell(project_root: Path | None) -> dict[str, str]:
     except Exception as exc:  # noqa: BLE001 - INV-4a：探测异常转不可用项
         return _make_check_unavailable(CAPABILITY_HOOK_SHELL, exc, "hook 运行时探测")
     shell = probe.get("shell")
+    # resolver 与 probe 同源：命中路径优先取 probe 的冒烟结果，source 补诊断。
+    resolved = resolved_path or shell or ""
     if not probe.get("ok"):
         if shell:
             # 解析到了解释器但冒烟失败：能力存在但不可靠 → degraded（warn 档）。
             return _make_check(
                 CAPABILITY_HOOK_SHELL, "warn",
-                f"hook 解释器 degraded（{shell}）：{probe.get('error', '')}"
+                f"hook 解释器 degraded（{shell}，source={source}）：{probe.get('error', '')}"
                 "；L3 越界校验（E020）不可靠。修复：设置 ORCHD_HOOK_SHELL 指向可用 sh"
                 "或重装 Git Bash 后重新 claim 重烘焙")
         return _make_check(
             CAPABILITY_HOOK_SHELL, "fail",
-            "hook 解释器 missing（PATH 无 sh 且未设置 ORCHD_HOOK_SHELL）：pre-commit "
-            "无法执行，L3 越界校验（E020）fail-open。修复：安装 Git for Windows 并确保 "
-            "sh 在 PATH，或设置 ORCHD_HOOK_SHELL=<sh 路径>")
+            f"hook 解释器 missing（source={source}；PATH 无 sh 且未设置 ORCHD_HOOK_SHELL）："
+            "pre-commit 无法执行，L3 越界校验（E020）fail-open。修复：安装 Git for Windows "
+            "并确保 sh 在 PATH，或设置 ORCHD_HOOK_SHELL=<sh 路径>")
     if degraded is not None:
         return _make_check(
             CAPABILITY_HOOK_SHELL, "warn",
-            f"hook 解释器可用（{shell}），但存在 degraded 认领记录"
+            f"hook 解释器可用（{resolved}，source={source}），但存在 degraded 认领记录"
             f"（task={degraded.get('task_id')}，recorded_at="
             f"{degraded.get('recorded_at')}）：hook 未重装重烘焙，E020 校验仍按声明降级。"
             "修复：重新 claim 任意任务即重烘焙并清除记录")
     return _make_check(
-        CAPABILITY_HOOK_SHELL, "ok", f"hook 解释器可用（{shell}）")
+        CAPABILITY_HOOK_SHELL, "ok",
+        f"hook 解释器可用（{resolved}，source={source}）")
 
 
 def _check_git_bash() -> dict[str, str]:

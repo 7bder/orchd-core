@@ -26,8 +26,13 @@ from orchd.ledger import _write_text_atomic
 from orchd.lockfile import ExclusiveFileLock
 from orchd.surfaces_delta import (
     DeltaError,
+    FaceConfig,
+    Stale,
+    Unknown,
     delta_template,
+    edge_set_digest,
     face_config as _delta_face_config,
+    freshness,
     load_snapshot,
     merged_view,
     partition_ast_edges,
@@ -101,6 +106,8 @@ def _document(
     doc["schema_version"] = 1
     doc["hard"] = hard
     doc["delayed"] = delayed
+    # 新鲜度键：AST 边集摘要（D2/D4）；与 inc 增量无关，仅 merge 物化与 trunk 重算落盘。
+    doc["inputs_digest"] = edge_set_digest(hard, delayed)
     doc.setdefault("wildcards", {})
     doc.setdefault("owner_notes", {"_global": {"reason": _OWNER_NOTE, "card": ""}})
     doc.setdefault("edge_notes", {})
@@ -323,6 +330,21 @@ def _cmd_deps_check(args: argparse.Namespace) -> tuple[dict, int]:
     )
     if document is None:
         return error or _error("unavailable", "deps check 不可用"), 2
+    # 先判新鲜度、再判内容（D4）：stale 只 warn + fix_command，内容漂移判据不变。
+    config = _face_config(project_root, deps_path, root_dir, package)
+    state = freshness(project_root, "deps", config)
+    if isinstance(state, Stale):
+        fresh_state = {
+            "status": "stale",
+            "reason": "inputs_digest_mismatch",
+            "expected": state.expected,
+            "actual": state.actual,
+            "fix_command": "python .orchd/__main__.py deps sync --point merge --apply",
+        }
+    elif isinstance(state, Unknown):
+        fresh_state = {"status": "unknown", "reason": state.reason}
+    else:
+        fresh_state = {"status": "fresh"}
     graph, drift = _drift(document, root_dir, package)
     if graph is None or drift is None:
         return drift or _error("unavailable", "deps check 不可用"), 2
@@ -335,11 +357,19 @@ def _cmd_deps_check(args: argparse.Namespace) -> tuple[dict, int]:
         "merged": not bool(getattr(args, "snapshot_only", False)),
         "deltas": delta_tasks,
         "drift": drift,
+        "freshness": {"face": "deps", **fresh_state},
         "counts": {
             "hard": sum(len(v) for v in graph.hard.values()),
             "delayed": sum(len(v) for v in graph.delayed.values()),
         },
     }
+    if fresh_state["status"] == "stale":
+        payload["warnings"] = [{
+            "check": "freshness",
+            "face": "deps",
+            "message": "deps 快照的 inputs_digest 与当前 AST 不一致（快照可能陈旧）",
+            **fresh_state,
+        }]
     return payload, 0 if payload["ok"] else 1
 
 
@@ -404,6 +434,41 @@ def _edge_delta(
     return added, removed
 
 
+def _apply_trunk(
+    project_root: Path,
+    deps_path: Path,
+    root_dir: Path,
+    package: str,
+    config: FaceConfig,
+) -> tuple[dict | None, dict | None]:
+    """trunk 整份重算落盘（锁 + CAS）；供普通 sync 与 merge 点补摘要复用。
+
+    返回 ``(doc, error)``：正常时 doc 非空、error 为空；CAS 冲突时 doc 为空、
+    error 为可直接返回的 ``_error`` 载荷。
+    """
+    config.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = ExclusiveFileLock(config.lock_path)
+    lock.acquire(blocking=True, timeout_s=30.0)
+    try:
+        for _ in range(_CAS_RETRIES):
+            digest = _file_digest(deps_path)
+            base, error = _read_base(project_root, deps_path, config)
+            if error is not None:
+                return None, error
+            doc = _document(root_dir, package, base=base)
+            if _file_digest(deps_path) != digest:
+                continue
+            _write(deps_path, doc)
+            return doc, None
+        return None, _error(
+            "cas_conflict",
+            f"deps.json 在 {_CAS_RETRIES} 次重试内持续被并发改写",
+            path=_display(deps_path, project_root),
+        )
+    finally:
+        lock.release()
+
+
 def _cmd_deps_sync(args: argparse.Namespace) -> tuple[dict, int]:
     """``deps sync``：默认只打印，``--apply`` 才写盘；``--point merge`` 走 materialize。"""
     project_root = _project_root_from_cwd()
@@ -438,8 +503,20 @@ def _cmd_deps_sync(args: argparse.Namespace) -> tuple[dict, int]:
                 "applied": plan.applied,
                 "deleted": list(plan.deleted),
                 "snapshot_changes": plan.snapshot_changes,
+                "drift": list(plan.drift),
             },
+            "refreshed": False,
         }
+        # D4：trunk 显式 merge 同步。零增量但有漂移（典型：直提 main 改源码后
+        # 摘要没跟上）时重算整份快照（含 inputs_digest）→ freshness 转 Fresh。
+        if args.apply and not plan.task_ids and plan.drift:
+            _doc, error = _apply_trunk(
+                project_root, deps_path, root_dir, package, config
+            )
+            if error is not None:
+                return error, 2
+            payload["written"] = True
+            payload["refreshed"] = True
         return payload, 0
     base, error = _read_base(project_root, deps_path, config)
     if error is not None:
@@ -492,28 +569,13 @@ def _cmd_deps_sync(args: argparse.Namespace) -> tuple[dict, int]:
         return payload, 0
 
     if args.apply:
-        config.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = ExclusiveFileLock(config.lock_path)
-        lock.acquire(blocking=True, timeout_s=30.0)
-        try:
-            for _ in range(_CAS_RETRIES):
-                digest = _file_digest(deps_path)
-                base, error = _read_base(project_root, deps_path, config)
-                if error is not None:
-                    return error, 2
-                doc = _document(root_dir, package, base=base)
-                if _file_digest(deps_path) != digest:
-                    continue
-                _write(deps_path, doc)
-                break
-            else:
-                return _error(
-                    "cas_conflict",
-                    f"deps.json 在 {_CAS_RETRIES} 次重试内持续被并发改写",
-                    path=_display(deps_path, project_root),
-                ), 2
-        finally:
-            lock.release()
+        refreshed_doc, error = _apply_trunk(
+            project_root, deps_path, root_dir, package, config
+        )
+        if error is not None:
+            return error, 2
+        assert refreshed_doc is not None
+        doc = refreshed_doc
     return {
         "ok": True,
         "command": "deps sync",

@@ -5,13 +5,13 @@
 
 ## 1. 分层概览
 
-- hard 图节点：353（全部 .py 382，含 45 个包入口）
+- hard 图节点：363（全部 .py 391，含 45 个包入口）
 - 层数：11（无依赖=0，沿 hard 边取 1 + max(依赖层)）
-- 各层节点数：0:66 / 1:81 / 2:59 / 3:30 / 4:53 / 5:34 / 6:16 / 7:9 / 8:2 / 9:2 / 10:1
-- 最大 SCC：4 节点（guards.docs / report.audit / report.landing / surfaces；hard 顶层环 0 个）
-- 边覆盖：hard 1005 / delayed 606 / 自身子孙 253 / wildcards 7（命中 2 条，0.1%）
-- 文件：337 个非包入口模块（预算 500 行/文件）
-- deps.json sha256：b0ff354ba2210c92a276045c7f7efe1719f69f329fd387ee34cfb528d5252175
+- 各层节点数：0:66 / 1:81 / 2:64 / 3:32 / 4:55 / 5:35 / 6:16 / 7:9 / 8:2 / 9:2 / 10:1
+- 最大 SCC：5 节点（coverage_baseline / guards.baseline / guards.baseline_env / guards.census_baseline / guards.stable_refs；hard 顶层环 0 个）
+- 边覆盖：hard 1029 / delayed 624 / 自身子孙 253 / wildcards 7（命中 2 条，0.1%）
+- 文件：346 个非包入口模块（预算 500 行/文件）
+- 依赖输入摘要（AST 边集）：sha256:e86d4cec23e26161c07df7078c880e4174d4f258444da9ad724d0bfdfb64030c
 
 ## 2. 逐模块影响面
 
@@ -37,18 +37,18 @@
 | `orchd/cli/commands/control/proposals.py` | 4 | 2 | - | - | 469/500 | no-anchor |
 | `orchd/cli/commands/control/register.py` | 4 | 0 | - | - | 268/500 | no-anchor |
 | `orchd/cli/commands/control/roundtrip.py` | 6 | 1 | - | - | 196/500 | no-anchor |
-| `orchd/cli/commands/deps.py` | 9 | 0 | tests/test_deps.py | orchd/cli/commands/deps.py | 577/500 | over-budget |
+| `orchd/cli/commands/deps.py` | 9 | 0 | tests/test_deps.py | orchd/cli/commands/deps.py | 639/500 | over-budget |
 | `orchd/cli/commands/design.py` | 10 | 0 | - | orchd/cli/commands/design.py | 952/500 | over-budget |
-| `orchd/cli/commands/docs.py` | 8 | 0 | tests/test_docs.py | orchd/cli/commands/docs.py | 623/500 | over-budget |
+| `orchd/cli/commands/docs.py` | 9 | 0 | tests/test_docs.py | orchd/cli/commands/docs.py | 658/500 | over-budget |
 | `orchd/cli/commands/draft.py` | 2 | 0 | tests/test_draft.py | orchd/cli/commands/draft.py | 94/500 | ok |
 | `orchd/cli/commands/features.py` | 1 | 0 | - | orchd/cli/commands/features.py | 52/500 | ok |
-| `orchd/cli/commands/guards.py` | 2 | 0 | - | orchd/cli/commands/guards.py | 258/500 | ok |
+| `orchd/cli/commands/guards.py` | 3 | 0 | - | orchd/cli/commands/guards.py | 315/500 | ok |
 | `orchd/cli/commands/ideas.py` | 8 | 0 | tests/test_cli_ideas.py | orchd/cli/commands/ideas.py | 367/500 | ok |
 | `orchd/cli/commands/init.py` | 12 | 2 | tests/test_cli_init.py | orchd/cli/commands/init.py | 370/500 | ok |
 | `orchd/cli/commands/lessons.py` | 5 | 0 | tests/test_cli_lessons.py | - | 263/500 | ok |
 | `orchd/cli/commands/line.py` | 2 | 0 | - | - | 53/500 | no-anchor |
 | `orchd/cli/commands/misc/commands.py` | 7 | 1 | - | - | 130/500 | no-anchor |
-| `orchd/cli/commands/misc/evidence.py` | 7 | 1 | - | - | 345/500 | no-anchor |
+| `orchd/cli/commands/misc/evidence.py` | 5 | 1 | - | - | 301/500 | no-anchor |
 | `orchd/cli/commands/misc/registration.py` | 3 | 0 | - | - | 143/500 | no-anchor |
 | `orchd/cli/commands/misc/storage.py` | 10 | 1 | - | - | 412/500 | no-anchor |
 | `orchd/cli/commands/package.py` | 2 | 0 | - | - | 48/500 | no-anchor |
@@ -65,27 +65,29 @@
 | `orchd/cli/manifest.py` | 0 | 4 | - | orchd/cli/manifest.py | 159/500 | ok |
 | `orchd/cli/parser.py` | 4 | 3 | - | orchd/cli/parser.py | 91/500 | ok |
 | `orchd/cli/skeleton.py` | 3 | 3 | - | - | 104/500 | no-anchor |
-| `orchd/constants.py` | 0 | 25 | tests/test_constants.py | - | 85/500 | ok |
+| `orchd/constants.py` | 0 | 29 | tests/test_constants.py | - | 97/500 | ok |
 | `orchd/contract_docs.py` | 1 | 1 | tests/test_contract_docs.py | - | 170/500 | ok |
 | `orchd/contracts/event_schema.py` | 0 | 3 | - | - | 80/500 | no-anchor |
 | `orchd/contracts/events.py` | 1 | 72 | - | - | 358/500 | no-anchor |
 | `orchd/contracts/responses.py` | 0 | 15 | - | - | 123/500 | no-anchor |
 | `orchd/contracts/task_schema.py` | 0 | 37 | - | - | 92/500 | no-anchor |
+| `orchd/coverage_baseline.py` | 6 | 1 | - | - | 296/500 | cycle |
 | `orchd/declare.py` | 3 | 4 | - | - | 562/500 | over-budget |
 | `orchd/definition_archive.py` | 2 | 4 | tests/test_definition_archive.py | - | 603/500 | over-budget |
-| `orchd/deps.py` | 0 | 7 | tests/test_deps.py | - | 613/500 | over-budget |
+| `orchd/deps.py` | 0 | 8 | tests/test_deps.py | - | 660/500 | over-budget |
 | `orchd/design/check.py` | 3 | 2 | - | - | 984/500 | over-budget |
 | `orchd/design/meta.py` | 0 | 2 | tests/test_design_meta.py | - | 260/500 | ok |
 | `orchd/design/policy.py` | 0 | 8 | - | - | 301/500 | no-anchor |
 | `orchd/design/reconcile.py` | 1 | 0 | tests/test_design_reconcile.py | - | 504/500 | over-budget |
 | `orchd/design/scaffold.py` | 4 | 0 | tests/test_design_scaffold.py | - | 296/500 | ok |
 | `orchd/design/service.py` | 10 | 1 | tests/test_design_service.py | - | 641/500 | over-budget |
-| `orchd/docs_manifest.py` | 1 | 10 | tests/test_docs_manifest.py | - | 538/500 | over-budget |
+| `orchd/docs_manifest.py` | 1 | 11 | tests/test_docs_manifest.py | - | 538/500 | over-budget |
 | `orchd/docsgen/__main__.py` | 0 | 0 | - | - | 10/500 | no-anchor |
 | `orchd/docsgen/blocks.py` | 1 | 0 | - | - | 176/500 | no-anchor |
-| `orchd/docsgen/generators.py` | 18 | 0 | - | - | 1208/500 | over-budget |
-| `orchd/doctor/checks_env.py` | 4 | 1 | - | - | 185/500 | no-anchor |
-| `orchd/doctor/checks_repo.py` | 11 | 1 | - | - | 751/500 | over-budget |
+| `orchd/docsgen/generators.py` | 19 | 0 | - | - | 1127/500 | over-budget |
+| `orchd/docsgen/merge_refresh.py` | 5 | 1 | - | - | 195/500 | no-anchor |
+| `orchd/doctor/checks_env.py` | 4 | 1 | tests/test_doctor_checks_env.py | - | 192/500 | ok |
+| `orchd/doctor/checks_repo.py` | 13 | 1 | - | - | 747/500 | over-budget |
 | `orchd/doctor/checks_runtime.py` | 7 | 1 | - | - | 823/500 | over-budget |
 | `orchd/doctor/checks_schema.py` | 3 | 2 | - | - | 69/500 | no-anchor |
 | `orchd/doctor/continuity.py` | 7 | 1 | - | - | 602/500 | over-budget |
@@ -107,8 +109,8 @@
 | `orchd/draft/payloads.py` | 8 | 1 | - | - | 326/500 | no-anchor |
 | `orchd/drift_closure.py` | 4 | 4 | tests/test_drift_closure.py | - | 981/500 | over-budget |
 | `orchd/errors.py` | 0 | 134 | tests/test_errors.py | - | 221/500 | ok |
-| `orchd/facts.py` | 3 | 6 | - | - | 671/500 | over-budget |
-| `orchd/features/manifest.py` | 1 | 2 | - | - | 488/500 | no-anchor |
+| `orchd/facts.py` | 4 | 8 | - | - | 688/500 | over-budget |
+| `orchd/features/manifest.py` | 1 | 2 | tests/test_features_manifest.py | - | 507/500 | over-budget |
 | `orchd/gate/rules.py` | 2 | 0 | - | orchd/gate/ | 555/500 | over-budget |
 | `orchd/gitops/_const.py` | 0 | 15 | - | - | 25/500 | no-anchor |
 | `orchd/gitops/_run.py` | 2 | 10 | - | - | 77/500 | no-anchor |
@@ -118,7 +120,7 @@
 | `orchd/gitops/guard/core.py` | 10 | 5 | - | - | 500/500 | no-anchor |
 | `orchd/gitops/guard/lifecycle.py` | 8 | 0 | - | - | 305/500 | no-anchor |
 | `orchd/gitops/guard/override.py` | 1 | 1 | - | - | 105/500 | no-anchor |
-| `orchd/gitops/guard/restore.py` | 4 | 3 | - | - | 209/500 | no-anchor |
+| `orchd/gitops/guard/restore.py` | 4 | 4 | - | - | 209/500 | no-anchor |
 | `orchd/gitops/guard/scope.py` | 5 | 1 | - | - | 162/500 | no-anchor |
 | `orchd/gitops/guard/write.py` | 9 | 1 | - | - | 471/500 | no-anchor |
 | `orchd/gitops/hook/active_gate.py` | 2 | 2 | - | orchd/gitops/hook/active_gate.py | 155/500 | ok |
@@ -162,21 +164,25 @@
 | `orchd/gitops_ops/output.py` | 0 | 0 | - | - | 140/500 | no-anchor |
 | `orchd/gitops_ops/reconcile.py` | 5 | 1 | - | - | 254/500 | no-anchor |
 | `orchd/gitops_ops/union.py` | 6 | 0 | - | - | 361/500 | no-anchor |
-| `orchd/guards/census.py` | 5 | 1 | - | - | 890/500 | over-budget |
-| `orchd/guards/config.py` | 0 | 0 | - | - | 714/500 | over-budget |
+| `orchd/guards/baseline.py` | 7 | 5 | - | - | 944/500 | cycle |
+| `orchd/guards/baseline_env.py` | 3 | 1 | tests/test_baseline_env.py | - | 207/500 | cycle |
+| `orchd/guards/census.py` | 6 | 2 | - | - | 985/500 | over-budget |
+| `orchd/guards/census_baseline.py` | 2 | 1 | - | - | 168/500 | cycle |
+| `orchd/guards/config.py` | 0 | 1 | - | - | 807/500 | over-budget |
 | `orchd/guards/deps.py` | 4 | 3 | tests/test_deps.py | - | 477/500 | ok |
 | `orchd/guards/discipline.py` | 1 | 0 | - | - | 315/500 | no-anchor |
 | `orchd/guards/docs.py` | 2 | 1 | tests/test_docs.py | - | 239/500 | cycle |
 | `orchd/guards/drift.py` | 3 | 0 | - | - | 373/500 | no-anchor |
-| `orchd/guards/e039_preflight.py` | 3 | 2 | tests/test_e039_preflight.py | - | 139/500 | ok |
+| `orchd/guards/e039_preflight.py` | 4 | 2 | tests/test_e039_preflight.py | - | 138/500 | ok |
 | `orchd/guards/generated.py` | 2 | 0 | - | - | 208/500 | no-anchor |
 | `orchd/guards/lanes.py` | 1 | 0 | - | - | 500/500 | no-anchor |
 | `orchd/guards/perf.py` | 1 | 0 | - | - | 341/500 | no-anchor |
 | `orchd/guards/pkg_contract.py` | 1 | 0 | tests/test_pkg_contract.py | - | 834/500 | over-budget |
 | `orchd/guards/release.py` | 2 | 2 | - | - | 245/500 | no-anchor |
 | `orchd/guards/release_policy.py` | 1 | 1 | - | - | 490/500 | no-anchor |
-| `orchd/guards/subdomain.py` | 2 | 0 | - | - | 357/500 | no-anchor |
-| `orchd/guide/digest.py` | 0 | 4 | - | - | 225/500 | no-anchor |
+| `orchd/guards/stable_refs.py` | 2 | 1 | tests/test_stable_refs.py | - | 125/500 | cycle |
+| `orchd/guards/subdomain.py` | 2 | 0 | - | - | 385/500 | no-anchor |
+| `orchd/guide/digest.py` | 0 | 6 | - | - | 225/500 | no-anchor |
 | `orchd/guide/e007.py` | 1 | 1 | - | - | 115/500 | no-anchor |
 | `orchd/guide/errors.py` | 6 | 0 | tests/test_errors.py | - | 582/500 | over-budget |
 | `orchd/guide/flow.py` | 7 | 0 | - | - | 502/500 | over-budget |
@@ -225,9 +231,10 @@
 | `orchd/lessons/storage.py` | 4 | 5 | - | - | 141/500 | no-anchor |
 | `orchd/lessons/text.py` | 3 | 3 | - | - | 132/500 | no-anchor |
 | `orchd/line.py` | 2 | 12 | - | - | 185/500 | no-anchor |
-| `orchd/line_ctx.py` | 3 | 38 | tests/test_line_ctx.py | - | 142/500 | ok |
+| `orchd/line_ctx.py` | 3 | 37 | tests/test_line_ctx.py | - | 142/500 | ok |
 | `orchd/line_sync.py` | 6 | 1 | tests/test_line_sync.py | - | 237/500 | ok |
 | `orchd/lockfile.py` | 2 | 29 | - | - | 682/500 | over-budget |
+| `orchd/metrics.py` | 1 | 6 | - | - | 207/500 | no-anchor |
 | `orchd/migrate.py` | 4 | 3 | tests/test_migrate.py | - | 354/500 | ok |
 | `orchd/milestone/constants.py` | 1 | 5 | tests/test_constants.py | - | 220/500 | ok |
 | `orchd/milestone/context.py` | 0 | 5 | - | - | 25/500 | no-anchor |
@@ -237,7 +244,7 @@
 | `orchd/milestone/probe.py` | 3 | 2 | - | - | 83/500 | no-anchor |
 | `orchd/milestone/table.py` | 3 | 1 | - | - | 81/500 | no-anchor |
 | `orchd/names.py` | 0 | 20 | tests/test_names.py | - | 58/500 | ok |
-| `orchd/nogit.py` | 8 | 12 | - | - | 479/500 | no-anchor |
+| `orchd/nogit.py` | 8 | 13 | - | - | 479/500 | no-anchor |
 | `orchd/onboard/_config.py` | 3 | 0 | - | - | 167/500 | no-anchor |
 | `orchd/onboard/bootstrap.py` | 2 | 0 | tests/test_bootstrap.py | - | 110/500 | ok |
 | `orchd/onboard/claim/execute.py` | 17 | 2 | - | - | 570/500 | cycle |
@@ -247,12 +254,12 @@
 | `orchd/onboard/claim/scope.py` | 4 | 1 | - | - | 143/500 | no-anchor |
 | `orchd/onboard/control.py` | 15 | 4 | tests/test_control.py | - | 1714/500 | over-budget |
 | `orchd/onboard/lifecycle/core/baseline.py` | 3 | 1 | - | - | 177/500 | no-anchor |
-| `orchd/onboard/lifecycle/core/entry_guard.py` | 12 | 2 | - | - | 850/500 | over-budget |
+| `orchd/onboard/lifecycle/core/entry_guard.py` | 12 | 2 | - | - | 842/500 | over-budget |
 | `orchd/onboard/lifecycle/core/finish.py` | 8 | 1 | - | - | 199/500 | no-anchor |
 | `orchd/onboard/lifecycle/core/orchestrator.py` | 16 | 0 | - | - | 307/500 | no-anchor |
 | `orchd/onboard/lifecycle/core/reconcile.py` | 4 | 1 | - | - | 228/500 | no-anchor |
 | `orchd/onboard/lifecycle/core/stages.py` | 18 | 1 | - | - | 869/500 | over-budget |
-| `orchd/onboard/lifecycle/core/verify.py` | 13 | 1 | - | - | 749/500 | over-budget |
+| `orchd/onboard/lifecycle/core/verify.py` | 12 | 1 | - | - | 680/500 | over-budget |
 | `orchd/onboard/lifecycle/guards.py` | 23 | 2 | - | - | 1157/500 | over-budget |
 | `orchd/onboard/lifecycle/regression.py` | 6 | 1 | - | - | 189/500 | no-anchor |
 | `orchd/onboard/lifecycle/rework.py` | 8 | 3 | - | - | 320/500 | no-anchor |
@@ -266,14 +273,14 @@
 | `orchd/package_closure.py` | 3 | 2 | - | - | 636/500 | over-budget |
 | `orchd/packages.py` | 3 | 3 | tests/test_packages.py | - | 118/500 | ok |
 | `orchd/parallel_face.py` | 0 | 6 | tests/test_parallel_face.py | - | 442/500 | ok |
-| `orchd/policy/limits.py` | 1 | 1 | tests/test_policy_limits.py | - | 494/500 | ok |
-| `orchd/policy/waivers.py` | 4 | 1 | tests/test_policy_waivers.py | - | 372/500 | ok |
+| `orchd/policy/limits.py` | 1 | 2 | tests/test_policy_limits.py | - | 682/500 | over-budget |
+| `orchd/policy/waivers.py` | 5 | 1 | tests/test_policy_waivers.py | - | 479/500 | ok |
 | `orchd/pool.py` | 5 | 16 | tests/test_pool.py | - | 504/500 | over-budget |
 | `orchd/red_items.py` | 3 | 1 | - | - | 420/500 | no-anchor |
 | `orchd/register_telemetry.py` | 2 | 2 | - | - | 174/500 | no-anchor |
 | `orchd/registry.py` | 2 | 3 | tests/test_registry.py | - | 78/500 | ok |
 | `orchd/registry_file.py` | 3 | 0 | - | - | 43/500 | no-anchor |
-| `orchd/repo_role.py` | 0 | 8 | tests/test_repo_role.py | - | 55/500 | ok |
+| `orchd/repo_role.py` | 0 | 9 | tests/test_repo_role.py | - | 55/500 | ok |
 | `orchd/report/acks.py` | 5 | 1 | - | - | 127/500 | no-anchor |
 | `orchd/report/audit.py` | 6 | 3 | - | - | 333/500 | cycle |
 | `orchd/report/checks.py` | 8 | 2 | - | - | 284/500 | no-anchor |
@@ -291,7 +298,7 @@
 | `orchd/review/history.py` | 3 | 3 | - | - | 583/500 | over-budget |
 | `orchd/review/identity.py` | 0 | 2 | - | - | 34/500 | no-anchor |
 | `orchd/review/merge_finalize.py` | 7 | 1 | - | - | 441/500 | no-anchor |
-| `orchd/review/merge_run.py` | 24 | 1 | tests/test_merge_run.py | - | 1279/500 | over-budget |
+| `orchd/review/merge_run.py` | 25 | 1 | tests/test_merge_run.py | - | 1179/500 | over-budget |
 | `orchd/review/precheck.py` | 8 | 1 | - | - | 281/500 | no-anchor |
 | `orchd/review/record.py` | 7 | 1 | - | - | 263/500 | no-anchor |
 | `orchd/review/request.py` | 5 | 0 | tests/test_request.py | - | 121/500 | ok |
@@ -299,7 +306,7 @@
 | `orchd/review/resolve_markers.py` | 1 | 1 | - | - | 76/500 | no-anchor |
 | `orchd/review/submit.py` | 19 | 0 | - | - | 613/500 | over-budget |
 | `orchd/schema_policy.py` | 1 | 5 | - | - | 85/500 | no-anchor |
-| `orchd/shared_entries.py` | 4 | 11 | - | - | 1228/500 | cycle |
+| `orchd/shared_entries.py` | 4 | 11 | - | - | 1230/500 | cycle |
 | `orchd/spec/declarations.py` | 2 | 9 | - | - | 289/500 | no-anchor |
 | `orchd/spec/path_state.py` | 0 | 1 | - | - | 230/500 | no-anchor |
 | `orchd/spec/quality.py` | 9 | 1 | - | - | 571/500 | over-budget |
@@ -313,26 +320,28 @@
 | `orchd/spec/verify_preview.py` | 4 | 3 | - | - | 267/500 | no-anchor |
 | `orchd/split/amend.py` | 10 | 1 | - | - | 246/500 | no-anchor |
 | `orchd/split/amend_admission.py` | 7 | 2 | - | - | 169/500 | no-anchor |
-| `orchd/split/amend_persist.py` | 11 | 6 | - | - | 472/500 | no-anchor |
+| `orchd/split/amend_persist.py` | 12 | 6 | - | - | 500/500 | no-anchor |
 | `orchd/split/amend_precheck.py` | 4 | 1 | - | - | 122/500 | no-anchor |
 | `orchd/split/amend_route_state.py` | 5 | 1 | - | - | 440/500 | no-anchor |
-| `orchd/split/amend_route_tasks.py` | 7 | 1 | - | - | 221/500 | no-anchor |
+| `orchd/split/amend_route_tasks.py` | 7 | 1 | - | - | 229/500 | no-anchor |
 | `orchd/split/common.py` | 1 | 3 | - | - | 42/500 | no-anchor |
 | `orchd/split/dry_run.py` | 0 | 0 | - | - | 144/500 | no-anchor |
 | `orchd/split/init.py` | 4 | 0 | - | - | 111/500 | no-anchor |
 | `orchd/split/log.py` | 0 | 1 | - | - | 32/500 | no-anchor |
 | `orchd/split/validate.py` | 2 | 3 | - | - | 71/500 | no-anchor |
+| `orchd/stable_refs.py` | 3 | 1 | tests/test_stable_refs.py | - | 262/500 | ok |
 | `orchd/storage/filesystem.py` | 6 | 4 | - | - | 287/500 | cycle |
 | `orchd/storage/sqlite.py` | 4 | 3 | - | - | 745/500 | over-budget |
-| `orchd/subdomain_census.py` | 1 | 2 | tests/test_subdomain_census.py | - | 534/500 | over-budget |
+| `orchd/subdomain_census.py` | 1 | 2 | tests/test_subdomain_census.py | - | 573/500 | over-budget |
 | `orchd/subpackage_guard.py` | 1 | 1 | - | - | 161/500 | no-anchor |
-| `orchd/subproc.py` | 0 | 5 | tests/test_subproc.py | - | 521/500 | over-budget |
+| `orchd/subproc.py` | 1 | 6 | tests/test_subproc.py | - | 634/500 | over-budget |
 | `orchd/surface_assembly.py` | 7 | 4 | tests/test_surface_assembly.py | - | 714/500 | over-budget |
-| `orchd/surface_writer.py` | 2 | 5 | - | - | 240/500 | no-anchor |
+| `orchd/surface_writer.py` | 2 | 6 | - | - | 240/500 | no-anchor |
 | `orchd/surfaces.py` | 5 | 18 | tests/test_surfaces.py | - | 2265/500 | cycle |
-| `orchd/surfaces_delta.py` | 1 | 6 | - | - | 475/500 | no-anchor |
-| `orchd/surfaces_delta_materialize.py` | 5 | 3 | - | - | 337/500 | no-anchor |
+| `orchd/surfaces_delta.py` | 2 | 8 | - | - | 528/500 | over-budget |
+| `orchd/surfaces_delta_materialize.py` | 5 | 3 | - | - | 346/500 | no-anchor |
 | `orchd/verify/coverage.py` | 1 | 3 | - | orchd/verify/ | 196/500 | ok |
+| `orchd/verify/decision.py` | 3 | 1 | - | orchd/verify/ | 76/500 | ok |
 | `orchd/verify/planner.py` | 4 | 2 | - | orchd/verify/ | 301/500 | cycle |
 | `orchd/verify/selection.py` | 0 | 4 | - | orchd/verify/ | 392/500 | ok |
 | `orchd/worktree/bindings.py` | 8 | 7 | - | - | 441/500 | no-anchor |
@@ -355,4 +364,4 @@
 | `orchd/worktree/recycle/remove.py` | 8 | 0 | - | - | 550/500 | over-budget |
 | `orchd/worktree/recycle/steps.py` | 5 | 1 | - | - | 975/500 | over-budget |
 
-> risk 汇总（共 337 行）：cycle 14 条（包入口不单独成行，成员见第 1 节）；no-anchor 191 条；over-budget 64 条；ok 68 条。
+> risk 汇总（共 346 行）：cycle 19 条（包入口不单独成行，成员见第 1 节）；no-anchor 190 条；over-budget 67 条；ok 70 条。

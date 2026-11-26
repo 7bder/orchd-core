@@ -19,6 +19,14 @@ import re
 from .amend_route_state import _amend_route_state_matrix
 from .amend_persist import AmendScope, normalize_scope
 
+
+def _route_conflict_fix_commands(conflicts: list[dict[str, Any]]) -> str:
+    """在途冲突的可执行收口命令（每个受影响卡/文件一行）。"""
+    return "\n".join(
+        f"orchd amend --task {conf['task_id']} --remove-files-to-edit {path}"
+        for conf in conflicts for path in conf["files"])
+
+
 def _amend_route_tasks(
     *,
     tasks: list[dict[str, Any]],
@@ -117,13 +125,13 @@ def _amend_route_tasks(
                             "files": sorted(overlap),
                         })
                 if conflicts:
+                    fix_commands = _route_conflict_fix_commands(conflicts)
                     conflict_warnings.append({
-                        "task_id": tid,
-                        "status": "new",
-                        "message": (
+                        "task_id": tid, "status": "new", "message": (
                             "新任务与在池任务存在文件冲突（warning，不阻断）："
                             f"{conflicts}。依赖链上共享文件为合法串行序列；"
-                            "其余冲突将由 request 依赖感知强制过滤与 claim E010 拦截"
+                            "其余冲突将由 request 依赖感知强制过滤与 claim E010 拦截；"
+                            "可执行修复：" + fix_commands
                         ),
                     })
             new_tasks.append(tid)

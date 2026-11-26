@@ -103,6 +103,98 @@ GUARD_NAMES: tuple[str, ...] = (
     "perf",
 )
 
+
+@dataclass(frozen=True)
+class GuardMetadata:
+    """单个宿主 guard 的只读盘点元数据（不参与判据，仅用于继承说明）。"""
+
+    purpose: str
+    default_mode: str
+    trigger: str
+    config_keys: tuple[str, ...] = ()
+    requires_baseline: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        """转成 ``guards list --json`` 的纯 dict 视图。"""
+        return {
+            "purpose": self.purpose,
+            "default_mode": self.default_mode,
+            "trigger": self.trigger,
+            "config_keys": list(self.config_keys),
+            "requires_baseline": self.requires_baseline,
+        }
+
+
+# 与 GUARD_NAMES 一一对应的宿主盘点视图；新增 guard 时必须同步补元数据。
+GUARD_METADATA: Mapping[str, GuardMetadata] = MappingProxyType(
+    {
+        "generated": GuardMetadata(
+            purpose="生成物与生成器输出一致",
+            default_mode=MODE_OFF,
+            trigger="done",
+            config_keys=("artifacts",),
+        ),
+        "census": GuardMetadata(
+            purpose="体量普查与只降不升棘轮",
+            default_mode=MODE_WARN,
+            trigger="done",
+            config_keys=("baseline", "roots", "file_max"),
+            requires_baseline=True,
+        ),
+        "docs": GuardMetadata(
+            purpose="锚点后 CHANGELOG 落地任务号",
+            default_mode=MODE_WARN,
+            trigger="done",
+            config_keys=("changelog", "anchor"),
+        ),
+        "discipline": GuardMetadata(
+            purpose="测试目录与 conftest 命名纪律",
+            default_mode=MODE_OFF,
+            trigger="done",
+            config_keys=("tests_dir", "conftest"),
+        ),
+        "deps": GuardMetadata(
+            purpose="依赖边与声明源一致",
+            default_mode=MODE_WARN,
+            trigger="done",
+        ),
+        "pkg_contract": GuardMetadata(
+            purpose="包布局、预算、DAG、公开面",
+            default_mode=MODE_OFF,
+            trigger="done",
+            config_keys=("packages",),
+        ),
+        "lanes": GuardMetadata(
+            purpose="车道台账与 CI 成员一致",
+            default_mode=MODE_OFF,
+            trigger="done",
+            config_keys=("ledger", "ci", "stable", "fast"),
+        ),
+        "subdomain": GuardMetadata(
+            purpose="未归属模块与共享入口登记",
+            default_mode=MODE_OFF,
+            trigger="done",
+            config_keys=("roots", "packages"),
+        ),
+        "drift": GuardMetadata(
+            purpose="镜像遗漏与 verify 覆盖登记测试",
+            default_mode=MODE_OFF,
+            trigger="done",
+            config_keys=("entries", "shared_entries"),
+        ),
+        "release": GuardMetadata(
+            purpose="发布就绪与发布策略证据",
+            default_mode=MODE_OFF,
+            trigger="release",
+        ),
+        "perf": GuardMetadata(
+            purpose="spawn/probe 预算普查",
+            default_mode=MODE_OFF,
+            trigger="ci",
+        ),
+    }
+)
+
 _TOP_LEVEL_KEYS = frozenset({"schema_version", "guards", "policy"})
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _EMPTY_OPTIONS: Mapping[str, Any] = MappingProxyType({})
@@ -552,6 +644,7 @@ def _guard_payload(cfg: GuardsConfig, entry: GuardEntry) -> dict[str, Any]:
         "mode": entry.mode,
         "effective_mode": effective["effective_mode"],
         "reason": reason,
+        "metadata": GUARD_METADATA[entry.name].as_dict(),
     }
     if effective["applied"]:
         payload["policy_applied"] = effective["applied"]

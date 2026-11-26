@@ -92,6 +92,5 @@
 - 设计绑定 → rules/design.md（L2/L3 先设计卡再实现卡；design check/link/note/exception/sync 全在此）
 
 ## Rules
-- One task per session. Exit after `python .orchd/__main__.py done`.
 - 引擎语义变更同步：新增状态 / 流程 / 规则文件 / 命令时须同步引导层三查（step 词表登记 / read-template 路由完备 / hint 与命令一致），详见 rules/review.md。
 - 认领角色按状态自动分流，身份由 `ORCHD_SESSION_ID` 与可选宿主对话码复合派生；自审见「禁绕过身份」红线。

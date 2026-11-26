@@ -76,6 +76,18 @@ ORCHD_SRC_DIR_ENV = "ORCHD_SRC_DIR"
 # task-guard-drift-done-closure（B1）：done 期「改动集缺镜像」闭环三档（warn 默认 / hard / off）。
 ORCHD_DRIFT_CLOSURE_ENV = "ORCHD_DRIFT_CLOSURE"
 
+# engine-red-noise-closeout C3（设计 §7）：覆盖基线 / 回归证据 / 稳定引用写通道的环境变量
+# 统一登记于此（单一真源）。消费方模块按常量名引用；字面量形态由 test_constants
+# 的现场扫描 + 各域行为测试双重锁定，漏登记即红。
+ORCHD_COVERAGE_JSON_ENV = "ORCHD_COVERAGE_JSON"
+ORCHD_COVERAGE_PLATFORM_ENV = "ORCHD_COVERAGE_PLATFORM"
+ORCHD_FULL_REGRESSION_EVIDENCE_ENV = "ORCHD_FULL_REGRESSION_EVIDENCE"
+ORCHD_FULL_REGRESSION_FILE_ENV = "ORCHD_FULL_REGRESSION_FILE"
+ORCHD_STABLE_REF_WRITE_ENV = "ORCHD_STABLE_REF_WRITE"
+# C1 环境预检严格档（真源 orchd/subproc.py 的 hook_shell_preflight）；登记于此供消费方
+# 按常量名引用，消除现场字面量造成的「未登记」假红。
+ORCHD_STRICT_ENV_ENV = "ORCHD_STRICT_ENV"
+
 # T3 特例：非环境变量，仅锁定 ledger ref 的契约名（见模块 docstring）
 ORCHD_LEDGER_REF_ENV = "ORCHD_LEDGER_REF"
 

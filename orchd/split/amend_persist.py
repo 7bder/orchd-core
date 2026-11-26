@@ -266,6 +266,9 @@ def _amend_persist(
                     ),
                 })
 
+    conflict_warnings.extend(_files_to_edit_over_hard_max_warnings(  # 体量预警，不阻断
+        tasks=tasks, changed_ids=_changed_ids, project_root=project_root))
+
     # task-decl-withdraw-channel：与上方「声明了但不存在的路径」对称的反向提示——
     # E-16（task-hostfix-pack-b）：仅当豁免**真冗余**（同任务 files_to_edit 内
     # 也有该文件，豁免已无对象）才告警。旧口径“存在即失效”与 E026 主用例矛盾：
@@ -391,6 +394,31 @@ def _amend_persist(
             ))
         store.update_checkpoint(store.replay())
     return quality_warnings, _exempted_terminal_warnings
+
+def _files_to_edit_over_hard_max_warnings(*, tasks, changed_ids, project_root):
+    """变更卡声明的既有文件已超 census 文件硬上限 → 可操作 warning（fail-open）。"""
+    try:
+        from orchd import policy
+        hard_max = int(policy.get("census.file_max_lines").hard_max)
+    except Exception:
+        return []
+
+    def _lines(rel):
+        try:
+            return len((project_root / rel).read_text("utf-8", errors="replace").splitlines())
+        except Exception:
+            return 0
+
+    return [
+        {"task_id": task.get(ID_FIELD, ""), "file": fp,
+         "type": "files_to_edit_over_hard_max", "lines": _lines(fp), "hard_max": hard_max,
+         "message": f"files_to_edit 声明的路径 '{fp}' 已 {_lines(fp)} 行，超过 census "
+                    f"硬上限 {hard_max} 行：该文件已超硬上限，本卡不得再加行；先拆分到新模块再改。"}
+        for task in tasks if task.get(ID_FIELD, "") in changed_ids
+        for fp in task.get(FILES_TO_EDIT_FIELD, []) or []
+        if _lines(fp) > hard_max
+    ]
+
 
 def _is_new_test_file_path(fp: str) -> bool:
     """声明路径是否为「待创建新测试文件」形态（task-pass9-amend-response-ux）。

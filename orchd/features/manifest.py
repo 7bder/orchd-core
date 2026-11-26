@@ -169,12 +169,12 @@ FEATURES: tuple[Feature, ...] = (
     ),
     Feature(
         id="guards",
-        title="宿主 guard 配置与只读检查（docs/deps/census 等评估器）",
-        engine_modules=("guards",),
+        title="宿主 guard 配置、只读检查与基线内核（init/check/update）",
+        engine_modules=("guards", "coverage_baseline", "stable_refs"),
         cli_commands=("guards",),
         host_artifacts=("shared/guards.json", "rules/"),
         host_behavior="full",
-        acceptance=("tests/test_host_guard_config.py",),
+        acceptance=("tests/test_host_guard_config.py", "tests/test_host_guard_baseline.py"),
     ),
     Feature(
         id="docs",
@@ -329,7 +329,7 @@ ENGINE_ONLY_MODULES: dict[str, str] = {
     "names": "运行时资产名/目录名真源，内部基座",
     "parallel_face": "共享核心面与子域并行面，并发基座",
     "storage": "存储后端（file/sqlite），账本持久化基座",
-    "subproc": "子进程封装，内部基座",
+    "subproc": "子进程封装，内部基座", "metrics": "派生度量内核（input_digest/compute），内部基座",
     "red_items": "红测项扫描（repo 内 pytest 收集），仅被 doctor/ops 诊断消费",
     "register_telemetry": "注册期遥测采样（本地计数器），无宿主可操作面",
 }
@@ -456,9 +456,28 @@ def check(modules: Sequence[str] | None = None,
          "host_reason": feature.host_reason, "host_alternative": feature.host_alternative}
         for feature in FEATURES if feature.host_behavior != "full"
     ]
+    # engine-red-noise-closeout C3（设计 §7）：缺口须给「缺哪项 / 在哪登记 / 跑哪条
+    # sync」的可操作报错，避免下一轮再靠人肉排查（与原返回字段并存，纯加法零回归）。
+    remediation: list[str] = []
+    for name in unmapped_modules:
+        remediation.append(
+            f"模块 {name} 未登记：加入 FEATURES[].engine_modules（宿主可操作特性）"
+            f"或 ENGINE_ONLY_MODULES（引擎内部件并写理由），然后跑 "
+            f"`python .orchd/__main__.py features check` 复核")
+    for name in unmapped_commands:
+        remediation.append(
+            f"命令 {name} 未登记：加入 FEATURES[].cli_commands 或 ENGINE_ONLY_COMMANDS，"
+            f"然后跑 `python .orchd/__main__.py features check` 复核")
+    for name in unknown_modules + unknown_commands:
+        remediation.append(
+            f"声明 {name} 已 stale（现网不存在）：从 FEATURES/ENGINE_ONLY 移除或补回实现，"
+            f"然后跑 `python .orchd/__main__.py features check` 复核")
+    for issue in schema_issues:
+        remediation.append(f"清单结构违规：{issue}；修正 FEATURES 声明后重跑 features check")
     return {
         "ok": not (unmapped_modules or unknown_modules or unmapped_commands
                    or unknown_commands or schema_issues),
+        "remediation": remediation,
         "manifest_version": FEATURE_MANIFEST_VERSION,
         "counts": {
             "modules": len(live_modules),

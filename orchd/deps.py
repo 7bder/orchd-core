@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 import orchd
 
@@ -440,17 +440,58 @@ def _package_of(path: Path, owner: str) -> str:
     return owner.rsplit(".", 1)[0] if "." in owner else ""
 
 
+def _iter_import_nodes(tree: ast.AST) -> Iterator[tuple[ast.Import | ast.ImportFrom, bool]]:
+    """按语句骨架下钻收集 ``Import`` / ``ImportFrom`` 及其「是否嵌套」标记。
+
+    只走模块 / 函数 / 类 / if / try / with / for / while / match 的语句块，不进
+    表达式子树：import 不可能出现在表达式内部，而表达式占全仓 AST 节点的绝大多数，
+    跳过它们能把同语义扫描的遍历量降低一个数量级（生成物新鲜度评估的冷启动成本）。
+    """
+    stack: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while stack:
+        node, nested = stack.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            yield node, nested
+            continue
+        inner = nested or isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        )
+        for block_attr in ("body", "orelse", "finalbody"):
+            block = getattr(node, block_attr, None)
+            if isinstance(block, list):
+                stack.extend((child, inner) for child in block)
+        for handler in getattr(node, "handlers", None) or ():
+            stack.append((handler, inner))
+        for case in getattr(node, "cases", None) or ():
+            stack.append((case, inner))
+
+
 def _targets_of(root: Path, path: Path, root_package: str) -> dict[str, set[bool]]:
     """owner 的每个目标 → 出现位置集合（``True`` = 顶层 import）。
 
     ``root_package`` 是扫描根对应的包名（引擎为 ``orchd``；宿主可为任意包名），
     绝对导入按该前缀识别并剥离，相对导入按该前缀展开；缺省由根目录名派生。
+
+    结果按 ``(root, path, mtime)`` 进程级缓存：done / doctor 会在同一进程内多次评估
+    AST 边集，文件未变时不再重复解析（``mtime`` 变更即失效，无需显式清理）。
     """
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    owner = _owner_of(root, path)
-    package = _package_of(path, owner)
+    return _targets_of_cached(
+        str(root), str(path), path.stat().st_mtime_ns, root_package
+    )
+
+
+@lru_cache(maxsize=4096)
+def _targets_of_cached(
+    root: str, path: str, _mtime_ns: int, root_package: str
+) -> dict[str, set[bool]]:
+    """``_targets_of`` 的解析本体；``_mtime_ns`` 只作缓存键（文件变更即失效）。"""
+    base = Path(root)
+    file = Path(path)
+    tree = ast.parse(file.read_text(encoding="utf-8"))
+    owner = _owner_of(base, file)
+    package = _package_of(file, owner)
     parts = package.split(".") if package else []
-    known = _known_submodules(str(root))
+    known = _known_submodules(root)
     prefix = root_package + "."
     out: dict[str, set[bool]] = {}
 
@@ -461,38 +502,30 @@ def _targets_of(root: Path, path: Path, root_package: str) -> dict[str, set[bool
             name = name[len(prefix):]
         out.setdefault(name, set()).add(not nested)
 
-    def visit(node: ast.AST, nested: bool) -> None:
-        for child in ast.iter_child_nodes(node):
-            inner = nested or isinstance(
-                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-            )
-            if isinstance(child, ast.Import):
-                for alias in child.names:
-                    if alias.name == root_package or alias.name.startswith(prefix):
-                        add(alias.name, inner)
-            elif isinstance(child, ast.ImportFrom):
-                if child.module is not None and (
-                    child.module == root_package
-                    or child.module.startswith(prefix)
-                ):
-                    add(child.module, inner)
-                    if child.module == root_package:
-                        for alias in child.names:
-                            if alias.name in known:
-                                add(prefix + alias.name, inner)
-                elif child.level > 0:
-                    up = child.level - 1
-                    base = parts[: len(parts) - up] if up else parts
-                    if child.module:
-                        add(prefix + ".".join(base + [child.module]), inner)
-                    else:
-                        for alias in child.names:
-                            candidate = ".".join(base + [alias.name])
-                            if _module_exists(root, candidate):
-                                add(prefix + candidate, inner)
-            visit(child, inner)
-
-    visit(tree, False)
+    for node, nested in _iter_import_nodes(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == root_package or alias.name.startswith(prefix):
+                    add(alias.name, nested)
+            continue
+        if node.module is not None and (
+            node.module == root_package or node.module.startswith(prefix)
+        ):
+            add(node.module, nested)
+            if node.module == root_package:
+                for alias in node.names:
+                    if alias.name in known:
+                        add(prefix + alias.name, nested)
+        elif node.level > 0:
+            up = node.level - 1
+            base_parts = parts[: len(parts) - up] if up else parts
+            if node.module:
+                add(prefix + ".".join(base_parts + [node.module]), nested)
+            else:
+                for alias in node.names:
+                    candidate = ".".join(base_parts + [alias.name])
+                    if _module_exists(base, candidate):
+                        add(prefix + candidate, nested)
     return out
 
 
@@ -534,6 +567,20 @@ def ast_edges(
             for target, flags in _targets_of(base, path, root_package).items()
         }
     return out
+
+
+def count_self_edges(edges: Mapping[str, Iterable[str]]) -> int:
+    """统计 ``ast_edges`` 边集里的自身 / 子孙边数（owner → owner 或 owner.*）。
+
+    ``edges`` 与 :func:`ast_edges` 的返回同形（``owner -> 目标集合``）；纯函数，
+    让依赖图生成器复用已解析的边集，避免为同一计数再解析一遍全部源文件。
+    """
+    return sum(
+        1
+        for owner, targets in edges.items()
+        for target in targets
+        if target == owner or target.startswith(owner + ".")
+    )
 
 
 def undeclared_edges(

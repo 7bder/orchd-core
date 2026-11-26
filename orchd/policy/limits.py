@@ -46,11 +46,18 @@ from orchd.constants import (
 __all__ = (
     "LIMITS",
     "LIMIT_KINDS",
+    "RATCHET_BLOCK",
+    "RATCHET_OK",
+    "RATCHET_STATUSES",
+    "RATCHET_WAIVER_REQUIRED",
+    "RATCHET_WARN",
     "Limit",
+    "RatchetDecision",
     "as_dict",
     "check",
     "check_limits",
     "get",
+    "ratchet_decide",
     "render_markdown",
     "value",
 )
@@ -328,6 +335,41 @@ LIMITS: dict[str, Limit] = {
         doc_anchor=".orchd/shared/conventions.md",
         description="file_census 单类行数上限",
     ),
+    # task-ratchet-tiered：分级棘轮的噪声带（默认 0 = 只降不升）。只有显式
+    # 放宽阈值才允许非零噪声带，且仍受各域 ``hard_max`` 硬顶约束。
+    "ratchet.census_noise_lines": Limit(
+        name="ratchet.census_noise_lines",
+        default=0,
+        hard_max=50,
+        unit="lines",
+        waiver_required=False,
+        doc_anchor=".orchd/shared/conventions.md",
+        description="census 文件/总量增长判 ok 的噪声带（默认 0；仅抑制抖动噪声）",
+        min_value=0,
+    ),
+    "ratchet.coverage_noise_pct": Limit(
+        name="ratchet.coverage_noise_pct",
+        default=0.1,
+        hard_max=5,
+        unit="%",
+        waiver_required=False,
+        doc_anchor="docs/runtime-spec.md",
+        description=(
+            "覆盖率下限判定的统计抖动噪声带（对齐 "
+            "scripts/check_coverage_baseline.py 的 tolerance）"
+        ),
+        min_value=0,
+    ),
+    "ratchet.verify_noise_s": Limit(
+        name="ratchet.verify_noise_s",
+        default=0,
+        hard_max=60,
+        unit="s",
+        waiver_required=False,
+        doc_anchor=".orchd/rules/verify.md",
+        description="verify 预算增长判 ok 的噪声带（默认 0）",
+        min_value=0,
+    ),
     "session.ttl_minutes": Limit(
         name="session.ttl_minutes",
         default=1440,
@@ -391,6 +433,152 @@ def get(name: str) -> Limit:
 def value(name: str) -> float:
     """按名取生效值（消费点接线用；env 覆盖语义同 :func:`get`）。"""
     return get(name).default
+
+
+RATCHET_OK = "ok"
+RATCHET_WARN = "warn"
+RATCHET_WAIVER_REQUIRED = "waiver_required"
+RATCHET_BLOCK = "block"
+RATCHET_STATUSES: frozenset[str] = frozenset(
+    {RATCHET_OK, RATCHET_WARN, RATCHET_WAIVER_REQUIRED, RATCHET_BLOCK}
+)
+
+
+@dataclass(frozen=True)
+class RatchetDecision:
+    """一次棘轮判定的纯结果（census / coverage / verify 共用）。
+
+    ``status`` 四态：``ok``（未增长或落在噪声带内）/ ``warn``（读路径增长提示，
+    不阻断只读检查）/ ``waiver_required``（写路径增长，须有效 waiver）/
+    ``block``（越过 ``hard_max``，waiver 也不放行）。
+    """
+
+    kind: str
+    old: float
+    new: float
+    status: str
+    direction: str
+    growth: float
+    noise_band: float
+    hard_limit: float | None
+    waived: bool
+    next_action: str
+
+    def as_dict(self) -> dict[str, Any]:
+        """机器可读形态（报告 / CLI JSON 复用；键序稳定）。"""
+        return {
+            "kind": self.kind,
+            "old": self.old,
+            "new": self.new,
+            "status": self.status,
+            "direction": self.direction,
+            "growth": self.growth,
+            "noise_band": self.noise_band,
+            "hard_limit": self.hard_limit,
+            "waived": self.waived,
+            "next_action": self.next_action,
+        }
+
+
+def _default_noise_band(kind: str) -> float:
+    """按域名取注册表噪声带；未登记域名回退 0（只降不升的默认口径）。"""
+    if kind.startswith("census."):
+        return float(value("ratchet.census_noise_lines"))
+    if kind.startswith("coverage."):
+        return float(value("ratchet.coverage_noise_pct"))
+    if kind.startswith("verify."):
+        return float(value("ratchet.verify_noise_s"))
+    return 0.0
+
+
+def ratchet_decide(
+    kind: str,
+    old: float,
+    new: float,
+    context: Mapping[str, Any] | None = None,
+) -> RatchetDecision:
+    """统一分级棘轮判定（纯函数，不读盘、不写账本、不抛业务异常）。
+
+    Args:
+        kind: 阈值名（登记过的名字从 :data:`LIMITS` 取 ``hard_max``；
+            未登记的名字须由 ``context`` 给出硬边界）。
+        old: 基线值；``new``: 本次实测/拟写入值。
+        context: 可选项——
+            ``direction``：``"up"``（默认，变大即放宽，如行数/预算）或
+            ``"down"``（变小即放宽，如覆盖率下限）；
+            ``noise_band``：覆盖默认噪声带；``hard_max`` / ``hard_min``：
+            覆盖注册表硬边界（显式 ``None`` 表示无硬边界）；
+            ``write``：True 表示写基线路径（增长需 waiver），False 为读路径
+            （只 warn）；``waived``：调用方已校验到有效 waiver；
+            ``waiver_command``：申请命令提示。
+
+    Returns:
+        :class:`RatchetDecision`；``status`` 必在 :data:`RATCHET_STATUSES` 中。
+    """
+    ctx: Mapping[str, Any] = context or {}
+    direction = str(ctx.get("direction", "up"))
+    if direction not in ("up", "down"):
+        raise ValueError(f"ratchet direction 须为 up/down（当前 {direction!r}）")
+    old_v = float(old)
+    new_v = float(new)
+    growth = new_v - old_v if direction == "up" else old_v - new_v
+    band = ctx.get("noise_band")
+    noise_band = float(band) if band is not None else _default_noise_band(kind)
+    if "hard_max" in ctx or "hard_min" in ctx:
+        raw_hard = ctx.get("hard_max") if direction == "up" else ctx.get("hard_min")
+        hard_limit = float(raw_hard) if raw_hard is not None else None
+    else:
+        limit = LIMITS.get(kind)
+        if limit is None:
+            hard_limit = None
+        elif direction == "up":
+            hard_limit = float(limit.hard_max)
+        else:
+            hard_limit = float(limit.min_value) if limit.min_value is not None else 0.0
+    waived = bool(ctx.get("waived", False))
+    write = bool(ctx.get("write", False))
+    command = str(
+        ctx.get("waiver_command")
+        or f"orchd policy waive --kind {kind} --target <...> --reason <...>"
+    )
+    beyond_hard = hard_limit is not None and (
+        new_v > hard_limit if direction == "up" else new_v < hard_limit
+    )
+    # 历史基线可能已高于后来收紧的 hard_max；此类条目只允许**按原样重算**
+    # （new 不比 old 更差），任何继续放宽仍判 block，避免硬顶被存量条目穿透。
+    was_beyond = hard_limit is not None and (
+        old_v > hard_limit if direction == "up" else old_v < hard_limit
+    )
+    unchanged_legacy = was_beyond and (
+        new_v <= old_v if direction == "up" else new_v >= old_v
+    )
+    if beyond_hard and not unchanged_legacy:
+        status = RATCHET_BLOCK
+        next_action = f"超出硬上限 {hard_limit:g}，waiver 也不放行"
+    elif growth <= noise_band:
+        status = RATCHET_OK
+        next_action = "未增长或落在噪声带内"
+    elif waived:
+        status = RATCHET_OK
+        next_action = "已由有效 waiver 放行"
+    elif write:
+        status = RATCHET_WAIVER_REQUIRED
+        next_action = command
+    else:
+        status = RATCHET_WARN
+        next_action = f"增长 {growth:g} 超出噪声带 {noise_band:g}；写基线须 waiver：{command}"
+    return RatchetDecision(
+        kind=kind,
+        old=old_v,
+        new=new_v,
+        status=status,
+        direction=direction,
+        growth=growth,
+        noise_band=noise_band,
+        hard_limit=hard_limit,
+        waived=waived,
+        next_action=next_action,
+    )
 
 
 def as_dict(limit: Limit) -> dict[str, Any]:

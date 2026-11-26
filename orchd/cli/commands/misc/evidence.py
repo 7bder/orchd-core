@@ -27,12 +27,13 @@ def _write_regression_evidence(
 ) -> Path:
     """纯写盘：把一次**真跑过的全量回归**通过证据写到 ``.orchd/_full_regression.json``。
 
-    与 ``_commit_regression_evidence`` 的分工是本卡的单一真源边界：写盘可被非引擎
-    脚本（``scripts/check_test_baseline.py --record``）复用，提交仍只由引擎执行
-    （红线：git 写只走引擎）。调用方负责保证 ``last_pass_commit`` 对应的运行是
-    全量等价且零失败——本函数不校验、不猜，避免把子集运行写成「全量已过」。
+    证据已出库（design D5 / task-release-evidence-digest）：文件由 ``.gitignore``
+    忽略，本函数只写盘、不提交；门禁按 ``code_digest`` + 祖先判定覆盖，元数据提交
+    不再使证据失效。CI / 异机可经 ``ORCHD_FULL_REGRESSION_EVIDENCE`` 指向 artifact。
 
-    返回写入路径；payload 字段与 ``full-regression`` 命令保持同源。
+    调用方负责保证 ``last_pass_commit`` 对应的运行是全量等价且零失败——本函数
+    不校验、不猜，避免把子集运行写成「全量已过」。返回写入路径；payload 字段与
+    ``full-regression`` 命令保持同源。
     """
     from datetime import datetime, timezone
 
@@ -56,52 +57,17 @@ def _write_regression_evidence(
 
 
 def _commit_regression_evidence(project_root: Path) -> dict:
-    """把刚写入的 ``.orchd/_full_regression.json`` 随同提交到 default 分支。
+    """**已停用**：证据出库后不再有任何自动提交路径（保留符号供契约面过渡）。
 
-    为什么必须由引擎提交：该文件被 ``.gitignore`` 以 ``!.orchd/_full_regression.json``
-    反忽略入库（task-regression-evidence-in-repo，4dddf264「回归证据入库可审」）。
-    写盘而不提交会同时造成两件事——① HEAD 读到的仍是上一版 ``last_pass_commit``，
-    ``sync_orchd_core.sh`` 的发版覆盖检查据旧值判定；② 这条**已跟踪**改动使下一次
-    intake/amend/idea propose/claim 的前置守卫判脏（实踩：``idea propose`` 返回
-    ``reason=dirty_workspace``、``dirty_files=[".orchd/_full_regression.json"]``）。
-    非 default 分支只写盘不提交，降级为可检索的 ``not_on_main``（对齐 amend/intake
-    口径，不把发版证据提交到任务分支的 diff 里）。detached HEAD 同样只写盘不提交
-    （``detached_head``：该状态下的提交没有任何分支指向、任何分支都读不到，报
-    「已入库」是假陈述——审查四态之「空输入」）。git 缺失 / 非仓库由
-    ``_probe_git_repo_ready`` 先行结构化降级，不与 ``detached_head`` 混为一谈。
+    design D5 / task-release-evidence-digest 删除了「全量通过就把证据提交进
+    default 分支」的旧行为：证据文件被 ``.gitignore`` 忽略，提交它只会把 HEAD
+    推过 ``last_pass_commit``（旧门禁据此判红）。现在写盘即完成，不再调用本函数。
     """
-    from orchd.gitops import _probe_git_repo_ready, ensure_committed, get_current_branch
-    from orchd.line_ctx import resolve_trunk_for
-
-    probe = _probe_git_repo_ready(project_root)
-    if probe is not None:
-        return probe
-    branch = get_current_branch(project_root)
-    trunk = resolve_trunk_for(project_root)
-    if branch is None:
-        return {
-            "performed": False,
-            "reason": "detached_head",
-            "hint": (
-                "当前是 detached HEAD（无分支指向）：提交只会落在游离提交上，"
-                "记录已写盘未提交；请先 checkout default 分支再跑全量"
-            ),
-        }
-    if branch != trunk:
-        return {
-            "performed": False,
-            "reason": "not_on_main",
-            "branch": branch,
-            "hint": (
-                f"回归证据仅在 default（{trunk}）分支入库；"
-                f"当前 {branch}，记录已写盘未提交"
-            ),
-        }
-    return ensure_committed(
-        project_root,
-        [".orchd/_full_regression.json"],
-        "chore(regression): 刷新全量回归证据（orchd full-regression）",
-    )
+    return {
+        "performed": False,
+        "reason": "evidence_out_of_repo",
+        "hint": "证据已出库：仅写盘，不再自动提交（design D5）",
+    }
 
 
 # 「按设计就不提交」的降级原因（不发假绿告警）；不在此列且 performed=false 即
@@ -161,7 +127,6 @@ def _cmd_full_regression(args) -> tuple[dict, int]:
     )
 
     project_root = Path(args.path).resolve() if args.path else Path.cwd()
-    orchd_dir = project_root / ".orchd"
     # basetemp 出仓到系统临时目录（task-release-chain-hardening）：若落在项目内，
     # pytest tmp_path 进入仓库会污染 canonical root 解析（实测 140 failed）。
     basetemp = Path(tempfile.gettempdir()) / "orchd-fullreg-basetemp"
@@ -208,7 +173,7 @@ def _cmd_full_regression(args) -> tuple[dict, int]:
         ["git", "rev-parse", "HEAD"], cwd=str(project_root),
         capture_output=True, encoding="utf-8", errors="replace",
     ).stdout.strip()
-    _write_regression_evidence(
+    evidence_path = _write_regression_evidence(
         project_root,
         last_pass_commit=head,
         command=(
@@ -216,26 +181,17 @@ def _cmd_full_regression(args) -> tuple[dict, int]:
             "-n 8 --max-worker-restart=5"
         ),
     )
-    commit_result = _commit_regression_evidence(project_root)
     response = {
         "ok": True,
         "last_pass_commit": head,
-        "commit": commit_result,
         "elapsed_seconds": reg_elapsed,
         "output_summary": _verify_output_summary(
             reg_result.stdout, reg_result.stderr),
-        "note": f"已写入 {orchd_dir / FULL_REGRESSION_FILE}",
+        "note": f"已写入 {evidence_path}（证据出库：不自动提交）",
         # task-milestone-check-gate：本次记录是 M1（单机内核冻结）B 组判据的输入，
         # 刷新后可直接查门禁（避免"刷了记录却不知道下一步判什么"）。
         "milestone_gate": "python .orchd/__main__.py milestone-check freeze",
     }
-    # 假绿防线：提交被拦（E020/E017 等）而命令仍回 ok=true 时，除响应里的结构化
-    # commit 字段外再给一个可按原因检索的 warning + stderr 可见性。
-    if not commit_result.get("performed") and (
-        commit_result.get("reason") not in _EVIDENCE_NONCOMMIT_OK
-    ):
-        response["warning"] = "regression_evidence_not_committed"
-        _warn_evidence_not_committed(commit_result)
     return response, 0
 
 

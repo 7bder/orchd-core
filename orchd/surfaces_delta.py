@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import orchd.deps as deps_query
+from orchd.metrics import Fresh, Stale, Unknown, input_digest
 
 __all__ = (
     "DEPS_FACE",
@@ -33,10 +34,16 @@ __all__ = (
     "DeltaFile",
     "DeltaLoad",
     "FaceConfig",
+    "Fresh",
     "MergedView",
     "Problem",
+    "Stale",
+    "Unknown",
+    "ast_edge_digest",
     "delta_template",
+    "edge_set_digest",
     "face_config",
+    "freshness",
     "load_deltas",
     "load_snapshot",
     "merged_view",
@@ -466,6 +473,52 @@ def partition_ast_edges(
         {owner: sorted(targets) for owner, targets in sorted(hard.items())},
         {owner: sorted(targets) for owner, targets in sorted(delayed.items())},
     )
+
+
+def edge_set_digest(
+    hard: Mapping[str, Iterable[str]], delayed: Mapping[str, Iterable[str]]
+) -> str:
+    """hard / delayed 两张表的边集摘要（AST 边集 canonical，与 commit 无关）。"""
+    edges = [
+        (owner, target)
+        for table in (hard, delayed)
+        for owner, targets in table.items()
+        for target in targets
+    ]
+    return input_digest(Path("."), edges)
+
+
+def ast_edge_digest(root: str | Path, config: FaceConfig | None = None) -> str:
+    """按当前 AST 现算边集摘要（``root`` 仅用于定位扫描根，不读文件字节）。"""
+    cfg = config or face_config(root, DEPS_FACE)
+    hard, delayed = partition_ast_edges(
+        deps_query.ast_edges(root=cfg.root_dir, package=cfg.package)
+    )
+    return edge_set_digest(hard, delayed)
+
+
+def freshness(
+    root: str | Path,
+    face: str = DEPS_FACE,
+    config: FaceConfig | None = None,
+) -> Fresh | Stale | Unknown:
+    """面快照新鲜度：``inputs_digest`` 与当前 AST 边集比对（只读，不写盘）。
+
+    - 快照缺失 / 无 ``inputs_digest`` / 不可读 → :class:`Unknown`（降级，不误判）；
+    - 一致 → :class:`Fresh`；不一致 → :class:`Stale`（基线可能陈旧，仅 warn）。
+    """
+    cfg = config or face_config(root, face)
+    try:
+        snapshot = load_snapshot(root, face, cfg)
+    except DeltaError as exc:
+        return Unknown(reason=f"snapshot_unavailable:{exc.reason}")
+    recorded = snapshot.get("inputs_digest") if isinstance(snapshot, Mapping) else None
+    if not isinstance(recorded, str) or not recorded:
+        return Unknown(reason="no_inputs_digest")
+    expected = ast_edge_digest(root, cfg)
+    if expected == recorded:
+        return Fresh()
+    return Stale(expected=expected, actual=recorded)
 
 
 def _display(path: Path, root: Path) -> str:

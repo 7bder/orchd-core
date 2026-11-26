@@ -887,7 +887,7 @@ def compare_generated_artifacts(
     * ``stale_artifacts``：内容不一致的产物路径（仓库相对）；
     * ``degradates``：生成器求值 / 磁盘读取失败、或总耗时超 ``budget_s`` 的留痕条目
       （超预算时 ``stale_artifacts`` 清空 = 全部降级 warn-only，不阻断）；
-    * ``elapsed_s``：``time.perf_counter`` 实测总耗时。
+    * ``elapsed_s``：``time.process_time``（CPU）实测总耗时。
 
     只读纪律：只读 ``pairs`` 声明的产物路径，不遍历目录树、不起子进程。
     """
@@ -896,7 +896,7 @@ def compare_generated_artifacts(
     degradates: list[dict[str, Any]] = []
     if project_root is None:
         return [], degradates, 0.0
-    start = time.perf_counter()
+    start = time.process_time()
     stale: list[str] = []
     for artifact, generator in pairs:
         try:
@@ -913,7 +913,7 @@ def compare_generated_artifacts(
             continue
         if expected != disk:
             stale.append(artifact)
-    elapsed = time.perf_counter() - start
+    elapsed = time.process_time() - start
     if elapsed > budget_s:
         degradates.append(
             {
@@ -954,7 +954,7 @@ def generated_stale_gaps(
     * ``gaps``：新鲜度命中（klass=``generated``，属硬触发类；warn 档仍只留痕）；
     * ``degradates``：留痕条目（生成器不可读 / 单产物求值或读取异常 /
       **成本超限**——超限时全部命中降级为 warn-only 并在此留痕，不阻断）；
-    * ``elapsed_s``：``time.perf_counter`` 实测总耗时（调用方可断言预算）。
+    * ``elapsed_s``：``time.process_time``（CPU）实测总耗时（调用方可断言预算）。
 
     只读纪律：仅读 ``GENERATORS`` 键对应的已知产物路径，不遍历目录树、不起子进程。
     """

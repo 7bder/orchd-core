@@ -157,3 +157,70 @@
   `policy … --from-report` 已恢复登记，并由 `docs write --changed
   orchd/cli/manifest.py` 同步 `docs/user-manual.md` / `docs/runtime-spec.md` /
   `README.md` 三处生成块（本卡声明域内，随 done 自动提交）。
+
+## 8. 宿主 guard 盘点（task-host-guard-inventory-20261123）
+
+11 个宿主 guard 的用途、默认档、触发点、配置键与基线需求由引擎代码里的
+`orchd/guards/config.py::GUARD_METADATA` 单一真源提供，并与
+`GUARD_NAMES` 一一对应；本文不再手写第二份 guard 清单。
+
+读取入口（只读）：
+
+```bash
+python .orchd/__main__.py guards list --json
+```
+
+每个 guard 项除既有的 `name` / `enabled` / `mode` / `effective_mode` /
+`reason` / `options` 外，新增 `metadata` 对象：
+
+```json
+{
+  "metadata": {
+    "purpose": "体量普查与只降不升棘轮",
+    "default_mode": "warn",
+    "trigger": "done",
+    "config_keys": ["baseline", "roots", "file_max"],
+    "requires_baseline": true
+  }
+}
+```
+
+- `default_mode` 是该 guard 的推荐缺省档；只有 `docs`、`deps`、`census`
+  为 `warn`，其余为 `off`，与 `guards init` 的最小可用集一致。
+- `trigger` 取 `done` / `release` / `ci`，说明检查应在哪一层触发。
+- `config_keys` 是对应 guard 在 `.orchd/shared/guards.json` 中可理解的
+  专属键（不含通用的 `mode`）；为空表示没有额外配置键。
+- `requires_baseline` 表示该 guard 的判定依赖宿主本地基线；基线由宿主
+  初始化并提交，引擎不继承基线值。
+- 缺省（无配置 / 空配置）时 `enabled=false`、`mode=off`、`reason=no_config`
+  不变；配置非法仍按 fail-closed 返回结构化错误。
+
+宿主根与引擎根使用同一份 `GUARD_METADATA`；等价性由
+`tests/test_host_guard_inventory.py::test_guard_metadata_host_parity`
+锁定，不需要宿主复制任何测试或脚本。
+
+## 9. 宿主基线内核（task-host-baseline-core-20261123）
+
+`orchd guards baseline` 提供统一的基线生命周期；引擎只继承机制与 schema，
+**不继承基线值**。默认路径为 `.orchd/shared/baselines/<kind>.json`，开发仓
+既有路径（如 `file-census-baseline.json`）只识别、不迁移、不重写。
+
+```bash
+python .orchd/__main__.py guards baseline init   --kind census
+python .orchd/__main__.py guards baseline check  --kind census
+python .orchd/__main__.py guards baseline check  --kind all --json
+python .orchd/__main__.py guards baseline update --kind census --reason "收紧文件配额"
+```
+
+- `init`：按当前工作区生成 v1 基线；已存在时拒绝覆盖，`--force` 必须带
+  `--reason`。
+- `check`：严格只读；缺基线、schema 非法、平台键缺失、棘轮破坏均非零退出，
+  并给出 `next_action`；`--kind all` 跳过尚未注册构建器的 kind。
+- `update`：唯一写入口，必须带 `--reason`；先过 kind 的棘轮判定，通过后
+  原子替换，失败不落盘。
+- 路径可由 `--path`（相对项目根）或对应 guard 配置的 `baseline` 覆盖；
+  拒绝绝对路径、盘符与 `..` 越界。
+- schema v1 公共字段：`schema_version` / `kind` / `generator_version` /
+  `created_at` / `updated_at` / `inputs_digest` / `policy` / `platform` /
+  `payload`；`payload` 语义按 kind 独立。具体 kind 的构建与棘轮由
+  `orchd.guards.baseline.register_baseline_kind` 注册。

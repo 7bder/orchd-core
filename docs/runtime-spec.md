@@ -919,6 +919,9 @@ Orchd 运行时存在四类独立锁文件，均落于**共享账本根**（cont
 | `census.file_max_lines` | 阈值 | — | 500 | 1000 | lines | 是 | `.orchd/shared/conventions.md` |
 | `census.function_max_lines` | 阈值 | — | 300 | 500 | lines | 是 | `.orchd/shared/conventions.md` |
 | `census.class_max_lines` | 阈值 | — | 500 | 1000 | lines | 是 | `.orchd/shared/conventions.md` |
+| `ratchet.census_noise_lines` | 阈值 | — | 0 | 50 | lines | 否 | `.orchd/shared/conventions.md` |
+| `ratchet.coverage_noise_pct` | 阈值 | — | 0.1 | 5 | % | 否 | `docs/runtime-spec.md` |
+| `ratchet.verify_noise_s` | 阈值 | — | 0 | 60 | s | 否 | `.orchd/rules/verify.md` |
 | `session.ttl_minutes` | 阈值 | `ORCHD_SESSION_TTL_MIN` | 1440 | 10080 | min | 是 | `.orchd/rules/session.md` |
 | `handoff.max_bytes` | 阈值 | `ORCHD_HANDOFF_MAX_BYTES` | 4096 | 65536 | bytes | 是 | `docs/runtime-spec.md` |
 

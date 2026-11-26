@@ -400,6 +400,8 @@ TOP_LEVEL_MODULE_REASONS: dict[str, str] = {
     "task-contract-docs-host-enforce）；由 tests/test_contract_docs.py 覆盖",
     "orchd/repo_role.py": "仓角色判据（引擎仓 vs 宿主，task-host-guard-repo-scope）；"
     "由 tests/test_repo_role.py 覆盖",
+    "orchd/coverage_baseline.py": "覆盖率基线引擎（宿主继承 kind=coverage）",
+    "orchd/stable_refs.py": "稳定引用基线引擎（宿主继承 kind=stable-refs）",
     "orchd/schema_policy.py": "schema 注解派生策略；与 split 手写集合的对拍由 contract 测试锁定",
     "orchd/shared_entries.py": "共享入口 verify 门禁（登记表真源）；由 shared_entry_gate 覆盖",
     # task-docsgen-manifest：产物清单真源（id/kind/产物/生成器/真源/同步点/门禁档/宿主策略），
@@ -422,6 +424,9 @@ TOP_LEVEL_MODULE_REASONS: dict[str, str] = {
     "由 tests/contract/test_declare_derive.py 覆盖",
     "orchd/package_closure.py": "L5 分发静态闭包与 host-parity 门禁（task-closure-host-parity）；"
     "由 tests/contract/test_host_parity.py + test_release_self_contained.py 覆盖",
+    # engine-drift-convergence D1：派生度量内核（纯只读计算，不接门禁、不落盘）。
+    "orchd/metrics.py": "派生度量内核（input_digest/compute/freshness）；"
+    "行为面由 tests/test_metric_kernel.py 覆盖",
 }
 
 
@@ -506,6 +511,40 @@ def undeclared_top_level_modules(scope_or_dir: "CensusScope | Path | str") -> li
         if rel not in scope.top_level:
             flagged.append(rel)
     return flagged
+
+
+def undeclared_remediation_map(scope_or_dir: "CensusScope | Path | str") -> dict[str, str]:
+    """engine-red-noise-closeout C3（设计 §7）：漏登记项 → 可操作报错（entry → hint）。
+
+    把 :func:`undeclared_top_level_modules` / :func:`undeclared_packages` /
+    :func:`undeclared_namespace_dirs` 的缺口映射为「缺哪项 / 在哪登记 / 跑哪条 check」
+    的单行指引。返回值按 entry 可定位，供 ``orchd/guards/subdomain.py`` 把对应条目挂到
+    缺口 finding（census 检查的输出面）。复核命令属 census 域，故指向
+    ``guards check census``；features 域的映射缺口由
+    ``orchd.features.manifest.check`` 的 remediation 指向 ``features check``。
+    判定本身复用上述单一真源函数，不另造判据。
+    """
+    scope = _scope(scope_or_dir)
+    hints: dict[str, str] = {}
+    for rel in undeclared_top_level_modules(scope):
+        hints[rel] = (
+            f"顶层模块 {rel} 未登记：加入 TOP_LEVEL_MODULE_REASONS 并写非空理由，"
+            f"或按共享入口规则登记进 SHARED_ENTRY_TESTS；跑 "
+            f"`python .orchd/__main__.py guards check census` 复核")
+    for pkg in undeclared_packages(scope):
+        hints[pkg] = (
+            f"子包 {pkg} 未登记：补入 DECLARED_SUBPACKAGES 的决策枚举并写理由；"
+            f"跑 `python .orchd/__main__.py guards check census` 复核")
+    for rel in undeclared_namespace_dirs(scope):
+        hints[rel] = (
+            f"命名空间目录 {rel} 未登记：补入所属包决策枚举并写理由；"
+            f"跑 `python .orchd/__main__.py guards check census` 复核")
+    return hints
+
+
+def undeclared_remediation(scope_or_dir: "CensusScope | Path | str") -> list[str]:
+    """漏登记项的单行指引列表（:func:`undeclared_remediation_map` 的 list 形态）。"""
+    return list(undeclared_remediation_map(scope_or_dir).values())
 
 
 def stale_registry_entries(scope_or_dir: "CensusScope | Path | str") -> list[str]:

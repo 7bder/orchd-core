@@ -45,6 +45,7 @@ from orchd.subdomain_census import (
     subdomain_unaccounted,
     undeclared_namespace_dirs,
     undeclared_packages,
+    undeclared_remediation_map,
     undeclared_top_level_modules,
 )
 
@@ -274,13 +275,33 @@ def _findings_for_root(
 ) -> list[GuardFinding]:
     """复用引擎五条判据（+ 宿主侧 registered_modules 死条目），映射成 findings。"""
     scope = _root_scope(project_root, policy, root)
+    # B3（AC3）：未决策缺口的 finding 必须带可操作 remediation（缺哪项 / 在哪登记 /
+    # 跑哪条 check），与引擎 census 判据同源；unaccounted 分类无引擎 hint，用同源文案补齐。
+    remediation = undeclared_remediation_map(scope)
     found: list[GuardFinding] = []
     for rel in subdomain_unaccounted(scope):
         found.append(
-            _finding(RULE_UNACCOUNTED_MODULE, f"作用域包内未决策模块：{rel}", root, rel)
+            _finding(
+                RULE_UNACCOUNTED_MODULE,
+                f"作用域包内未决策模块：{rel}",
+                root,
+                rel,
+                remediation=remediation.get(rel) or (
+                    f"模块 {rel} 未决策：补入所属包 packages[].modules 或 "
+                    f"registered_modules 并写理由；跑 "
+                    f"`python .orchd/__main__.py guards check census` 复核"),
+            )
         )
     for rel in undeclared_packages(scope):
-        found.append(_finding(RULE_UNDECLARED_PACKAGE, f"未决策的包：{rel}", root, rel))
+        found.append(
+            _finding(
+                RULE_UNDECLARED_PACKAGE,
+                f"未决策的包：{rel}",
+                root,
+                rel,
+                remediation=remediation.get(rel, ""),
+            )
+        )
     for rel in undeclared_namespace_dirs(scope):
         found.append(
             _finding(
@@ -288,11 +309,18 @@ def _findings_for_root(
                 f"未决策的命名空间目录（含 .py 却无 __init__.py）：{rel}",
                 root,
                 rel,
+                remediation=remediation.get(rel, ""),
             )
         )
     for rel in undeclared_top_level_modules(scope):
         found.append(
-            _finding(RULE_UNDECLARED_TOP_LEVEL, f"未决策的顶层模块：{rel}", root, rel)
+            _finding(
+                RULE_UNDECLARED_TOP_LEVEL,
+                f"未决策的顶层模块：{rel}",
+                root,
+                rel,
+                remediation=remediation.get(rel, ""),
+            )
         )
     for rel in stale_registry_entries(scope):
         kind = _stale_kind(rel, policy)

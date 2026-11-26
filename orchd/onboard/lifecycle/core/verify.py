@@ -29,6 +29,10 @@ from orchd.gitops_ops import (
 )
 from orchd.ledger import Store
 from orchd.review import find_last_done_event as _find_last_done_event
+from orchd.verify.decision import (
+    select_verify_command as _select_verify_command,
+    selection_enabled as _selection_enabled,
+)
 
 
 # 模块级常量：迁移自 orchd/onboard.py（原行号 120-123）。
@@ -45,10 +49,6 @@ _FULL_REGRESSION_TIMEOUT = int(policy.value("verify.full_regression_timeout_s"))
 _PREVIEW_STDOUT_BYTES = 300
 _PREVIEW_STDERR_BYTES = 500
 
-
-def _selection_enabled() -> bool:
-    """灰度开关 ``verify.selection``（policy switch，缺省 0 = 全量执行）。"""
-    return policy.value("verify.selection") >= 1
 
 
 def _resolve_verify_budget(task_def: dict[str, Any]) -> tuple[int, str]:
@@ -154,98 +154,6 @@ def _plan_summary(
     return summary
 
 
-def _proof_sha(plan: Any) -> str | None:
-    """coverage proof 的稳定指纹（node id 排序后摘要；无证据时 ``None``）。"""
-    proof = getattr(plan, "coverage_proof", None)
-    if proof is None or not proof.ok:
-        return None
-    blob = json.dumps(sorted(proof.node_ids), ensure_ascii=False,
-                      separators=(",", ":"))
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
-
-
-def _selection_summary(
-    mode: str,
-    plan: Any,
-    *,
-    targets: tuple[str, ...] = (),
-    coverage_sha: str | None = None,
-    fallback_reason: str | None = None,
-) -> dict[str, Any]:
-    """DONE 存证里的 selection 摘要（mode / tier / targets / coverage_sha / reason）。"""
-    return {
-        "mode": mode,
-        "tier": getattr(plan, "tier", None),
-        "targets": list(targets),
-        "coverage_sha": coverage_sha,
-        "fallback_reason": fallback_reason,
-    }
-
-
-def _select_verify_command(
-    verify_cmd: str,
-    plan: Any,
-    project_root: Path | None,
-) -> tuple[str, dict[str, Any]]:
-    """按 ``verify.selection`` 与 :class:`VerifyPlan` 决定本次实际执行面（§7.4）。
-
-    fail-closed：只有 ``tier=targeted`` + coverage proof 成功且无缺口 +
-    无未识别选项 + targets 全部存在 + 结构化重建成功时才缩面；其余一律返回原始
-    ``verify_command`` 并记 ``fallback_reason``。
-
-    Returns:
-        ``(要执行的命令, selection 摘要)``。
-    """
-    if not _selection_enabled():
-        return verify_cmd, _selection_summary(
-            "full", plan, fallback_reason="policy_off")
-
-    tier = getattr(plan, "tier", None)
-    if tier != "targeted":
-        reason = ("shared_entry" if tier == "shared"
-                  else str(getattr(plan, "reason", "") or "tier_full"))
-        return verify_cmd, _selection_summary(
-            "full", plan, fallback_reason=reason)
-
-    if getattr(plan, "unknown_options", ()):
-        return verify_cmd, _selection_summary(
-            "full", plan, fallback_reason="unknown_options")
-
-    targets = tuple(getattr(plan, "targets", ()) or ())
-    if not targets:
-        return verify_cmd, _selection_summary(
-            "full", plan, fallback_reason="no_targets")
-
-    proof = getattr(plan, "coverage_proof", None)
-    if proof is None or not proof.ok:
-        return verify_cmd, _selection_summary(
-            "full", plan, fallback_reason="no_coverage_proof")
-
-    from orchd.verify.coverage import coverage_gaps
-
-    gaps = coverage_gaps(proof, targets)
-    if gaps:
-        return verify_cmd, _selection_summary(
-            "full", plan, fallback_reason="coverage_gap:" + ",".join(gaps))
-
-    missing = [
-        target for target in targets
-        if project_root is None or not (Path(project_root) / target).is_file()
-    ]
-    if missing:
-        return verify_cmd, _selection_summary(
-            "full", plan, fallback_reason="target_missing:" + ",".join(missing))
-
-    from orchd.verify.selection import rebuild_pytest_command
-
-    rebuilt = rebuild_pytest_command(verify_cmd, targets)
-    if rebuilt is None:
-        return verify_cmd, _selection_summary(
-            "full", plan, fallback_reason="parse_failed")
-
-    return rebuilt, _selection_summary(
-        "targeted", plan, targets=targets, coverage_sha=_proof_sha(plan))
-
 
 def _build_verify_plan(
     task_def: dict[str, Any],
@@ -329,6 +237,29 @@ def _enforce_verify_budget_waiver(
     """
     if requested <= default:
         return None
+    from orchd.policy import limits as _limits
+
+    decision = _limits.ratchet_decide(
+        "verify.timeout_s",
+        default,
+        requested,
+        {
+            "write": True,
+            "waiver_command": (
+                "orchd policy waive --kind verify_budget "
+                f"--target {task_def.get('id')} --reason <理由>"
+            ),
+        },
+    )
+    if decision.status == _limits.RATCHET_BLOCK:
+        raise OrchdError(
+            ErrorCode.E007,
+            "verify_budget_hard_max: "
+            f"verify_timeout_seconds={requested} 超过硬上限 "
+            f"{decision.hard_limit:.0f}s（waiver 也不放行；请定向化 verify）",
+            [{"task_id": task_def.get("id"), "requested": requested,
+              "hard_max": decision.hard_limit}],
+        )
     waiver_id = task_def.get("verify_timeout_waiver")
     if not waiver_id:
         raise OrchdError(

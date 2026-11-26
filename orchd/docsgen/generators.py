@@ -9,8 +9,7 @@
 
 from __future__ import annotations
 
-import ast
-import hashlib
+
 import json
 import pathlib
 import sys
@@ -56,106 +55,17 @@ def _owner_of(path: pathlib.Path) -> str:
     return ".".join(parts)
 
 
-def _known_submodules() -> frozenset[str]:
-    """``orchd/`` 下可作为 ``from orchd import <名>`` 目标的子模块 / 子包名。"""
-    names: set[str] = set()
-    for path in _PACKAGE_DIR.iterdir():
-        if path.is_dir() and (path / "__init__.py").is_file():
-            names.add(path.name)
-        elif path.suffix == ".py" and path.name != "__init__.py":
-            names.add(path.stem)
-    return frozenset(names)
-
-
-_KNOWN_SUBMODULES = _known_submodules()
-
-
-def _module_exists(name: str) -> bool:
-    """``orchd.<name>`` 是否为真实模块 / 子包（相对 ``from . import`` 用）。"""
-    base = _PACKAGE_DIR
-    for part in name.split(".") if name else []:
-        base = base / part
-    return base.with_suffix(".py").is_file() or (base / "__init__.py").is_file()
-
-
-def _iter_import_statements(tree: ast.AST) -> list[ast.AST]:
-    """只沿语句块下钻收集 ``Import`` / ``ImportFrom``（跳过全部表达式子树）。
-
-    与 ``ast.walk`` 对 import 语句的覆盖面等价：import 只可能出现在模块/函数/
-    类/if/try/with/for/while/match 的语句块里，不可能出现在表达式内部。
-    ``ast.walk`` 会遍历约 49 万个表达式节点，这里只走语句骨架，显著降低
-    生成物新鲜度评估耗时（真仓模块数已达 382）。
-    """
-    out: list[ast.AST] = []
-    stack: list[ast.AST] = [tree]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            out.append(node)
-            continue
-        for block_attr in ("body", "orelse", "finalbody"):
-            block = getattr(node, block_attr, None)
-            if isinstance(block, list):
-                stack.extend(block)
-        for handler in getattr(node, "handlers", None) or ():
-            stack.append(handler)
-        for case in getattr(node, "cases", None) or ():
-            stack.append(case)
-    return out
-
 
 def _targets_of(path: pathlib.Path) -> set[str]:
-    """模块的全部 orchd 内部 import 目标（只读视图口径，门禁判定见契约测试）。
+    """模块的全部 orchd 内部 import 目标（契约测试锚点；解析委托 ``deps.ast_edges``）。
 
-    与 ``tests/contract/test_dependency_direction.py::_targets_of`` 同语义：
-    裸 ``import orchd`` 不记边，相对导入按所属包上溯 ``level-1`` 层。
+    与 ``deps.ast_edges`` 同一解析器：裸 ``import orchd`` 不记边，相对导入按所属包
+    ``level-1`` 层上溯。保留薄封装而非复制解析逻辑，避免双实现语义漂移。
     """
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    owner = _owner_of(path)
-    is_init = path.name == "__init__.py"
-    package = owner if is_init else (owner.rsplit(".", 1)[0] if "." in owner else "")
-    parts = package.split(".") if package else []
-    out: set[str] = set()
+    from orchd import deps as _deps
 
-    def add(name: str) -> None:
-        if name == "orchd":
-            return
-        out.add(name[len("orchd."):] if name.startswith("orchd.") else name)
-
-    for node in _iter_import_statements(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith("orchd."):
-                    add(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "orchd":
-                for alias in node.names:
-                    if alias.name in _KNOWN_SUBMODULES:
-                        add("orchd." + alias.name)
-            elif node.module is not None and node.module.startswith("orchd."):
-                add(node.module)
-            elif node.level > 0:
-                up = node.level - 1
-                base = parts[: len(parts) - up] if up else parts
-                if node.module:
-                    add("orchd." + ".".join(base + [node.module]))
-                else:
-                    for alias in node.names:
-                        candidate = ".".join(base + [alias.name])
-                        if _module_exists(candidate):
-                            add("orchd." + candidate)
-    return out
-
-
-def _self_edge_count(files: list[pathlib.Path]) -> int:
-    """AST 自身 / 子孙边计数（owner → owner 或 owner.*）。"""
-    total = 0
-    for path in files:
-        owner = _owner_of(path)
-        for target in _targets_of(path):
-            if target == owner or target.startswith(owner + "."):
-                total += 1
-    return total
+    edges = _deps.ast_edges([path], root=_PACKAGE_DIR, package="orchd")
+    return set(edges.get(_owner_of(path), ()))
 
 
 def _layer_counts(hard: dict[str, tuple[str, ...]]) -> dict[int, int]:
@@ -205,17 +115,26 @@ def gen_dependency_graph_md() -> str:
         # 宿主未生成 deps.json：降级空图，仍可只读生成到临时目录。
         graph = deps.decode(_EMPTY_DEPS_RAW)
     repo_root = ROOT
+    # 源摘要取 AST 边集（不读 deps.json 原始字节）：与 metrics.input_digest 同口径，
+    # 文档注释/空白变动不再制造幻影 diff，边集变化才失效。
+    from orchd import deps as _deps
+    from orchd.metrics import input_digest
+    self_edges = 0
     try:
-        deps_digest = hashlib.sha256(
-            (repo_root / ".orchd" / "shared" / "deps.json")
-            .read_text(encoding="utf-8")
-            .encode()
-        ).hexdigest()
-    except OSError:
-        deps_digest = "unavailable（宿主缺 deps.json）"
+        ast_edges = _deps.ast_edges(root=repo_root / "orchd", package="orchd")
+        # 自身/子孙边复用已算边集（省掉第二遍全量解析）；AST 不可得时保持 0。
+        self_edges = _deps.count_self_edges(ast_edges)
+        edges = sorted(
+            (owner, target)
+            for owner, targets in ast_edges.items()
+            for target in targets
+        )
+        deps_digest = input_digest(repo_root, edges)
+    except (OSError, ValueError):
+        deps_digest = "unavailable（AST 边集不可解析）"
     all_files = sorted(_PACKAGE_DIR.rglob("*.py"))
     files = [p for p in all_files if p.name != "__init__.py"]
-    self_edges = _self_edge_count(all_files)
+
     layers = _layer_counts(dict(graph.hard))
     try:
         hard_cycles = deps.cycles()
@@ -261,7 +180,7 @@ def gen_dependency_graph_md() -> str:
         f"自身子孙 {self_edges} / wildcards {sum(len(v) for v in graph.wildcards.values())}"
         f"（命中 {wildcard_hits} 条，{wildcard_pct:.1f}%）",
         f"- 文件：{len(files)} 个非包入口模块（预算 {_FILE_BUDGET} 行/文件）",
-        f"- deps.json sha256：{deps_digest}",
+        f"- 依赖输入摘要（AST 边集）：{deps_digest}",
         "",
         "## 2. 逐模块影响面",
         "",

@@ -29,6 +29,7 @@ from typing import Any
 
 from orchd.guards.config import (
     CONFIG_REL,
+    GUARD_METADATA,
     GUARD_NAMES,
     MODE_HARD,
     MODE_OFF,
@@ -36,6 +37,7 @@ from orchd.guards.config import (
     MODES,
     SCHEMA_VERSION,
     GuardEntry,
+    GuardMetadata,
     GuardsConfig,
     GuardsConfigError,
     doctor_echo,
@@ -46,6 +48,7 @@ from orchd.guards.config import (
 
 __all__ = (
     "CONFIG_REL",
+    "GUARD_METADATA",
     "GUARD_NAMES",
     "GUARD_EVALUATORS",
     "MODE_HARD",
@@ -57,6 +60,7 @@ __all__ = (
     "GuardEvalContext",
     "GuardEvaluator",
     "GuardFinding",
+    "GuardMetadata",
     "GuardsConfig",
     "GuardsConfigError",
     "available_guard_evaluators",
