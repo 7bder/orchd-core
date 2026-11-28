@@ -206,7 +206,10 @@ def digest_inputs(
     """扫描面内容摘要（仅取实存文件；负控假文件降级为空面）。"""
     from orchd.metrics import input_digest
 
-    return input_digest(Path(root), _input_rels(Path(root), inputs, counts))
+    # 归一换行：文档面摘要同样不得随检出换行口径漂移。
+    return input_digest(
+        Path(root), _input_rels(Path(root), inputs, counts), normalize_eol=True
+    )
 
 
 def baseline_payload(

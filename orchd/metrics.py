@@ -64,18 +64,40 @@ def _is_edge_list(value: Any) -> bool:
     return True
 
 
-def _file_payload(root: Path, paths: Sequence[str]) -> str:
-    """文件集合的规范化载荷：排序去重后取内容摘要，跳过元数据目录。"""
+def file_digest(path: Path | str, *, normalize_eol: bool = False) -> str:
+    """单文件内容摘要（``sha256`` hex），跨检出口径一致。
+
+    ``normalize_eol=True`` 先把 ``\\r\\n`` 归一成 ``\\n`` 再摘要——入库 blob 恒为
+    LF，但工作副本的换行口径随检出配置而变（``core.autocrlf`` / 历史 CRLF 残留），
+    不归一就会让同一份 HEAD 在不同检出位置算出不同摘要。含 NUL 的二进制文件不做
+    EOL 替换（行尾语义只对文本成立）。
+    """
+    raw = Path(path).read_bytes()
+    if normalize_eol and b"\x00" not in raw:
+        raw = raw.replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _file_payload(
+    root: Path, paths: Sequence[str], *, normalize_eol: bool = False
+) -> str:
+    """文件集合的规范化载荷：排序去重后取内容摘要，跳过元数据目录。
+
+    摘要口径统一走 :func:`file_digest`（含 ``normalize_eol`` 与二进制保护），
+    避免集合口径与单文件口径两套实现漂移。
+    """
     chunks: list[str] = []
     for rel in sorted({Path(path).as_posix() for path in paths}):
         if _excluded(rel):
             continue
-        digest = hashlib.sha256((root / rel).read_bytes()).hexdigest()
+        digest = file_digest(root / rel, normalize_eol=normalize_eol)
         chunks.append(f"{rel}\0{digest}")
     return "\0".join(chunks)
 
 
-def input_digest(root: Path | str, inputs: Any) -> str:
+def input_digest(
+    root: Path | str, inputs: Any, *, normalize_eol: bool = False
+) -> str:
     """输入摘要（``sha256:<hex>``），与 commit / 时间戳无关。
 
     支持的输入形态：
@@ -84,10 +106,16 @@ def input_digest(root: Path | str, inputs: Any) -> str:
     - ``Sequence[str]``：文件集合（排序去重，按内容摘要，元数据目录跳过）；
     - ``[(src, dst), ...]``：AST 边集（排序去重后 canonical JSON）；
     - ``Mapping`` / 其它 JSON 值：canonical JSON（稳定键序、紧凑分隔符）。
+
+    ``normalize_eol`` 只影响文件集合形态：``True`` 时先把 ``\\r\\n`` 归一成
+    ``\\n`` 再摘要，使同一份入库内容在 CRLF 工作副本与 LF 检出下得到同一值
+    （孤立 ``\\r`` 不处理）；缺省 ``False`` 保持既有「原始字节」契约。采用方：
+    ``coverage_baseline.input_digest``、``stable_refs.digest_inputs``、
+    ``guards.census.scan_python``。
     """
     base = Path(root)
     if isinstance(inputs, str):
-        payload = _file_payload(base, [inputs])
+        payload = _file_payload(base, [inputs], normalize_eol=normalize_eol)
     elif isinstance(inputs, Mapping):
         payload = canonical_json(inputs)
     elif _is_edge_list(inputs):
@@ -95,7 +123,7 @@ def input_digest(root: Path | str, inputs: Any) -> str:
     elif isinstance(inputs, (list, tuple, set, frozenset)) and all(
         isinstance(item, str) for item in inputs
     ):
-        payload = _file_payload(base, list(inputs))
+        payload = _file_payload(base, list(inputs), normalize_eol=normalize_eol)
     else:
         payload = canonical_json(inputs)
     return _HASH_PREFIX + hashlib.sha256(payload.encode("utf-8")).hexdigest()

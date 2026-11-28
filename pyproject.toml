@@ -205,7 +205,7 @@ testpaths = ["tests"]
 #   --basetemp=C:/Temp/orchd-fr-baseline -n 8 --max-worker-restart=5
 # 详见 design/full-regression-parallel-crash-fix-20260830.md。固定 basetemp 仅
 # 适用于独占回归通道，日常多会话并发不要固定单一路径（会互相覆盖/删除）。
-addopts = "-n auto --dist=loadscope --strict-markers --durations=20"
+addopts = "-n auto --dist=loadscope --strict-markers --durations=20 --timeout=600"
 markers = [
     "slow: 慢速测试（长锁等待/真安装/构建），常规集默认忽略（-m 'not slow' 或 CI 烟测子集）",
 ]

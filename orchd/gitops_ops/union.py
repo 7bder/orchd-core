@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from orchd.gitops import main_worktree_root, unmerged_paths
+from orchd.gitops._const import _GIT_TIMEOUT
 from orchd.ledger import _write_bytes_atomic
 from orchd.line_ctx import resolve_task_branch_for, resolve_trunk_for
 
@@ -133,19 +134,25 @@ def _try_union_merge_conflicts(
 
     merged_paths: list[str] = []
     for rel in conflict_files:
-        # 取三态内容
-        base_p = subprocess.run(
-            ["git", "-C", str(workdir), "show", f":1:{rel}"],
-            capture_output=True,
-        )
-        ours_p = subprocess.run(
-            ["git", "-C", str(workdir), "show", f":2:{rel}"],
-            capture_output=True,
-        )
-        theirs_p = subprocess.run(
-            ["git", "-C", str(workdir), "show", f":3:{rel}"],
-            capture_output=True,
-        )
+        # 取三态内容（超时与 gitops 读操作同口径，避免 git 卡死时无限挂起）
+        try:
+            base_p = subprocess.run(
+                ["git", "-C", str(workdir), "show", f":1:{rel}"],
+                capture_output=True,
+                timeout=_GIT_TIMEOUT,
+            )
+            ours_p = subprocess.run(
+                ["git", "-C", str(workdir), "show", f":2:{rel}"],
+                capture_output=True,
+                timeout=_GIT_TIMEOUT,
+            )
+            theirs_p = subprocess.run(
+                ["git", "-C", str(workdir), "show", f":3:{rel}"],
+                capture_output=True,
+                timeout=_GIT_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            return False
         if base_p.returncode != 0 or ours_p.returncode != 0 or theirs_p.returncode != 0:
             return False
         # 写入临时文件
@@ -163,10 +170,14 @@ def _try_union_merge_conflicts(
             return False
         try:
             # git merge-file --union ours base theirs → 结果写回 ours_path
-            mf = subprocess.run(
-                ["git", "merge-file", "--union", ours_path, base_path, theirs_path],
-                capture_output=True,
-            )
+            try:
+                mf = subprocess.run(
+                    ["git", "merge-file", "--union", ours_path, base_path, theirs_path],
+                    capture_output=True,
+                    timeout=_GIT_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired:
+                return False
             if mf.returncode != 0:
                 return False
             # 读回合并结果，写回工作树
@@ -181,10 +192,14 @@ def _try_union_merge_conflicts(
                     os.unlink(p)
                 except OSError:
                     pass
-        add = subprocess.run(
-            ["git", "-C", str(workdir), "add", rel],
-            capture_output=True,
-        )
+        try:
+            add = subprocess.run(
+                ["git", "-C", str(workdir), "add", rel],
+                capture_output=True,
+                timeout=_GIT_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            return False
         if add.returncode != 0:
             return False
         merged_paths.append(rel)

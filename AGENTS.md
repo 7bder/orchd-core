@@ -4,7 +4,7 @@
 
 ## 接入（MUST，每 session 首读）
 
-1. 读 `skill/SKILL.md` 进入工作流——它是协议适配层，定义 BOOTSTRAP / WORKER 模式与全部纪律。
+1. 读 `skill/SKILL.md` 进入工作流——它是协议适配层，定义 first_time 初始化与日常阶段的阶段口径，以及全部纪律。
 2. 完整规则按需读 `skill/rules/`（索引 `skill/rules/README.md`），勿全量载入。
 
 ## 把 orchd 装进宿主项目
@@ -18,8 +18,12 @@
 
 ## 工作流
 
-- **BOOTSTRAP**（新项目）：`bootstrap` → 写 `.orchd/_master.json` → `validate` → `init` → 项目就绪
-- **WORKER**（日常任务）：`request → claim → 实现 → done → review`，每一步的下一步由命令响应的 `guidance` 字段自动导航
+阶段由引擎判定，agent 不自判模式：先跑 `python .orchd/__main__.py status`，按返回的 `guidance` 执行。
+
+- **first_time（首次初始化）**：无 `.orchd/_master.json` 时走 `bootstrap` → `validate` → `init`，项目就绪后转日常阶段
+- **日常阶段（日常任务）**：`request → claim → 实现 → done → review`，每一步的下一步由命令响应的 `guidance` 字段自动导航
+
+`BOOTSTRAP` / `WORKER` 仅历史别名（旧文档与旧提示中的叫法），不作能力分支。
 
 所有命令统一用 `python .orchd/__main__.py <命令>` 调用，stdout 为纯 JSON。
 
