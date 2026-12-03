@@ -37,6 +37,7 @@ from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Mapping
 
 import orchd
+from orchd.pysource import parse_source
 
 _SCHEMA_VERSION = 1
 
@@ -487,7 +488,7 @@ def _targets_of_cached(
     """``_targets_of`` 的解析本体；``_mtime_ns`` 只作缓存键（文件变更即失效）。"""
     base = Path(root)
     file = Path(path)
-    tree = ast.parse(file.read_text(encoding="utf-8"))
+    tree = parse_source(file)
     owner = _owner_of(base, file)
     package = _package_of(file, owner)
     parts = package.split(".") if package else []

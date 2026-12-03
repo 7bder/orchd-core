@@ -13,6 +13,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from orchd.errors import OrchdError
+from orchd.pysource import parse_source, record_degraded
 from orchd.shared_entries import (
     CLI_COMMAND_MODULE_EXEMPT,
     SHARED_ENTRY_TESTS,
@@ -81,8 +83,9 @@ def _is_pure_reexport_module(path: Path) -> bool:
     或进 SUBPACKAGE_ENTRY_EXEMPT，而非放宽本判据。
     """
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (SyntaxError, OSError, UnicodeDecodeError):
+        tree = parse_source(path)
+    except OrchdError as exc:
+        record_degraded(exc)
         return False
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):

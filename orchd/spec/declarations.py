@@ -24,6 +24,8 @@ from orchd.contracts.task_schema import (
     EXEMPT_FILES_FIELD,
     FILES_TO_EDIT_FIELD,
 )
+from orchd.errors import OrchdError
+from orchd.pysource import parse_source, record_degraded
 
 # 声明路径磁盘事实（task-v163-spec-decl-split 纯搬移至 path_state 域）：
 # 既有消费点仍按 ``from orchd.spec.declarations import path_state`` 取符号，故此处
@@ -113,8 +115,9 @@ def _imported_modules(path: Path) -> set[str]:
     读取 / 语法失败返回空集——无法证明 import 即不产生提示（降噪方向）。
     """
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeDecodeError):
+        tree = parse_source(path)
+    except OrchdError as exc:
+        record_degraded(exc)
         return set()
     names: set[str] = set()
     for node in ast.walk(tree):

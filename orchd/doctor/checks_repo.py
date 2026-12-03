@@ -22,6 +22,8 @@ import re
 from pathlib import Path
 
 from orchd.names import MASTER_FILE
+from orchd.errors import OrchdError
+from orchd.pysource import parse_source
 from orchd.doctor.checks_runtime import (
     _check_checkpoint_consistency, _check_event_schema, _check_hung_git_processes,
     _check_lessons_runtime, _check_migration_consistency,
@@ -393,7 +395,7 @@ def _check_contract_drift(project_root: Path) -> list[dict[str, str]]:
                 "docs/_generated/dependency-graph.md"
             )
     try:
-        tree = ast.parse(manifest.read_text(encoding="utf-8"))
+        tree = parse_source(manifest)
         referenced = {
             node.value
             for node in ast.walk(tree)
@@ -404,8 +406,17 @@ def _check_contract_drift(project_root: Path) -> list[dict[str, str]]:
         for rel in sorted(referenced):
             if not (root / rel).is_file():
                 problems.append(f"checker 缺失：{rel}")
-    except (OSError, SyntaxError) as exc:
-        problems.append(f"登记表不可解析：{exc}")
+    except OrchdError as exc:
+        detail = exc.details[0] if exc.details else {}
+        # E060 的 line/offset/reason 不能丢：诊断面要能区分「文件在哪一行坏了」
+        # 与「文件根本读不了」，否则 dirty 排查又退回盲猜。
+        line, offset = detail.get("line"), detail.get("offset")
+        loc = f":{line}:{offset}" if line is not None else ""
+        problems.append(
+            f"登记表不可解析：{detail.get('path', manifest)}{loc}"
+            f"（{detail.get('reason', 'unknown')}）"
+            f"{str(detail.get('message', ''))[:80]}"
+        )
     if problems:
         return [_make_check(
             "contract_drift", "fail",

@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Any
 
 from orchd.constants import ORCHD_DRIFT_CLOSURE_ENV
+from orchd.pysource import record_degraded, source_error
 
 MODE_WARN, MODE_HARD, MODE_OFF = "warn", "hard", "off"
 MODES, MODE_DEFAULT = (MODE_WARN, MODE_HARD, MODE_OFF), MODE_WARN
@@ -241,15 +242,20 @@ def _cell_groups(cell: str) -> tuple[tuple[str, ...], ...]:
     return tuple(groups)
 
 
-def _generator_outputs(text: str) -> dict[str, str]:
+def _generator_outputs(text: str, *, source: str | Path = "<text>") -> dict[str, str]:
     """``GENERATORS`` 字典：生成函数名 → 输出文件名（AST 只读，不 import 生成器）。
 
     ``ast.parse`` 对 NUL 字节等非法输入抛 ``ValueError``，与 ``SyntaxError`` 同按不可解析处理，
     否则异常会一路逃出 done（E999）。
+
+    ``source`` 只用于降级痕迹定位：本函数解析的是传入的内存文本而非磁盘文件，
+    调用方知道来源路径时应显式传入；缺省用 ``<text>`` 标记「无文件载体」。
+    降级不静默：失败记 E060 痕迹（path/line/offset/reason），返回值仍为空字典。
     """
     try:
         tree = ast.parse(text)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError) as exc:
+        record_degraded(source_error(Path(source), exc, reason="syntax"))
         return {}
     outputs: dict[str, str] = {}
     for node in ast.walk(tree):
@@ -308,16 +314,19 @@ def _function_sources(fn: ast.AST, project_root: Path) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def generated_edges(text: str, project_root: Path) -> list[tuple[str, str]]:
+def generated_edges(
+    text: str, project_root: Path, *, source: str | Path = "<text>"
+) -> list[tuple[str, str]]:
     """生成物 ← 真源边（``(source, mirror)``，去重保序）。宽面生成物（``dependency-graph.md``）
     不在此列（真源是全部 ``orchd/**``，按它硬触发会把任意代码改动都算缺口），由 §6 同格的
     ``deps.json`` 精确登记（见 :func:`_cell_edges`）。
     """
     try:
         tree = ast.parse(text)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError) as exc:
+        record_degraded(source_error(Path(source), exc, reason="syntax"))
         return []
-    outputs = _generator_outputs(text)
+    outputs = _generator_outputs(text, source=source)
     edges: list[tuple[str, str]] = []
     for fn in ast.walk(tree):
         if not isinstance(fn, ast.FunctionDef):
@@ -686,8 +695,16 @@ def shared_entry_gaps(
 def _read_text(path: Path) -> str:
     """只读文本（缺失 / 不可读 / 非 UTF-8 ⇒ 空串，映射源据此静默跳过，不得让 done 裸崩）。"""
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        # utf-8-sig：兼容 Windows 侧写入的 BOM（与 marker.py / guide/paths.py 同口径）。
+        # 此处刻意不用 orchd.pysource：本模块的读取面被
+        # tests/test_drift_closure.py::TestMirrorGapsRealRepo::test_reads_only_known_paths
+        # 以 Path.read_text 计数锁死（只允许三个已知来源），换成 tokenize.open 会让该
+        # 只读纪律守卫失真。
+        return path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        # 映射源不可读时仍返回空串（调用方跳过该源、不报假阳性），但必须留 E060
+        # 痕迹：否则「读不了」与「文件里本来就没有」在诊断面无法区分。
+        record_degraded(source_error(path, exc, reason="decode"))
         return ""
 
 

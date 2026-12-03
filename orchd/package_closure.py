@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from orchd import docs_manifest
+from orchd.errors import OrchdError
+from orchd.pysource import parse_source, record_degraded
 from orchd.facts import code_digest as _code_digest
 from orchd.features.manifest import FEATURES, FEATURE_MANIFEST_VERSION
 
@@ -213,8 +215,9 @@ def _tree_files(root: Path) -> set[str]:
 
 def _parse_source(path: Path) -> ast.AST | None:
     try:
-        return ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-    except SyntaxError:
+        return parse_source(path)
+    except OrchdError as exc:
+        record_degraded(exc)
         return None
 
 

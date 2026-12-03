@@ -47,7 +47,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from orchd.errors import OrchdError
 from orchd.guards import GuardEvalContext, GuardFinding, load_guards_config
+from orchd.pysource import parse_source
 
 __all__ = (
     "ALL_CAPABILITIES",
@@ -287,7 +289,7 @@ def domain_path(project_root: Path, module: str, domain: str) -> Path:
 
 
 def _read_tree(path: Path) -> ast.Module:
-    return ast.parse(path.read_text(encoding="utf-8"))
+    return parse_source(path)
 
 
 def _module_bindings(tree: ast.Module) -> set[str]:
@@ -819,7 +821,7 @@ def evaluate(context: GuardEvalContext) -> tuple[GuardFinding, ...]:
         return ()
     try:
         scan = scan_packages(context.project_root, packages)
-    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+    except (OSError, UnicodeDecodeError, SyntaxError, OrchdError) as exc:
         raise RuntimeError(f"pkg_contract guard 降级（scan_failed）：{exc}") from exc
     return scan.findings
 

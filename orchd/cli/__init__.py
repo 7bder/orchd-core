@@ -398,11 +398,36 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # P1-6：兜底捕获意外异常，保证 stdout 恒为可解析 JSON
         import traceback
         traceback.print_exc()  # traceback 只进 stderr，不污染 stdout
-        _output({
+        # task-pysource-bom-crash：E999 是枚举外兜底码（见 guide/errors.py::
+        # OUT_OF_ENUM_CODES），不进 ERROR_GUIDANCE 表；此处内联 guidance，
+        # 让 agent 至少拿到 exit_type 与处置方向，而不是只看到一个码。
+        resp = {
             "error": {
                 "code": "E999",
                 "message": f"unexpected_error: {exc}",
-                "details": [{"exception": type(exc).__name__}],
-            }
-        })
+                "details": [
+                    {
+                        "exception": type(exc).__name__,
+                        "hint": (
+                            "引擎未分类异常：把 stderr 的 traceback 与 command 一并"
+                            "附到 issues 报障；重试前先 status 核对本次操作是否已生效。"
+                        ),
+                    }
+                ],
+            },
+            "guidance": {
+                "step": "recover",
+                "exit_type": "manual-action",
+                "recovery": (
+                    "引擎未分类异常：本次操作可能未生效也可能已部分生效——"
+                    "先用 status 核对状态，再把 stderr 的 traceback 与 command 报障；"
+                    "不要原命令重试。"
+                ),
+            },
+        }
+        if _envelope.requested(args):
+            resp = _envelope.build(_command_name(args), resp, exit_code=1)
+        _write_response_file(args, resp)
+        _output(resp)
+        _emit_guidance(resp)
         return 1

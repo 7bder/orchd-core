@@ -121,6 +121,7 @@ _ERROR_GUIDANCE_TABLE: tuple[tuple[str, str, tuple[str, ...], str, str, str], ..
     (ErrorCode.E057.name, "设计文档 meta JSON/字段/哈希格式不合法：用 design sync 重写 meta 块，结构性错误手工修正文标记", ("rules/design.md",), f"{_ENTRY_CMD} design check --design <id> --strict", "suggest", "manual-action"),
     (ErrorCode.E058.name, "设计文档路径不符合 design_dir/naming：先移到 design/<design_id>.md 再校验", ("rules/design.md",), f"{_ENTRY_CMD} design check --task <task> --host", "suggest", "manual-action"),
     (ErrorCode.E059.name, "L1 缺四段 note 或为空（L2/L3 误用 note 同码）：note.json 需含 problem/decision/alternatives/rollback", ("rules/design.md",), f"{_ENTRY_CMD} design note --task <task> --file <note.json>", "suggest", "exec-command"),
+    (ErrorCode.E060.name, "源码不可解析：按 details 的 path/line/offset 修正该文件的 BOM / coding cookie / 语法后重试（引擎已按 tokenize.open 读取，仍失败即文件本身不合法）", ("rules/recovery.md",), f"{_ENTRY_CMD} doctor", "suggest", "manual-action"),
 
 )
 # 显式豁免集：允许裸弱出口的码（默认空集，加入需逐一说理注释）
@@ -233,15 +234,16 @@ ERROR_CODE_CHANNELS: dict[str, frozenset[str]] = {
     ErrorCode.E057.name: frozenset({"A", "B"}),  # design_meta_invalid（检查器 B / done 自检 A）
     ErrorCode.E058.name: frozenset({"A", "B"}),  # design_path_invalid（同上）
     ErrorCode.E059.name: frozenset({"A"}),       # design_note_missing
+    ErrorCode.E060.name: frozenset({"A"}),       # source_unparsable: pysource._source_error raise
 }
 
 # 非 ErrorCode 枚举成员的兜底发射码：code → 实测位点。
-# E999 是「意外异常最后防线」的对外封套码（cli/__init__.py:253），刻意不进
+# E999 是「意外异常最后防线」的对外封套码（cli/__init__.py:406），刻意不进
 # ErrorCode 枚举（枚举段 E001–E040 无空洞是被锁的契约），故单独登记，
 # 由 test_channel_c_registered_equals_measured 校验其位点真实存在——
 # 白名单若指不到实测发射行，本身就是判据错误。
 OUT_OF_ENUM_CODES: dict[str, str] = {
-    "E999": "orchd/cli/__init__.py:253",  # unexpected_error: 兜底 except 的 stdout JSON 封套
+    "E999": "orchd/cli/__init__.py:406",  # unexpected_error: 兜底 except 的 stdout JSON 封套
 }
 
 # 通道有效值（用于断言新增码必须登记有效通道）

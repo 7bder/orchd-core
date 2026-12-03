@@ -36,6 +36,8 @@ from pathlib import Path
 from typing import Any
 
 from orchd import policy
+from orchd.errors import OrchdError
+from orchd.pysource import read_source, record_degraded, source_error
 from orchd.policy import limits as policy_limits
 from orchd.guards import (
     MODE_OFF,
@@ -256,11 +258,16 @@ def scan_python(project_root: Path, policy: CensusPolicy) -> dict[str, Any]:
             if "__pycache__" in path.parts:
                 continue
             rel = _relative(path, project_root)
-            source = path.read_text(encoding="utf-8")
+            try:
+                source = read_source(path)
+            except OrchdError as exc:
+                record_degraded(exc)
+                continue
             files[rel] = len(source.splitlines())
             try:
-                tree = ast.parse(source)
-            except SyntaxError:
+                tree = ast.parse(source, filename=str(path))
+            except (SyntaxError, ValueError) as exc:
+                record_degraded(source_error(path, exc, reason="syntax"))
                 continue
             for node in ast.walk(tree):
                 if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
