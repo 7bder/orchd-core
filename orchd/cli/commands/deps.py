@@ -97,11 +97,19 @@ def _declared_scan_root(project_root: Path) -> bool:
     return bool(entry and "root" in (entry.options or {}))
 
 
-def _paths(args: argparse.Namespace, project_root: Path) -> tuple[Path, Path, str]:
-    """解析 ``--deps`` / ``--root`` / ``--package`` 三元组。
+def resolve_face(
+    project_root: Path,
+    *,
+    root: str | None = None,
+    package: str | None = None,
+    deps: str | None = None,
+) -> FaceConfig:
+    """deps 扫描面单一真源（deps 子命令与 docs 新鲜度共用）。
 
-    优先级：显式 ``--root`` → 宿主 ``guards.json`` 的 ``deps`` 段 → 引擎仓默认
-    ``orchd`` → 非引擎仓按布局推断（:func:`_infer_scan_root`）。
+    优先级：显式 ``root`` / ``package`` / ``deps`` → 宿主 ``guards.json`` 的 ``deps``
+    段 → 引擎仓默认 ``orchd`` → 非引擎仓按布局推断（:func:`_infer_scan_root`）。
+    宿主布局下 ``docs check`` 曾因另起一条默认根路径（``surfaces_delta.face_config``
+    的 ``orchd``）而与 ``deps check/sync`` 错面，故此处收敛为唯一入口。
     """
     policy = None
     try:
@@ -110,23 +118,38 @@ def _paths(args: argparse.Namespace, project_root: Path) -> tuple[Path, Path, st
         policy, _ = gate_policy(project_root)
     except Exception:  # noqa: BLE001 - 配置不可读/非法时回退引擎默认值
         policy = None
-    deps_rel = args.deps or (policy.deps_rel if policy else DEFAULT_DEPS_REL)
-    if args.root:
-        root = args.root
+    deps_rel = deps or (policy.deps_rel if policy else DEFAULT_DEPS_REL)
+    if root:
+        scan = root
     elif policy is not None and policy.root and (
         is_engine_repo(project_root) or _declared_scan_root(project_root)
     ):
-        root = policy.root
+        scan = policy.root
     elif is_engine_repo(project_root):
-        root = DEFAULT_ROOT
+        scan = DEFAULT_ROOT
     else:
-        root = _infer_scan_root(project_root).as_posix()
-    deps_path = project_root / deps_rel
-    root_dir = project_root / root
-    package = args.package or (policy.package if policy else None) or root_dir.name
-    if not package:
-        package = project_root.name
-    return deps_path, root_dir, package
+        scan = _infer_scan_root(project_root).as_posix()
+    root_dir = project_root / scan
+    derived = package or (policy.package if policy else None) or ""
+    resolved_package = derived or root_dir.name or project_root.name
+    return _face_config(
+        project_root, project_root / deps_rel, root_dir, resolved_package
+    )
+
+
+def _paths(args: argparse.Namespace, project_root: Path) -> tuple[Path, Path, str]:
+    """解析 ``--deps`` / ``--root`` / ``--package`` 三元组。
+
+    三元组来自 :func:`resolve_face`（扫描面唯一真源），此处只做解构，
+    不得再复制优先级判断（否则 docs 新鲜度与 deps check 会再次错面）。
+    """
+    cfg = resolve_face(
+        project_root,
+        root=args.root or None,
+        package=args.package or None,
+        deps=args.deps or None,
+    )
+    return cfg.snapshot, cfg.root_dir, cfg.package
 
 
 _partition = partition_ast_edges

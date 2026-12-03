@@ -307,14 +307,27 @@ def _cmd_docs_list(args: argparse.Namespace) -> tuple[dict, int]:
 
 
 def _deps_freshness(root: Path) -> dict:
-    """deps 面新鲜度（D4）：只观测，stale 只 warn 不阻断内容判定。"""
+    """deps 面新鲜度（D4）：与 deps check/sync 共用扫描面，stale 只 warn 不阻断。
+
+    扫描面必须与 ``deps check`` 同源（``orchd.cli.commands.deps.resolve_face``）：
+    退回 ``surfaces_delta.face_config`` 的默认根 ``orchd`` 时，宿主包根非 ``orchd``
+    （如 container 布局 ``apps/server``）会扫空目录、得到空边集摘要，与快照里按
+    真实根算出的 ``inputs_digest`` 永不相等，形成修不掉的固定 stale。
+    """
+    from orchd.cli.commands.deps import resolve_face
     from orchd.surfaces_delta import Stale, Unknown, freshness
 
+    face = resolve_face(root)
     try:
-        state = freshness(root, "deps")
+        scan_root = face.root_dir.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        scan_root = face.root_dir.as_posix()
+    scan = {"root": scan_root, "package": face.package}
+    try:
+        state = freshness(root, "deps", face)
     except Exception as exc:  # noqa: BLE001 - 新鲜度不可算即降级，不影响内容比对
         return {"face": "deps", "status": "unknown",
-                "reason": f"{type(exc).__name__}: {exc}"}
+                "reason": f"{type(exc).__name__}: {exc}", "scan": scan}
     if isinstance(state, Stale):
         return {
             "face": "deps",
@@ -322,14 +335,26 @@ def _deps_freshness(root: Path) -> dict:
             "reason": "inputs_digest_mismatch",
             "expected": state.expected,
             "actual": state.actual,
+            "scan": scan,
             "fix_command": (
                 "python .orchd/__main__.py deps sync --point merge --apply；"
                 "python .orchd/__main__.py docs sync --point merge"
             ),
         }
     if isinstance(state, Unknown):
-        return {"face": "deps", "status": "unknown", "reason": state.reason}
-    return {"face": "deps", "status": "fresh"}
+        payload = {
+            "face": "deps",
+            "status": "unknown",
+            "reason": state.reason,
+            "scan": scan,
+        }
+        if state.reason == "root_missing":
+            payload["hint"] = (
+                "扫描根不存在：核对 guards.json 的 guards.deps.root/package 是否指向"
+                "实际包根；未声明时宿主按布局推断，可能落到仓根"
+            )
+        return payload
+    return {"face": "deps", "status": "fresh", "scan": scan}
 
 
 def _cmd_docs_check(args: argparse.Namespace) -> tuple[dict, int]:

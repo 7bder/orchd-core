@@ -9,9 +9,9 @@
 - 层数：11（无依赖=0，沿 hard 边取 1 + max(依赖层)）
 - 各层节点数：0:66 / 1:79 / 2:66 / 3:34 / 4:55 / 5:35 / 6:16 / 7:9 / 8:2 / 9:2 / 10:1
 - 最大 SCC：5 节点（coverage_baseline / guards.baseline / guards.baseline_env / guards.census_baseline / guards.stable_refs；hard 顶层环 0 个）
-- 边覆盖：hard 1047 / delayed 628 / 自身子孙 253 / wildcards 7（命中 2 条，0.1%）
+- 边覆盖：hard 1047 / delayed 629 / 自身子孙 253 / wildcards 7（命中 2 条，0.1%）
 - 文件：348 个非包入口模块（预算 500 行/文件）
-- 依赖输入摘要（AST 边集）：sha256:94247490b2cad145a91aa96bef28af2b43ebd22899b85089a0e4117833db7d68
+- 依赖输入摘要（AST 边集）：sha256:77b03bdd9d6d0f4abc0c228550d50d6c1ae12b28fc20d9f7ec08fa8f9a740ee5
 
 ## 2. 逐模块影响面
 
@@ -37,9 +37,9 @@
 | `orchd/cli/commands/control/proposals.py` | 4 | 2 | - | - | 469/500 | no-anchor |
 | `orchd/cli/commands/control/register.py` | 4 | 0 | - | - | 268/500 | no-anchor |
 | `orchd/cli/commands/control/roundtrip.py` | 6 | 1 | - | - | 196/500 | no-anchor |
-| `orchd/cli/commands/deps.py` | 11 | 0 | tests/test_deps.py | orchd/cli/commands/deps.py | 704/500 | over-budget |
+| `orchd/cli/commands/deps.py` | 11 | 1 | tests/test_deps.py | orchd/cli/commands/deps.py | 727/500 | over-budget |
 | `orchd/cli/commands/design.py` | 10 | 0 | - | orchd/cli/commands/design.py | 952/500 | over-budget |
-| `orchd/cli/commands/docs.py` | 9 | 0 | tests/test_docs.py | orchd/cli/commands/docs.py | 658/500 | over-budget |
+| `orchd/cli/commands/docs.py` | 10 | 0 | tests/test_docs.py | orchd/cli/commands/docs.py | 683/500 | over-budget |
 | `orchd/cli/commands/draft.py` | 2 | 0 | tests/test_draft.py | orchd/cli/commands/draft.py | 94/500 | ok |
 | `orchd/cli/commands/features.py` | 1 | 0 | - | orchd/cli/commands/features.py | 52/500 | ok |
 | `orchd/cli/commands/guards.py` | 3 | 0 | - | orchd/cli/commands/guards.py | 315/500 | ok |
@@ -340,7 +340,7 @@
 | `orchd/surface_role.py` | 2 | 2 | - | - | 44/500 | no-anchor |
 | `orchd/surface_writer.py` | 2 | 6 | - | - | 240/500 | no-anchor |
 | `orchd/surfaces.py` | 5 | 19 | tests/test_surfaces.py | - | 2265/500 | cycle |
-| `orchd/surfaces_delta.py` | 2 | 8 | - | - | 528/500 | over-budget |
+| `orchd/surfaces_delta.py` | 2 | 8 | - | - | 532/500 | over-budget |
 | `orchd/surfaces_delta_materialize.py` | 5 | 3 | - | - | 346/500 | no-anchor |
 | `orchd/verify/coverage.py` | 1 | 3 | - | orchd/verify/ | 196/500 | ok |
 | `orchd/verify/decision.py` | 3 | 1 | - | orchd/verify/ | 76/500 | ok |

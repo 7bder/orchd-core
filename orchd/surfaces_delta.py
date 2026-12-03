@@ -504,10 +504,14 @@ def freshness(
 ) -> Fresh | Stale | Unknown:
     """面快照新鲜度：``inputs_digest`` 与当前 AST 边集比对（只读，不写盘）。
 
+    - 扫描根不存在 → :class:`Unknown`（``root_missing``）：空边集摘要不是「合法空包」
+      的证据，继续比对会同时制造假 stale 与假 fresh；
     - 快照缺失 / 无 ``inputs_digest`` / 不可读 → :class:`Unknown`（降级，不误判）；
     - 一致 → :class:`Fresh`；不一致 → :class:`Stale`（基线可能陈旧，仅 warn）。
     """
     cfg = config or face_config(root, face)
+    if not cfg.root_dir.is_dir():
+        return Unknown(reason="root_missing")
     try:
         snapshot = load_snapshot(root, face, cfg)
     except DeltaError as exc:
