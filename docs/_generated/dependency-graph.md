@@ -110,7 +110,7 @@
 | `orchd/drift_closure.py` | 5 | 4 | tests/test_drift_closure.py | - | 998/500 | over-budget |
 | `orchd/errors.py` | 0 | 141 | tests/test_errors.py | - | 222/500 | ok |
 | `orchd/facts.py` | 4 | 8 | - | - | 688/500 | over-budget |
-| `orchd/features/manifest.py` | 1 | 2 | tests/test_features_manifest.py | - | 508/500 | over-budget |
+| `orchd/features/manifest.py` | 1 | 2 | tests/test_features_manifest.py | - | 509/500 | over-budget |
 | `orchd/gate/rules.py` | 2 | 0 | - | orchd/gate/ | 555/500 | over-budget |
 | `orchd/gitops/_const.py` | 0 | 16 | - | - | 25/500 | no-anchor |
 | `orchd/gitops/_run.py` | 2 | 10 | - | - | 77/500 | no-anchor |
