@@ -86,7 +86,7 @@
 | `orchd/docsgen/blocks.py` | 1 | 0 | - | - | 176/500 | no-anchor |
 | `orchd/docsgen/generators.py` | 19 | 0 | - | - | 1127/500 | over-budget |
 | `orchd/docsgen/merge_refresh.py` | 5 | 1 | - | - | 195/500 | no-anchor |
-| `orchd/doctor/checks_env.py` | 4 | 1 | tests/test_doctor_checks_env.py | - | 192/500 | ok |
+| `orchd/doctor/checks_env.py` | 4 | 1 | tests/test_doctor_checks_env.py | - | 207/500 | ok |
 | `orchd/doctor/checks_repo.py` | 15 | 1 | - | - | 758/500 | over-budget |
 | `orchd/doctor/checks_runtime.py` | 7 | 1 | - | - | 823/500 | over-budget |
 | `orchd/doctor/checks_schema.py` | 3 | 2 | - | - | 69/500 | no-anchor |

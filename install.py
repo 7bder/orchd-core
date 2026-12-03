@@ -409,15 +409,52 @@ def _resolve(src_name: str) -> Path:
     return p
 
 
-def _copy_tree(src: Path, dst: Path) -> None:
-    """整目录拷贝（dst 已存在则先清空再拷贝，避免残留陈旧文件）。
+def _sync_tree(
+    src: Path, dst: Path, prefix: str, planned: set[str] | None = None,
+) -> None:
+    """按计划面同步目录（task-installer-overwrite-safety）。
 
-    跳过 ``__pycache__`` / ``*.pyc``：字节码是可再生产物，并行门禁（如 hygiene
-    清理缓存）在拷贝途中删掉源目录会让 ``copytree`` 半路 WinError 3。
+    旧的 ``_copy_tree`` 是「dst 存在即 rmtree 再整树拷贝」，宿主在 ``.orchd/rules``
+    / ``templates`` / ``schema`` 里自建的文件会被静默删除且无备份、无报告。改为
+    逐文件同步：
+
+    - 源目录里的文件逐个写入（内容相同则跳过，避免无谓改写）；
+    - 目录内**计划外**文件（宿主自加）原样保留；
+    - 计划内但源里已下架的文件删除（替代旧 rmtree 的陈旧文件清理语义）；
+    - ``__pycache__`` / ``*.pyc`` 不参与（可再生产物，并行门禁清理时会半路消失）。
+
+    Args:
+        src: 分发源目录。
+        dst: 目标目录。
+        prefix: 目标目录在 ``.orchd`` 下的相对前缀（如 ``rules``、``orchd``）。
+        planned: ``.orchd`` 相对路径全集（``_planned_relpaths``）；None 表示调用方
+            无从判定计划面，此时不删任何既有文件（保守：宁可留旧件也不删宿主文件）。
     """
-    if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    if not src.is_dir():
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    shipped: set[str] = set()
+    for path in src.rglob("*"):
+        if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
+            continue
+        rel = f"{prefix}/{path.relative_to(src).as_posix()}" if prefix else \
+            path.relative_to(src).as_posix()
+        shipped.add(rel)
+        target = dst / path.relative_to(src)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and target.read_bytes() == path.read_bytes():
+            continue
+        shutil.copy2(path, target)
+    if planned is None:
+        return
+    for path in sorted(dst.rglob("*"), reverse=True):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        rel = f"{prefix}/{path.relative_to(dst).as_posix()}" if prefix else \
+            path.relative_to(dst).as_posix()
+        # 只删「计划内、但本次不再分发」的陈旧文件；计划外 = 宿主资产，永不删。
+        if rel in planned and rel not in shipped:
+            path.unlink()
 
 
 def _clean_pycache(root: Path) -> None:
@@ -425,101 +462,68 @@ def _clean_pycache(root: Path) -> None:
         shutil.rmtree(pyc, ignore_errors=True)
 
 
-def _git_ls_files(host: Path) -> set[str] | None:
-    """宿主 git 跟踪文件集合（相对宿主根的 posix 路径）；非 git 宿主 → None。"""
+def _git_available(host: Path) -> bool:
+    """宿主 git 是否可用（与旧 ``_git_ls_files`` 返回 None 的语义对齐）。
+
+    判据本身不再读 git 索引，但需保留「非 git 宿主跳过盘点」的既有返回契约
+    （``{"checked": False, "reason": "not_a_git_repo"}``），避免下游对
+    inventory 结果形状的依赖被无声改变。
+    """
     try:
         proc = subprocess.run(
-            ["git", "-C", str(host), "ls-files"],
+            ["git", "-C", str(host), "rev-parse", "--git-dir"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=30,
+            timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return {
-        ln.strip().replace("\\", "/")
-        for ln in (proc.stdout or "").splitlines() if ln.strip()
-    }
+        return False
+    return proc.returncode == 0
 
 
 def _check_engine_inventory(host: Path, orchd: Path) -> dict:
-    """入库完整性断言（task-vendored-engine-integrity）。
+    """引擎资产自足性断言（task-installer-inventory-selfcontained）。
 
-    背景（1.4.5 实踩）：安装器 ``.orchd/.gitignore``（``/*`` + 豁免集，不含
-    ``orchd/``）使升级新增的引擎文件落盘即被忽略、永不入库；
-    ``git worktree add`` 只带已跟踪文件 → 新 worktree 缺文件 → done 稳定 E999。
+    历史（task-vendored-engine-integrity）：1.4.5 时 ``.orchd/.gitignore``（``/*`` +
+    豁免集，不含 ``orchd/``）让升级新增的引擎文件落盘即被忽略，而 claim 建 worktree
+    走 ``git worktree add`` 只带已跟踪文件 → 新 worktree 缺文件 → done 稳定 E999。
+    当时的处置是断言「盘上引擎文件必须全部入库」。
 
-    判定（布局感知——flat 宿主不跟踪引擎完全合法，不得误伤）：
-    - 非 git 宿主 → ``{"checked": False, "reason": "not_a_git_repo"}``；
-    - 磁盘 ``.orchd/orchd/**/*.py`` 全被跟踪 → ``{"checked": True, "missing": []}``；
-    - 差集非空 + container 布局（worktree 必用 git 检出，缺文件必断）→ 警告留痕
-      （``missing`` + ``hint`` + ``warning``），**不阻断**；
-    - 差集非空 + flat/未知布局 → 警告留痕（``missing`` + ``hint``），不阻断。
+    前提早已失效（task-installer-inventory-selfcontained）：worktree 生命周期改为
+    整目录传播 ``orchd`` / ``schema`` / ``templates`` / ``scripts``（见
+    ``orchd/worktree/lifecycle/engine.py`` 的 ``_WORKTREE_ASSET_DIRS`` 与
+    create/reuse/recreate 三条路径），引擎是否入 git 与任务能否跑起来无关。
+    旧判据在此前提下恒真报 393 条，且 container 分支要求 ``git add -f``——正好
+    覆盖本仓自立的忽略契约，与同一函数 flat 分支的「切勿强行入库」自相矛盾。
 
-    task-installer-inventory-atomicity（诚实语义路线）：container 差集非空**不再抛错**。
-    断言在 ``_assemble_assets`` 之后执行——此刻盘已改且无回滚，抛错只会被 CLI 兜底成
-    ``{"installed": false}`` 而与磁盘矛盾（盘已完整升级、响应却报未安装）。改为返回
-    结构化 ``missing``/``warning``/``hint``，使 ``--agent`` JSON 与磁盘真实状态一致。
-    检出能力不削弱：``missing`` 仍完整列出未入库文件（负控见测试）。
+    判据改为「claim 传播源自足性」：这四类资产在盘上齐备即可，不再读 git 索引。
+    - 非 git 宿主（或 git 不可用）→ ``{"checked": False, "reason": "not_a_git_repo"}``；
+    - 齐备 → ``{"checked": True, "missing": []}``；
+    - 缺件 → ``warning=engine_assets_missing`` + ``missing``（不阻断：安装器此刻
+      已写完盘，抛错只会得到与磁盘矛盾的 ``installed: false``）。
     """
-    engine = orchd / "orchd"
-    disk = set()
-    if engine.is_dir():
-        for p in sorted(engine.rglob("*.py")):
-            try:
-                disk.add(p.relative_to(host).as_posix())
-            except ValueError:
-                continue
-    tracked = _git_ls_files(host)
-    if tracked is None:
+    if not _git_available(host):
         return {"checked": False, "reason": "not_a_git_repo"}
-    missing = sorted(disk - tracked)
+    missing: list[str] = []
+    for rel in ("orchd/__init__.py", "scripts/file_census.py",
+                "schema/_master.schema.json"):
+        if not (orchd / rel).is_file():
+            missing.append(f".orchd/{rel}")
+    templates = orchd / "templates"
+    if not templates.is_dir() or not any(templates.glob("*-reviewer.md")):
+        missing.append(".orchd/templates/*-reviewer.md")
     if not missing:
         return {"checked": True, "missing": []}
-    # task-inventory-honesty（F2）：flat/unknown 与 container 用两套文案——
-    # flat 宿主不跟踪引擎完全合法（vendored 随安装器更新，不依赖 git 检出），
-    # 旧文案复用 container 的“缺文件即 E999 + git add -f”纯属误导，且与
-    # .orchd/.gitignore 的 /* 忽略契约自相冲突（-f 即覆盖本仓自立的忽略）。
-    layout = "unknown"
-    try:
-        marker = orchd / ".layout.json"
-        if marker.is_file():
-            import json as _json
-
-            layout = str(_json.loads(
-                marker.read_text(encoding="utf-8")) .get("layout", "unknown"))
-    except (OSError, ValueError):
-        layout = "unknown"
-    if layout == "container":
-        hint = (
-            "升级新增的引擎文件未入库（.orchd/.gitignore 覆盖了 orchd/）："
-            "任务 worktree 是 git 纯净检出，缺文件即 done E999。请入库后提交："
-            "git add -f .orchd/orchd/ ':(exclude)*__pycache__*'"
-            "（POSIX sh/bash 用单引号；Windows cmd/PowerShell 改用双引号或"
-            " --pathspec-from-file=<清单>）"
-            "（-f 必需：忽略规则覆盖所致，非宿主失误）；切勿用无排除的整目录 add"
-            "——会把 __pycache__/*.pyc 一并入库。未入库：%s"
-            % _shorten_list(missing)
-        )
-        try:
-            print(f"orchd ▸ [inventory] 提示：{hint}", file=sys.stderr)
-        except OSError:
-            pass
-        return {"checked": True, "missing": missing,
-                "warning": "container_layout_untracked_engine", "hint": hint}
     hint = (
-        "flat/未知布局下 %d 个引擎文件在盘不在库，属合法状态，无需处理"
-        "（flat 宿主不跟踪 .orchd/orchd/，引擎随安装器更新；切勿强行入库"
-        "——那会覆盖本仓 .orchd/.gitignore 的忽略契约）：%s"
-        % (len(missing), _shorten_list(missing))
+        "引擎传播资产不齐，任务 worktree 会缺失运行资源。"
+        "请重新执行安装器（orchd install . --update --force）补齐：%s"
+        % _shorten_list(missing)
     )
     try:
         print(f"orchd ▸ [inventory] 提示：{hint}", file=sys.stderr)
     except OSError:
         pass
-    return {"checked": True, "missing": missing, "warning": "flat_layout_untracked_engine",
-            "hint": hint}
+    return {"checked": True, "missing": missing,
+            "warning": "engine_assets_missing", "hint": hint}
 
 
 def _copy_generated_docs(orchd: Path, plan: dict) -> list[str]:
@@ -537,10 +541,11 @@ def _copy_generated_docs(orchd: Path, plan: dict) -> list[str]:
 def _assemble_assets(orchd: Path, plan: dict | None = None) -> None:
     """组装分发资产（首次安装 / --update / --force 共用；内容面 = package-plan）。"""
     plan = load_package_plan() if plan is None else plan
+    planned = set(_planned_relpaths(plan))
     (orchd / "docs").mkdir(parents=True, exist_ok=True)
 
-    # vendored 只读引擎
-    _copy_tree(ENGINE_DIR, orchd / "orchd")
+    # vendored 只读引擎（按计划面同步：宿主在 .orchd/ 内自加的文件不被删）
+    _sync_tree(ENGINE_DIR, orchd / "orchd", "orchd", planned)
     # census 生成器：merge 物化必须在任务 worktree 执行（E018），生成器须随安装
     # 就位；只装这一个文件，不整目录复制 scripts/（其余为发布侧脚本，宿主不需要）。
     # 运行时资源（census 生成器等）：不整目录复制 scripts/，只按清单逐文件安装。
@@ -555,7 +560,7 @@ def _assemble_assets(orchd: Path, plan: dict | None = None) -> None:
         shutil.copy2(src_path, target)
     # schema / templates / rules 资源
     for src_name, dst_name in _plan_entries(plan, "resource_dirs"):
-        _copy_tree(_resolve(src_name), orchd / dst_name)
+        _sync_tree(_resolve(src_name), orchd / dst_name, dst_name, planned)
     # docs/ 单文档（计划里的 dst 即安装后相对路径）
     for src_name, dst_name in _plan_entries(plan, "resource_files"):
         target = orchd / dst_name
@@ -589,6 +594,9 @@ def _assemble_assets(orchd: Path, plan: dict | None = None) -> None:
         shutil.copy2(plan_source, target)
 
     _clean_pycache(orchd)
+    # 文本资产统一 LF 落盘（task-installer-eol-ownership）：源树/分发副本可能带
+    # CRLF，宿主侧与引擎生成物（恒 LF）混排会让「宿主改动」判定失真。
+    _normalize_text_eol(orchd, _planned_relpaths(plan))
 
 
 def _planned_relpaths(plan: dict | None = None) -> list[str]:
@@ -1018,12 +1026,113 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+#: 文本资产扩展名白名单（task-installer-eol-ownership）：安装器把这类资产按 LF
+#: 落盘，且所有权判定用「EOL 归一后的内容摘要」，避免源树 CRLF 与宿主 LF 互判为
+#: 宿主改动（实测 5 份 docs/_generated/*.md 逐行一致、仅行尾不同却被备份）。
+_TEXT_EOL_SUFFIXES = frozenset({
+    ".py", ".md", ".markdown", ".json", ".sh", ".in", ".toml", ".txt",
+    ".yml", ".yaml", ".cfg", ".ini",
+})
+
+
+def _is_text_relpath(name: str) -> bool:
+    """按文件名判定是否文本资产（白名单 + 无扩展名 + 点文件）。"""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base in (".gitignore", ".gitattributes", ".editorconfig"):
+        return True
+    suffix = Path(base).suffix
+    if suffix in _TEXT_EOL_SUFFIXES:
+        return True
+    return suffix == ""
+
+
+def _normalize_eol_bytes(data: bytes) -> bytes:
+    """CRLF / 裸 CR → LF（幂等；BOM 与其余字节原样保留）。"""
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    """内容摘要：文本资产先做 EOL 归一，二进制按原字节。
+
+    存量宿主（上一版安装器按源字节 copy2 落 CRLF）首次 ``--update`` 时，登记值
+    （旧版原始字节哈希）与新算法不同 → 本函数升级后按归一值重算，``previous``
+    仍为旧原始哈希，故首跑可能记一次改动；从第二跑起稳定。语义为「内容是否被
+    宿主改过」，行尾不属于内容。
+    """
+    data = path.read_bytes()
+    if _is_text_relpath(path.name) and b"\x00" not in data:
+        data = _normalize_eol_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write_text_lf(path: Path, text: str) -> None:
+    """写 UTF-8 文本并强制 LF 行尾（Windows 的 newline 翻译不得掺入 CR）。
+
+    安装器自产的回执（``.install-manifest.json``）、骨架（IDEAS.md / CHANGELOG.md 等）
+    与首次生成的保留数据（``shared/*.json``）必须与分发源同口径落 LF：宿主
+    ``--update`` 的改动判定以内容摘要为准，行尾漂移会让「宿主未改」失真、备份失真。
+    """
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def _normalize_text_eol(orchd: Path, relpaths: list[str]) -> int:
+    """把 ``.orchd`` 内计划面文本资产统一重写为 LF（仅在含 CR 时写盘）。
+
+    Returns:
+        实际重写的文件数（幂等：二次运行恒 0）。
+    """
+    rewritten = 0
+    for rel in relpaths:
+        target = orchd / rel
+        if not target.is_file() or not _is_text_relpath(rel):
+            continue
+        try:
+            raw = target.read_bytes()
+        except OSError:
+            continue
+        # 与 _sha256_file 同口径：文本后缀但含 NUL 的文件按二进制处理，不归一。
+        if b"\x00" in raw or b"\r" not in raw:
+            continue
+        target.write_bytes(_normalize_eol_bytes(raw))
+        rewritten += 1
+    return rewritten
+
+
+def _shipped_source_for(rel: str, plan: dict | None = None) -> Path | None:
+    """安装后相对路径 → 分发源文件（用于「内容等于源即视为宿主未改」判定）。
+
+    与 ``_assemble_assets`` 的落盘映射逐类对应；返回 None 表示该文件由安装器
+    生成（如 ``VERSION``），没有可比对的源。
+    """
+    plan = load_package_plan() if plan is None else plan
+    rel = rel.replace("\\", "/")
+    if rel.startswith("orchd/"):
+        return ENGINE_DIR / rel[len("orchd/"):]
+    generated_prefix = "docs/_generated/"
+    if rel.startswith(generated_prefix):
+        return RESOURCE_ROOT / "docs" / "_generated" / rel[len(generated_prefix):]
+    for src_name, dst_name in _plan_entries(plan, "resource_dirs"):
+        if rel.startswith(dst_name + "/"):
+            return _resolve(src_name) / rel[len(dst_name) + 1:]
+    for src_name, dst_name in _plan_entries(plan, "resource_files"):
+        if rel == dst_name:
+            return RESOURCE_ROOT / src_name
+    for src_name, dst_name in RUNTIME_FILES:
+        if rel == dst_name:
+            return RESOURCE_ROOT / src_name
+    if rel in _plan_names(plan, "packaging_files"):
+        return RESOURCE_ROOT / rel
+    if rel in _plan_names(plan, "skill_files"):
+        return _find_first_skill(rel)
+    if rel == "SKILL.md":
+        return _find_first(SKILL_CANDIDATES)
+    if rel == "__main__.py":
+        return _find_first(LAUNCHER_CANDIDATES)
+    if rel == PACKAGE_PLAN_SHARED_RELPATH:
+        src = RESOURCE_ROOT / PACKAGE_PLAN_RELPATH
+        return src if src.is_file() else RESOURCE_ROOT / PACKAGE_PLAN_RELEASE_FILENAME
+    return None
 
 
 def _read_manifest_payload(orchd: Path) -> dict:
@@ -1079,33 +1188,109 @@ def _write_manifest(
     }
     if features is not None:
         payload["features"] = features
-    (orchd / INSTALL_MANIFEST).write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_text_lf(
+        orchd / INSTALL_MANIFEST,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _backup_dir_for(orchd: Path) -> Path:
+    """本轮备份目录（同一秒内重复安装不覆盖既有备份：冲突时追加序号）。"""
+    root = orchd / ".doctor-backup"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base = root / f"install-{stamp}"
+    if not base.exists():
+        return base
+    index = 2
+    while True:
+        candidate = root / f"install-{stamp}-{index}"
+        if not candidate.exists():
+            return candidate
+        index += 1
+
+
+def _backup_to(orchd: Path, backup_dir: Path, rels: list[str]) -> None:
+    for rel in rels:
+        target = backup_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(orchd / rel, target)
 
 
 def _backup_modified_shipped(
     orchd: Path, relpaths: list[str], previous: dict[str, str],
-) -> tuple[list[str], str | None]:
+) -> tuple[list[str], list[str], str | None]:
     """覆盖前把宿主改过的 shipped 文件备份到 ``.orchd/.doctor-backup/install-<UTC>/``。
 
     只认清单里登记过、且当前 sha256 与登记值不同的文件；无清单（首次安装或从
     旧版本升级的第一跑）不误判为「宿主改过」，只建立基线。
+
+    task-installer-eol-ownership 收紧两类假阳性：
+    - ``docs/_generated/*`` 是引擎生成物（恒 LF，docs sync 会重写）→ 不进候选；
+    - 文本内容与分发源 EOL 归一后一致 → 视为宿主未改（覆盖 CRLF 存量基线迁移）。
+
+    task-installer-overwrite-safety 新增同名冲突识别（``conflicts``）：宿主在
+    计划路径上自建过文件（清单无基线）而本次分发开始覆盖它——这类文件同样先
+    备份，避免「宿主资产被无声改写」。
+
+    Returns:
+        ``(modified, conflicts, backup_dir)``；两者皆空时 backup_dir 为 None。
     """
-    modified = [
-        rel for rel in relpaths
-        if (orchd / rel).is_file()
-        and previous.get(rel) is not None
-        and _sha256_file(orchd / rel) != previous[rel]
-    ]
-    if not modified:
-        return [], None
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup_dir = orchd / ".doctor-backup" / f"install-{stamp}"
-    for rel in modified:
-        target = backup_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(orchd / rel, target)
-    return sorted(modified), str(backup_dir)
+    plan = None
+    modified: list[str] = []
+    conflicts: list[str] = []
+    for rel in relpaths:
+        if rel.startswith("docs/_generated/"):
+            continue
+        current = orchd / rel
+        if not current.is_file():
+            continue
+        if plan is None:
+            plan = load_package_plan()
+        try:
+            source = _shipped_source_for(rel, plan)
+        except FileNotFoundError:
+            source = None
+        if previous.get(rel) is None:
+            if source is not None and source.is_file() and (
+                    _sha256_file(source) != _sha256_file(current)):
+                conflicts.append(rel)
+            continue
+        if _sha256_file(current) == previous[rel]:
+            continue
+        if source is not None and source.is_file() and (
+                _sha256_file(source) == _sha256_file(current)):
+            continue
+        modified.append(rel)
+    if not modified and not conflicts:
+        return [], [], None
+    backup_dir = _backup_dir_for(orchd)
+    _backup_to(orchd, backup_dir, sorted(set(modified) | set(conflicts)))
+    return sorted(modified), sorted(conflicts), str(backup_dir)
+
+
+def _host_extra_files(
+    orchd: Path, planned: list[str] | set[str], plan: dict | None = None,
+) -> list[str]:
+    """计划面目录内、但不属于安装器计划的宿主自加文件（``.orchd`` 相对路径）。
+
+    只扫计划面覆盖的目录（引擎包 + ``resource_dirs`` + ``docs/_generated``）：
+    ``shared/`` / ``proposals/`` 等宿主数据区本就不在计划内，不在报告范围。
+    """
+    plan = load_package_plan() if plan is None else plan
+    planned_set = set(planned)
+    prefixes = {"orchd", "docs/_generated"}
+    prefixes |= {dst for _src, dst in _plan_entries(plan, "resource_dirs")}
+    extras: list[str] = []
+    for prefix in sorted(prefixes):
+        root = orchd / prefix
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*"):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            rel = f"{prefix}/{path.relative_to(root).as_posix()}"
+            if rel not in planned_set:
+                extras.append(rel)
+    return sorted(extras)
 
 
 def _next_step_text(orchd: Path, mode: str) -> str:
@@ -1172,10 +1357,8 @@ def _upgrade_host_schema(orchd: Path) -> dict:
     data.setdefault("definition_archive", {})
     indent = _json_indent_unit(text)
     try:
-        master.write_text(
-            json.dumps(data, ensure_ascii=False, indent=indent) + "\n",
-            encoding="utf-8",
-        )
+        _write_text_lf(
+            master, json.dumps(data, ensure_ascii=False, indent=indent) + "\n")
     except OSError as exc:
         return {**base, "status": "failed", "from": current, "to": latest,
                 "error": f"master 写回失败：{exc}"}
@@ -1193,6 +1376,8 @@ def _install(
     """
     orchd = host / ".orchd"
     modified: list[str] = []
+    overwritten_host_files: list[str] = []
+    host_extra_files: list[str] = []
     backup_dir: str | None = None
     # 上轮客户端指针基线：--force 为显式重建语义，不沿用旧基线（不覆盖宿主改动）。
     previous_host_files = {} if force else _read_host_files(orchd)
@@ -1208,9 +1393,11 @@ def _install(
             _assemble_assets(orchd)
             mode = "force"
         else:
-            # 就地升级：先按上次清单备份宿主改过的 shipped 文件，再覆盖分发资产。
-            modified, backup_dir = _backup_modified_shipped(
-                orchd, _planned_relpaths(), _read_manifest(orchd))
+            # 就地升级：先按上次清单备份宿主改过的 shipped 文件，再同步分发资产。
+            planned = _planned_relpaths()
+            modified, overwritten_host_files, backup_dir = _backup_modified_shipped(
+                orchd, planned, _read_manifest(orchd))
+            host_extra_files = _host_extra_files(orchd, planned)
             _assemble_assets(orchd)
             mode = "update"
     else:
@@ -1262,6 +1449,8 @@ def _install(
         "inventory": inventory,
         "features": features_summary,
         "modified_shipped_files": modified,
+        "host_extra_files": host_extra_files,
+        "overwritten_host_files": overwritten_host_files,
         "backup_dir": backup_dir,
         "next": _next_step_text(orchd, mode),
     }
@@ -1297,10 +1486,7 @@ def _ensure_snapshot_surface_policy(orchd: Path) -> dict:
         ),
         "surfaces": {},
     }
-    target.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8", newline="\n",
-    )
+    _write_text_lf(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     return {"status": "created", "path": SNAPSHOT_POLICY_HOST.as_posix()}
 
 
@@ -1335,17 +1521,15 @@ def _mk_skeleton(orchd: Path, host: Path) -> tuple[dict, dict]:
     if target.exists():
         docs[DESIGN_POLICY_RELPATH] = "exists"
     else:
-        target.write_text(
-            json.dumps(DEFAULT_DESIGN_POLICY, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        _write_text_lf(
+            target, json.dumps(DEFAULT_DESIGN_POLICY, ensure_ascii=False, indent=2) + "\n")
         docs[DESIGN_POLICY_RELPATH] = "created"
     # IDEAS.md：工作区文档根（.orchd/，引擎判定不变）
     target = orchd / "IDEAS.md"
     if target.exists():
         docs["IDEAS.md"] = "exists"
     else:
-        target.write_text(_IDEAS_TEMPLATE, encoding="utf-8")
+        _write_text_lf(target, _IDEAS_TEMPLATE)
         docs["IDEAS.md"] = "created"
     # ROADMAP.md：宿主项目根（唯一源，不在 .orchd/）——含旧布局处置决策
     roadmap_status, roadmap_record = _roadmap_disposition(host)
@@ -1356,7 +1540,7 @@ def _mk_skeleton(orchd: Path, host: Path) -> tuple[dict, dict]:
     if target.exists():
         docs["CHANGELOG.md"] = "exists"
     else:
-        target.write_text(_CHANGELOG_TEMPLATE, encoding="utf-8")
+        _write_text_lf(target, _CHANGELOG_TEMPLATE)
         docs["CHANGELOG.md"] = "created"
     # docs/system-design.md：宿主 docs/ 目录（架构与关键技术描述，纳入 git）。
     docs_dir = host / "docs"
@@ -1365,7 +1549,7 @@ def _mk_skeleton(orchd: Path, host: Path) -> tuple[dict, dict]:
         docs["docs/system-design.md"] = "exists"
     else:
         docs_dir.mkdir(parents=True, exist_ok=True)
-        target.write_text(_SYSTEM_DESIGN_TEMPLATE, encoding="utf-8")
+        _write_text_lf(target, _SYSTEM_DESIGN_TEMPLATE)
         docs["docs/system-design.md"] = "created"
     return docs, roadmap_record
 
@@ -1427,7 +1611,7 @@ def _roadmap_disposition(host: Path) -> tuple[str, dict]:
             _log_roadmap_disposition(record)
         return "exists", record
     if not has_legacy:
-        target.write_text(_ROADMAP_TEMPLATE, encoding="utf-8")
+        _write_text_lf(target, _ROADMAP_TEMPLATE)
         record["status"] = "created"
         record["action"] = "template_written"
         return "created", record
@@ -1492,7 +1676,7 @@ def _write_engine_version(orchd: Path) -> str:
     """
     version = _resolve_engine_version()
     try:
-        (orchd / "VERSION").write_text(version + "\n", encoding="utf-8")
+        _write_text_lf(orchd / "VERSION", version + "\n")
     except OSError:
         pass
     return version
@@ -1516,7 +1700,7 @@ def _write_orchd_gitignore(orchd: Path) -> str:
                 return "exists"
         except OSError:
             pass
-    target.write_text(_ORCHD_GITIGNORE, encoding="utf-8")
+    _write_text_lf(target, _ORCHD_GITIGNORE)
     return "written"
 
 
@@ -1850,6 +2034,22 @@ def main(argv: list[str] | None = None) -> int:
                     if status == "kept_host_modified"]
             if kept:
                 print(f"    提示：客户端指针保持宿主原样（未覆盖）：{_shorten_list(kept)}")
+        # task-installer-overwrite-safety：人读模式不再是「静默覆盖」——宿主改动过的
+        # shipped 文件被覆盖时，必须回显改动规模与备份目录（--agent 下仍走 JSON 字段）。
+        modified = result.get("modified_shipped_files") or []
+        overwritten = result.get("overwritten_host_files") or []
+        if modified or overwritten:
+            print(f"    提示：已覆盖宿主改动过的分发文件 {len(modified)} 个"
+                  f"（旧版已备份到 {result.get('backup_dir')}）")
+            if modified:
+                print(f"    改动文件：{_shorten_list(modified)}")
+            if overwritten:
+                print(f"    同名冲突（宿主自建、本次已被分发版覆盖）："
+                      f"{_shorten_list(overwritten)}")
+        extras = result.get("host_extra_files") or []
+        if extras:
+            print(f"    提示：保留宿主自加文件 {len(extras)} 个（不属于分发计划，未改动）："
+                  f"{_shorten_list(extras)}")
         print(f"    下一步：{result['next']}")
     # 特性维度缺件 = 安装不完整（full 特性产物缺失）：安装本体已完成（清单/骨架
     # 均已落盘，可 --update 重试），但以非零退出向调用方暴露清单漂移。

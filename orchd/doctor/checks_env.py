@@ -158,7 +158,22 @@ def _check_powershell() -> dict[str, str]:
 
 
 def _check_host_bash_exec() -> dict[str, str]:
-    """宿主 bash 执行器探针（仅 Windows）：ops_bash / winuxcmd 任一在 PATH → ok。"""
+    """宿主 bash 执行器探针（仅 Windows）。
+
+    task-doctor-host-bash-single-source：先走单一真源 ``subproc.find_bash()``
+    （Git for Windows 候选路径 + WSL 排除逻辑）；命中即 ok，并与 ``git_bash`` 项
+    同源同结论，不再出现「git_bash ok / ops_bash warn」的自相矛盾。``find_bash``
+    未命中时才退回探测 ``ops_bash`` / ``winuxcmd``。
+    """
+    try:
+        from orchd.subproc import find_bash
+
+        bash = find_bash()
+    except Exception as exc:  # noqa: BLE001 - INV-4a：探测异常转不可用项
+        return _make_check_unavailable(CAPABILITY_OPS_BASH, exc, "宿主 bash 执行器探测")
+    if bash:
+        return _make_check(
+            CAPABILITY_OPS_BASH, "ok", f"宿主 bash 执行器可用（Git Bash = {bash}）")
     try:
         found = {name: shutil.which(name) for name in _HOST_BASH_EXEC_NAMES}
     except Exception as exc:  # noqa: BLE001 - INV-4a：探测异常转不可用项
@@ -169,10 +184,10 @@ def _check_host_bash_exec() -> dict[str, str]:
                 CAPABILITY_OPS_BASH, "ok", f"宿主 bash 执行器可用（{name} = {path}）")
     return _make_check(
         CAPABILITY_OPS_BASH, "warn",
-        "宿主 bash 执行器 missing（ops_bash / winuxcmd 均不在 PATH）：宿主对话执行 "
-        "POSIX 命令的能力未检出，需宿主侧自证；引擎侧命令统一走零根入口 "
-        "python .orchd/__main__.py，不受影响。修复：由宿主提供 bash 执行器"
-        "（ops_bash）或安装 Git for Windows 后重试")
+        "宿主 bash 执行器 missing（Git Bash 与 ops_bash / winuxcmd 均未找到）：宿主"
+        "对话执行 POSIX 命令的能力未检出，需宿主侧自证；引擎侧命令统一走零根入口 "
+        "python .orchd/__main__.py，不受影响。修复：把 Git for Windows 的 bash.exe"
+        " 加入 PATH，或由宿主提供 bash 执行器（ops_bash）")
 
 
 def check_env(project_root: Path | None = None) -> list[dict[str, str]]:
