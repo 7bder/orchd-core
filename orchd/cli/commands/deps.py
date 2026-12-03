@@ -24,6 +24,7 @@ from orchd import deps as deps_query
 from orchd.cli._util import _find_orchd_dir
 from orchd.ledger import _write_text_atomic
 from orchd.lockfile import ExclusiveFileLock
+from orchd.repo_role import is_engine_repo
 from orchd.surfaces_delta import (
     DeltaError,
     FaceConfig,
@@ -57,12 +58,50 @@ def _project_root_from_cwd() -> Path:
     return Path(_find_orchd_dir()).parent
 
 
+def _infer_scan_root(project_root: Path) -> Path:
+    """宿主未配置扫描根时的推断：``src/<唯一包>`` → ``src/`` → 唯一包目录 → 仓根。
+
+    引擎仓不走此路径（保持 ``root=orchd``）；宿主没有 ``orchd/`` 与生成器，硬套默认值
+    只会 ``no_root`` 失败，因此按常见布局推断并保留 ``--root`` 显式覆盖。
+    """
+    src = project_root / "src"
+    if src.is_dir():
+        packages = sorted(
+            item for item in src.iterdir()
+            if item.is_dir() and (item / "__init__.py").is_file()
+            and not item.name.startswith(".")
+        )
+        if len(packages) == 1:
+            return packages[0].relative_to(project_root)
+        return Path("src")
+    packages = sorted(
+        item for item in project_root.iterdir()
+        if item.is_dir() and (item / "__init__.py").is_file()
+        and item.name not in {".orchd", ".git", "tests", "docs", "scripts"}
+        and not item.name.startswith(".")
+    )
+    if len(packages) == 1:
+        return packages[0].relative_to(project_root)
+    return Path(".")
+
+
+def _declared_scan_root(project_root: Path) -> bool:
+    """``guards.json`` 是否**显式**声明 deps.root（用于区分默认值与宿主意图）。"""
+    try:
+        from orchd.guards import load_guards_config
+
+        config = load_guards_config(project_root)
+    except Exception:  # noqa: BLE001 - 配置非法时交给 gate_policy 的降级路径
+        return False
+    entry = next((item for item in config.entries if item.name == "deps"), None)
+    return bool(entry and "root" in (entry.options or {}))
+
+
 def _paths(args: argparse.Namespace, project_root: Path) -> tuple[Path, Path, str]:
     """解析 ``--deps`` / ``--root`` / ``--package`` 三元组。
 
-    命令行未显式给出的项回退到宿主 ``guards.json`` 的 ``deps`` 段（与
-    ``orchd/guards/deps.py`` 的 ``gate_policy`` 单一真源）；宿主未配置时用
-    引擎默认值（``.orchd/shared/deps.json`` + ``orchd``）。
+    优先级：显式 ``--root`` → 宿主 ``guards.json`` 的 ``deps`` 段 → 引擎仓默认
+    ``orchd`` → 非引擎仓按布局推断（:func:`_infer_scan_root`）。
     """
     policy = None
     try:
@@ -72,10 +111,21 @@ def _paths(args: argparse.Namespace, project_root: Path) -> tuple[Path, Path, st
     except Exception:  # noqa: BLE001 - 配置不可读/非法时回退引擎默认值
         policy = None
     deps_rel = args.deps or (policy.deps_rel if policy else DEFAULT_DEPS_REL)
-    root = args.root or (policy.root if policy else DEFAULT_ROOT)
+    if args.root:
+        root = args.root
+    elif policy is not None and policy.root and (
+        is_engine_repo(project_root) or _declared_scan_root(project_root)
+    ):
+        root = policy.root
+    elif is_engine_repo(project_root):
+        root = DEFAULT_ROOT
+    else:
+        root = _infer_scan_root(project_root).as_posix()
     deps_path = project_root / deps_rel
     root_dir = project_root / root
     package = args.package or (policy.package if policy else None) or root_dir.name
+    if not package:
+        package = project_root.name
     return deps_path, root_dir, package
 
 
@@ -192,7 +242,18 @@ def _cmd_deps_init(args: argparse.Namespace) -> tuple[dict, int]:
         )
     if not root_dir.is_dir():
         shown = _display(root_dir, project_root)
-        return _error("no_root", f"扫描根目录不存在：{shown}", root=shown), 2
+        return (
+            _error(
+                "no_root",
+                f"扫描根目录不存在：{shown}",
+                root=shown,
+                hint=(
+                    f"用 --root <项目内相对路径> 指定扫描根，例如 "
+                    f"python .orchd/__main__.py deps init --root src/{project_root.name}"
+                ),
+            ),
+            2,
+        )
     doc = _document(root_dir, package)
     try:
         graph = deps_query.decode(doc)
@@ -208,6 +269,10 @@ def _cmd_deps_init(args: argparse.Namespace) -> tuple[dict, int]:
         "package": package,
         "dry_run": bool(args.dry_run),
         "written": not args.dry_run,
+        "hint": (
+            f"下一步：python .orchd/__main__.py deps check --root "
+            f"{_display(root_dir, project_root)}"
+        ),
         "counts": {
             "hard": sum(len(v) for v in graph.hard.values()),
             "delayed": sum(len(v) for v in graph.delayed.values()),

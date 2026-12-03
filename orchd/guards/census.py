@@ -240,6 +240,10 @@ def scan_python(project_root: Path, policy: CensusPolicy) -> dict[str, Any]:
 
     口径同引擎 ``scan``：文件级 ``len(src.splitlines())``；函数 / 类级
     ``end_lineno - lineno + 1``；跳过 ``__pycache__`` 与语法错文件。
+
+    ``inputs_digest`` 走 ``input_digest(..., normalize_eol=True)``：摘要度量的是
+    入库内容，与检出换行口径解耦（同一份 HEAD 在 CRLF 工作副本与 LF 归档算出
+    同一值），与 coverage / stable-ref 两条基线同源。
     """
     files: dict[str, int] = {}
     functions: dict[str, int] = {}
@@ -272,7 +276,7 @@ def scan_python(project_root: Path, policy: CensusPolicy) -> dict[str, Any]:
         "functions": functions,
         "classes": classes,
         "totals": root_totals(files, policy.ratchet_roots),
-        "inputs_digest": input_digest(project_root, sorted(files)),
+        "inputs_digest": input_digest(project_root, sorted(files), normalize_eol=True),
     }
 
 

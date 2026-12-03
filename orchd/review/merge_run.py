@@ -139,16 +139,16 @@ def materialize_entries(root: Path) -> list[MaterializeEntry]:
 
     快照/增量面（含 deps）只由注册表给出，不再保留任何 ``face_config`` 旁路。
     """
-    from orchd import docs_manifest
+    from orchd import docs_manifest, surface_role
 
     entries: list[MaterializeEntry] = []
-    specs = surfaces.load_surfaces(root)
+    specs = surface_role.enabled_specs(root)
     surfaces.validate_surfaces(specs)
     companions = {
         path for spec in specs.values() for path in spec.companions
     }
     for item in docs_manifest.merge_entries():
-        if item.kind == "file":
+        if item.kind == "file" and surface_role.docsgen_enabled(item.id, root):
             entries.append(
                 MaterializeEntry(
                     face=item.id,

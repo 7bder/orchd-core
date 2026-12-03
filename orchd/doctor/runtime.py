@@ -45,6 +45,7 @@ from orchd.names import (
 
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -436,6 +437,29 @@ _RUNTIME_STATE_FILES = _RuntimeStateFiles({
 
 _PROTECTED_PATHS = _SOURCE_ASSETS | _RUNTIME_STATE_FILES
 
+#: 崩溃残留 pid-tmp 的 TTL：超过该时长仍未被子进程替换/删除，视为可回收残留。
+#: P0-4：``__contains__`` 只有「是不是状态文件」一个维度，无法区分「正在写」与
+#: 「崩溃后永久留下」；TTL 补上活性维度，让陈旧残留可见、可清。
+_STALE_PID_TMP_MAX_AGE_S = 24 * 3600
+
+
+def _is_stale_pid_tmp(path: Path, now: float | None = None) -> bool:
+    """``<已知状态文件>.<pid>.tmp`` 且 mtime 超过 TTL —— 崩溃残留而非活跃原子写。
+
+    stem 必须在 ``_SOURCE_ASSETS`` 或 ``_RUNTIME_STATE_FILES`` 内；未知 stem
+    （如 ``notes.txt.123.tmp``）一律不命中，避免误删用户暂存内容。
+    """
+    match = _RuntimeStateFiles._PID_TMP_RE.match(path.name)
+    if not match:
+        return False
+    if match.group("stem") not in (_SOURCE_ASSETS | frozenset(_RUNTIME_STATE_FILES)):
+        return False
+    try:
+        age_s = (time.time() if now is None else now) - path.stat().st_mtime
+    except OSError:
+        return False
+    return age_s >= _STALE_PID_TMP_MAX_AGE_S
+
 
 def _resolve_runtime_dir(orchd_dir: Path) -> Path:
     """解析运行时残留根目录（与 Store 同根）。
@@ -468,6 +492,8 @@ def _is_protected_path(path: Path, project_root: Path) -> bool:
     if name in _SOURCE_ASSETS:
         return True
     if name in _RUNTIME_STATE_FILES:
+        if _is_stale_pid_tmp(path):
+            return False
         orchd_dir = Path(project_root) / ".orchd"
         canonical = _resolve_runtime_dir(orchd_dir)
         try:

@@ -119,6 +119,12 @@ def _plan_entries(plan: Mapping, key: str) -> list[tuple[str, str]]:
     return [(str(e.get("src")), str(e.get("dst"))) for e in plan.get(key) or []]
 
 
+#: 运行时资源（与 ``release/install.py::RUNTIME_FILES`` 同口径，见该常量注释）。
+_RUNTIME_FILES: tuple[tuple[str, str], ...] = (
+    ("scripts/file_census.py", "scripts/file_census.py"),
+)
+
+
 def _plan_names(plan: Mapping, key: str) -> list[str]:
     return [str(name) for name in plan.get(key) or []]
 
@@ -150,6 +156,9 @@ def planned_relpaths(root: Path | str, plan: Mapping | None = None) -> list[str]
     for src_name, dst_name in _plan_entries(plan, "resource_dirs"):
         _collect(rels, _resolve_resource(base, src_name), dst_name)
     rels.extend(dst for _src, dst in _plan_entries(plan, "resource_files"))
+    # 运行时资源（非宿主继承文档）：与 release/install.py::RUNTIME_FILES 同口径，
+    # 安装器刻意独立分发不反向 import 引擎，逐路径等价性由 test_host_parity 锁定。
+    rels.extend(dst for _src, dst in _RUNTIME_FILES)
     rels.extend(f"docs/_generated/{name}" for name in _plan_names(plan, "generated_doc_files"))
     rels.extend(_plan_names(plan, "packaging_files"))
     rels.extend(_plan_names(plan, "skill_files"))

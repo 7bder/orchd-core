@@ -54,7 +54,7 @@ from orchd.doctor.locks import (
 from orchd.doctor.continuity import (
     _BUILD_CACHE_DIR_NAMES, _detect_known_build_caches, _detect_merged_review_dirs,
     _detect_stale_doctor_backups, _detect_stale_rescue_refs, _detect_stale_runtime_logs,
-    _detect_stale_verify_tmps, _detect_stale_unregistered_proposals,
+    _detect_stale_verify_tmps, _detect_stale_unregistered_proposals, _detect_stale_pid_tmps,
 )
 from orchd.doctor.proposals import (
     _detect_proposals_dir_entries, _detect_stale_proposals, _detect_stray_draft_files,
@@ -897,16 +897,15 @@ def detect_residues(project_root: Path) -> list[dict[str, Any]]:
     #     副本唯一来源，--fix 与 auto_clean 恒不删，只列入人工处置展示。
     _run_detector(residues, "preserved_worktrees", project_root,
                   lambda: _detect_preserved_worktrees(project_root))
+    _run_detector(residues, "stale_pid_tmps", project_root,
+                  lambda: _detect_stale_pid_tmps(project_root))
 
     # 与自动清理通道判据对齐（task-takeover-residue-alignment AC3）：为每项标注处置档
     # （auto_clean / legacy_move / manual），单一事实源为 _AUTO_CLEAN_TYPES /
     # _LEGACY_MOVE_TYPES——卫生门禁据此区分「清理器即将处理」与「需人工处置」，不再把
     # auto-clean 级残留当卫生失败报红（消除检测器与清理通道抢跑的抖动）。
     for item in residues:
-        item.setdefault(
-            "disposition",
-            _residue_disposition(item.get("type"), item.get("action")),
-        )
+        item.setdefault("disposition", _residue_disposition(item.get("type"), item.get("action")))
     return residues
 
 
@@ -1146,6 +1145,7 @@ _AUTO_CLEAN_TYPES = frozenset({
     "stray_ledger",
     # task-cont-autoclean-detectors 五类扩展（均可回滚处置，详见各检测器 docstring）
     "stale_verify_tmp",
+    "stale_pid_tmp",
     "merged_review_dir",
     "stale_runtime_log",
     "build_cache",

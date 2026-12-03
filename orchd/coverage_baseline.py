@@ -90,7 +90,8 @@ def input_digest(root: Path | str) -> str:
     """覆盖输入摘要（源码树内容，与 commit / 时间戳无关）。"""
     from orchd.metrics import input_digest as _digest
 
-    return _digest(Path(root), measured_files(root))
+    # 归一换行：同一份 HEAD 在任何检出位置（CI 干净克隆 / 本地脏副本）摘要一致。
+    return _digest(Path(root), measured_files(root), normalize_eol=True)
 
 
 def report_path(root: Path | str) -> Path:

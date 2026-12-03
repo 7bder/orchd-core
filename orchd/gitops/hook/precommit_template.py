@@ -225,7 +225,7 @@ if [ -z "$_ORCHD_E_STAGED" ]; then
 else
     for _ORCHD_E_FILE in $_ORCHD_E_STAGED; do
         case "$_ORCHD_E_FILE" in
-            .orchd/_master.json|IDEAS.md|.orchd/IDEAS.md|ROADMAP.md|.orchd/_full_regression.json) ;;
+            .orchd/_master.json|IDEAS.md|.orchd/IDEAS.md|ROADMAP.md|.orchd/_full_regression.json|.orchd/.gitignore) ;;
             docs/_generated/*|.orchd/docs/_generated/*{MANIFEST_DOCS_PATTERNS})
                 # 生成物目录只在主干（bound）视为引擎提交；任务分支仍走 dynamic +
                 # surface_refresh（未声明的生成物刷新由第 4 步 E020 拦截）。
@@ -355,7 +355,7 @@ if [ "$SCOPE_MODE" = "dynamic" ] && [ "$TASK_ID" = "$BOUND_TASK" ]; then
     for _SC_FILE in "$@"; do
         _SC_IN=no
         case "$_SC_FILE" in
-            .orchd/_master.json|IDEAS.md|.orchd/IDEAS.md|ROADMAP.md|.orchd/_full_regression.json)
+            .orchd/_master.json|IDEAS.md|.orchd/IDEAS.md|ROADMAP.md|.orchd/_full_regression.json|.orchd/.gitignore)
                 _SC_IN=yes
                 ;;
         esac
@@ -516,12 +516,13 @@ for FILE in "$@"; do
     # 固定资产豁免（引擎自动提交路径，不在任务 files_to_edit 内）：
     # .orchd/_master.json、IDEAS.md（根布局）与 .orchd/IDEAS.md（发布态自包含
     # .orchd 布局）、ROADMAP.md（宿主项目根，唯一源）、.orchd/_full_regression.json
-    # （full-regression 的发版回归证据，同属引擎自动提交）——
+    # （full-regression 的发版回归证据）、.orchd/.gitignore（安装器忽略契约，
+    # 必须入库才能在 fresh clone/worktree 生效）——
     # amend / intake / full-regression 在 main 分支提交它们，若不豁免会被本 hook
     # 拦截（引擎自动提交零改动）。
     # 注：.orchd/ROADMAP.md 已非合法形态（ROADMAP 唯一源为宿主根），不列入豁免。
     case "$FILE" in
-        .orchd/_master.json|IDEAS.md|.orchd/IDEAS.md|ROADMAP.md|.orchd/_full_regression.json)
+        .orchd/_master.json|IDEAS.md|.orchd/IDEAS.md|ROADMAP.md|.orchd/_full_regression.json|.orchd/.gitignore)
             IN_SCOPE=yes
             ;;
         docs/_generated/*|.orchd/docs/_generated/*{MANIFEST_DOCS_PATTERNS})

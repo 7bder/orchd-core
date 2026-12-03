@@ -98,7 +98,10 @@ def _amend_persist_commit(
             [
                 str(master_path),
                 str(ws_root / "IDEAS.md"),
-                str(ws_root / "ROADMAP.md")
+                str(ws_root / "ROADMAP.md"),
+                # .orchd/.gitignore 是安装器忽略契约本身：必须入库，否则 fresh
+                # clone/worktree 丢失契约、运行态文件全部变 untracked。
+                str(ws_root / ".gitignore"),
             ] + [str(item) for item in (extra_commit_paths or []) if str(item).strip()],
             f"chore(intake): orchd amend — {summary}",
         )

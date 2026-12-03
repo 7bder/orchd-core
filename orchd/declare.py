@@ -118,9 +118,10 @@ def gitignored_paths(project_root: Path | str, paths: Iterable[str]) -> set[str]
     一次批量调用；非 git 仓库 / 不可用 / 探测失败返回空集（保守不误判：无法证明
     被忽略就不拒绝声明），调用方据此保持既有行为。
 
-    **必须 bytes 传输 + -z**：Windows 文本模式会把 stdin 的 LF 转成 CRLF，git 把
-    尾随 CR 当成路径的一部分，输出变成带引号的转义形态，合法路径永远匹配不上
-    （实测输出为「双引号包裹 + 尾随 CR」）。
+    **必须 bytes 传输 + NUL 分隔**：``-z`` 下 git 以 NUL 切分 stdin，若用 LF 拼接，
+    所有路径会被当成一个含换行的伪路径：单条时它命中宽泛忽略规则、strip 后恰好等于
+    真实路径（假阳性），多条时与真实路径集合无交集（全量漏判）。同时 Windows 文本
+    模式会把 LF 转成 CRLF，一并规避。
     """
     keys = [key for key in (normalize_path(p) for p in paths) if key]
     if not keys:
@@ -128,7 +129,7 @@ def gitignored_paths(project_root: Path | str, paths: Iterable[str]) -> set[str]
     try:
         proc = subprocess.run(
             ["git", "-C", str(project_root), "check-ignore", "-z", "--stdin"],
-            input=(chr(10).join(keys) + chr(10)).encode("utf-8"),
+            input=(chr(0).join(keys) + chr(0)).encode("utf-8"),
             capture_output=True, timeout=20,
         )
     except (OSError, subprocess.SubprocessError):

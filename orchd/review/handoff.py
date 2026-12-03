@@ -818,6 +818,28 @@ def _build_review_handoff_impl(
         from orchd.guide import _ENTRY_CMD
         from orchd.ledger.session import session_start
 
+        # 先做全部「不需要 token」的准备与校验：模板路由 / 清单 / 范围 / 指纹
+        # 任何一项失败都不得 mint，否则会留下永远无法被领审的孤儿 reviewer session。
+        if not implementer_fingerprint:
+            return _handoff_error(
+                "handoff_render_failed",
+                "comments 首句所需实现者指纹缺失"
+                f"（implementer={implementer_fingerprint!r}）",
+                "done 已成功；请人工核对 DONE 事件后取号领审",
+            )
+        template = template_for_phase(phase)
+        if not template:
+            return _handoff_error(
+                "handoff_render_failed",
+                "审查模板路由不可达（orchd.guide.template_for 未返回候选）",
+                "done 已成功；请检查 templates/ 与模板路由后人工取号领审",
+            )
+        files = files_to_review(task_def, shared, phase)
+        review_scope = build_review_scope(store, task_id, worktree, phase)
+        scope_for_prompt = compact_payload(
+            review_scope, orchd_dir, REVIEW_SCOPE_ARTIFACT, task_id)
+        design_checklist = design_decision_placeholders(task_def)
+
         try:
             minted = session_start(
                 orchd_dir,
@@ -832,24 +854,12 @@ def _build_review_handoff_impl(
                 "done 已成功；请人工取号（kind=reviewer、parent 取上列 DONE 会话）后再领审",
             )
         reviewer_fingerprint = str(minted.get("fingerprint") or "").strip()
-        if not implementer_fingerprint or not reviewer_fingerprint:
+        if not reviewer_fingerprint:
             return _handoff_error(
                 "handoff_render_failed",
-                "comments 首句所需指纹缺失"
-                f"（implementer={implementer_fingerprint!r}, reviewer={reviewer_fingerprint!r}）",
-                "首句必须含实现者与审查者 12 位指纹；请人工核对 DONE 事件与会话 runtime",
+                f"comments 首句所需审查者指纹缺失（reviewer={reviewer_fingerprint!r}）",
+                "首句必须含实现者与审查者 12 位指纹；请人工核对会话 runtime",
             )
-        template = template_for_phase(phase)
-        if not template:
-            return _handoff_error(
-                "handoff_render_failed",
-                "审查模板路由不可达（orchd.guide.template_for 未返回候选）",
-                "done 已成功；请检查 templates/ 与模板路由后人工取号领审",
-            )
-        files = files_to_review(task_def, shared, phase)
-        review_scope = build_review_scope(store, task_id, worktree, phase)
-        scope_for_prompt = compact_payload(
-            review_scope, orchd_dir, REVIEW_SCOPE_ARTIFACT, task_id)
         prompt = render_handoff_prompt(
             task_id=task_id,
             phase=phase,
@@ -864,7 +874,7 @@ def _build_review_handoff_impl(
             entry_cmd=_ENTRY_CMD,
             project_root=str(root),
             review_scope=scope_for_prompt,
-            design_checklist=design_decision_placeholders(task_def),
+            design_checklist=design_checklist,
         )
     except Exception as exc:  # 准备/渲染阶段任何异常都归 handoff_render_failed
         return _handoff_error(

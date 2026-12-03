@@ -91,6 +91,9 @@ def intake_commit(
             # task-master-archive-intake-commit：v3 归档件与 master 同族的摄入产物，
             # master-archive 写了盘却不在提交清单里 ⇒ 归档永不入库（IDEAS-archive 同族第 2 例）。
             str(_resolve_lock_orchd_dir(project_root) / MASTER_ARCHIVE_FILE),
+            # 忽略契约本身：安装器已自豁免 !/.gitignore，但摄入提交清单漏它
+            # ⇒ fresh 安装后契约长期未跟踪（C2 同源缺口）。
+            str(_resolve_lock_orchd_dir(project_root) / ".gitignore"),
         ]
         commit_message = message or "chore(intake): orchd intake — commit intake products"
         commit = ensure_committed(project_root, paths, commit_message)

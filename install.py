@@ -96,6 +96,10 @@ RESOURCE_FILES = [
     # （plan resource_files 与 deprecated 常量同批对齐，锁在 test_release_self_contained）。
     ("docs", "host-inheritance.md"),
 ]
+# 运行时资源（非宿主继承文档，不进 package-plan 分档）：merge 物化必须在任务
+# worktree 执行（E018），故 census 生成器须随发行版就位；同步脚本 CORE_FILES
+# 必须同名登记，两侧由 test_release_self_contained / test_host_parity 锁定。
+RUNTIME_FILES = [("scripts/file_census.py", "scripts/file_census.py")]
 # DEPRECATED（fallback-only）：预生成契约文档快照（task-docsgen-gate）——安装器把六份
 # 产物放进 <host>/.orchd/docs/_generated/，宿主 docs check 只读校验，不依赖运行时生成。
 GENERATED_DOC_FILES = (
@@ -263,6 +267,7 @@ _ORCHD_GITIGNORE = """\
 # 契约：IDEAS / SKILL（含外置 skill-*.md） / shared / _master.json / rules 入库；
 # ROADMAP 与运行时不入库。
 /*
+!/.gitignore
 !/_master.json
 !/shared/
 !/IDEAS.md
@@ -536,6 +541,18 @@ def _assemble_assets(orchd: Path, plan: dict | None = None) -> None:
 
     # vendored 只读引擎
     _copy_tree(ENGINE_DIR, orchd / "orchd")
+    # census 生成器：merge 物化必须在任务 worktree 执行（E018），生成器须随安装
+    # 就位；只装这一个文件，不整目录复制 scripts/（其余为发布侧脚本，宿主不需要）。
+    # 运行时资源（census 生成器等）：不整目录复制 scripts/，只按清单逐文件安装。
+    # 最小/部分源码布局（测试夹具、源码子集）允许缺件并跳过；发行版完整性由
+    # release CORE_FILES 与 scripts/verify_release_self_contained.py 门禁兜底。
+    for src_name, dst_name in RUNTIME_FILES:
+        src_path = RESOURCE_ROOT / src_name
+        if not src_path.is_file():
+            continue
+        target = orchd / dst_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_path, target)
     # schema / templates / rules 资源
     for src_name, dst_name in _plan_entries(plan, "resource_dirs"):
         _copy_tree(_resolve(src_name), orchd / dst_name)
@@ -599,6 +616,7 @@ def _planned_relpaths(plan: dict | None = None) -> list[str]:
     for src_name, dst_name in _plan_entries(plan, "resource_dirs"):
         collect(_resolve(src_name), dst_name)
     rels.extend(dst for _src, dst in _plan_entries(plan, "resource_files"))
+    rels.extend(dst for _src, dst in RUNTIME_FILES)
     rels.extend(f"docs/_generated/{name}" for name in _plan_names(plan, "generated_doc_files"))
     rels.extend(_plan_names(plan, "packaging_files"))
     rels.extend(_plan_names(plan, "skill_files"))
@@ -1249,9 +1267,7 @@ def _install(
     }
 
 
-SNAPSHOT_POLICY_SHIPPED = Path("templates") / "snapshot-surface-policy.json"
 SNAPSHOT_POLICY_HOST = Path("shared") / "surfaces.json"
-_SNAPSHOT_REQUIRED_FACE = "deps"
 
 
 def _json_indent_unit(text: str) -> str:
@@ -1263,161 +1279,29 @@ def _json_indent_unit(text: str) -> str:
     return "  "
 
 
-def _object_span(text: str, key: str) -> tuple[int, int] | None:
-    """返回 ``"key": { ... }`` 中花括号的开闭下标（跳过字符串内花括号）。"""
-    match = re.search(r'"%s"\s*:\s*\{' % re.escape(key), text)
-    if match is None:
-        return None
-    start = match.end() - 1
-    depth = 0
-    in_string = False
-    escaped = False
-    for index in range(start, len(text)):
-        char = text[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return start, index
-    return None
-
-
-def _insert_deps_surface_text(text: str, deps: dict) -> str | None:
-    """在 ``surfaces`` 对象内文本级插入 deps；不重排宿主既有键与缩进。"""
-    indent_unit = _json_indent_unit(text)
-    span = _object_span(text, "surfaces")
-    if span is not None:
-        opening, closing = span
-        line_start = text.rfind("\n", 0, opening) + 1
-        parent_indent = text[line_start:opening]
-        parent_indent = parent_indent[: len(parent_indent) - len(parent_indent.lstrip())]
-        body = text[opening + 1 : closing]
-        member_indent = ""
-        for line in body.splitlines():
-            match = re.match(r'^([ \t]+)"', line)
-            if match:
-                member_indent = match.group(1)
-                break
-        if not member_indent:
-            member_indent = parent_indent + indent_unit
-        value_text = json.dumps(deps, ensure_ascii=False, indent=indent_unit)
-        value_text = value_text.replace("\n", "\n" + member_indent)
-        has_members = bool(body.strip())
-        insertion = (
-            ("," if has_members else "")
-            + "\n"
-            + member_indent
-            + '"deps": '
-            + value_text
-            + "\n"
-            + parent_indent
-        )
-        return text[:closing] + insertion + text[closing:]
-    # 没有 surfaces 对象：在根对象收尾前补一个顶层键。
-    root_open = text.find("{")
-    if root_open < 0:
-        return None
-    depth = 0
-    in_string = False
-    escaped = False
-    for index in range(root_open, len(text)):
-        char = text[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                body = text[root_open + 1 : index]
-                member_indent = ""
-                for line in body.splitlines():
-                    match = re.match(r'^([ \t]+)"', line)
-                    if match:
-                        member_indent = match.group(1)
-                        break
-                value_text = json.dumps(
-                    {"deps": deps}, ensure_ascii=False, indent=indent_unit
-                )
-                value_text = value_text.replace("\n", "\n" + member_indent)
-                has_members = bool(body.strip())
-                insertion = (
-                    ("," if has_members else "")
-                    + "\n"
-                    + member_indent
-                    + '"surfaces": '
-                    + value_text
-                    + "\n"
-                )
-                return text[:index] + insertion + text[index:]
-    return None
-
-
 def _ensure_snapshot_surface_policy(orchd: Path) -> dict:
-    """按分发模板补齐宿主 surfaces.json 的 deps 快照面。
+    """宿主 ``surfaces.json`` 只建角色默认空注册表，不再注入引擎三面。
 
-    已有宿主策略只补**缺失的 deps 面**，其余键值与顺序保持原文件语义；
-    已存在 deps（含宿主自定义覆盖）时一个字节都不重写，因此 ``--update`` 幂等。
+    宿主（非引擎仓）默认不启用 ``file_census`` / ``deps`` / ``dependency_graph``：
+    新建文件写空 ``surfaces`` 即角色默认集合；需要时由宿主显式声明该面。
+    已有文件一个字节都不重写（host-owned，``--update`` 幂等）。
     """
-    shipped = orchd / SNAPSHOT_POLICY_SHIPPED
     target = orchd / SNAPSHOT_POLICY_HOST
-    if not shipped.is_file():
-        return {"status": "template_missing", "path": SNAPSHOT_POLICY_HOST.as_posix()}
-    try:
-        template = json.loads(shipped.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return {"status": "template_invalid", "error": str(exc)}
-    template_surfaces = template.get("surfaces") or {}
-    deps = template_surfaces.get(_SNAPSHOT_REQUIRED_FACE)
-    if not isinstance(deps, dict):
-        return {"status": "template_without_deps"}
-    if not target.is_file():
-        target.write_text(
-            json.dumps(template, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8", newline="\n",
-        )
-        return {"status": "created", "path": SNAPSHOT_POLICY_HOST.as_posix()}
-    try:
-        host_policy = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return {"status": "host_invalid", "error": str(exc)}
-    if not isinstance(host_policy, dict):
-        return {"status": "host_invalid", "error": "not a JSON object"}
-    surfaces = host_policy.get("surfaces")
-    if not isinstance(surfaces, dict):
-        surfaces = {}
-        host_policy["surfaces"] = surfaces
-    if _SNAPSHOT_REQUIRED_FACE in surfaces:
+    if target.is_file():
         return {"status": "exists", "path": SNAPSHOT_POLICY_HOST.as_posix()}
-    raw = target.read_bytes()
-    crlf = b"\r\n" in raw
-    original = raw.decode("utf-8").replace("\r\n", "\n")
-    updated = _insert_deps_surface_text(original, deps)
-    if updated is None:
-        return {"status": "host_invalid", "error": "cannot locate surfaces object"}
-    if crlf:
-        updated = updated.replace("\n", "\r\n")
-    target.write_bytes(updated.encode("utf-8"))
-    return {"status": "deps_added", "path": SNAPSHOT_POLICY_HOST.as_posix()}
+    payload = {
+        "schema_version": 1,
+        "description": (
+            "宿主落地面覆盖表。空 surfaces 表示沿用角色默认集合；宿主默认不启用 "
+            "file_census/deps/dependency_graph，需要时在此显式声明。"
+        ),
+        "surfaces": {},
+    }
+    target.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8", newline="\n",
+    )
+    return {"status": "created", "path": SNAPSHOT_POLICY_HOST.as_posix()}
 
 
 def _mk_skeleton(orchd: Path, host: Path) -> tuple[dict, dict]:

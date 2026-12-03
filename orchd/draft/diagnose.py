@@ -13,6 +13,7 @@ from orchd.spec.sources import validate_source
 from orchd.spec.structure import Master, validate_structure
 from orchd.spec.verify_cmd import _basetemp_platform_issues
 from orchd.spec.verify_preview import preview_verify_command
+from orchd.surface_role import enabled_faces
 
 from .common import (
     _BLOCKING_PREVIEW_CLASSES,
@@ -105,12 +106,26 @@ def _diagnose_card(
         return extras
     deps_file = Path(project_root) / ".orchd" / "shared" / "deps.json"
     deps_missing = not deps_file.is_file()
-    if deps_missing:
+    # deps 面是否生效按仓角色判定：宿主默认关闭，显式声明后启用；引擎仓恒开。
+    deps_face_on = "deps" in enabled_faces(project_root)
+    deps_required = deps_face_on and _is_code_task(files)
+    if deps_missing and deps_required:
         diags.append(_diag(
             "E007", "block",
             "缺 .orchd/shared/deps.json：依赖边诊断无法执行（fail-closed，不再静默跳过）",
             task=task_id or None,
             hint="恢复 .orchd/shared/deps.json 后重试；无依赖图时不得输出 ok=true",
+        ))
+    elif deps_missing:
+        degraded = "deps_missing" if deps_face_on else "deps_face_off"
+        extras["deps_edges"]["degraded"] = degraded
+        diags.append(_diag(
+            "E042" if deps_face_on else "deps_face_off", "warn",
+            ("缺 .orchd/shared/deps.json：本卡未触及代码根，依赖边诊断降级（deps_missing）"
+             if deps_face_on else
+             "deps 面未启用：跳过依赖边诊断（deps_face_off；需要时在 "
+             ".orchd/shared/surfaces.json 显式声明 deps）"),
+            task=task_id or None,
         ))
 
     # 0) verify 面（合成建议 / 跨平台 basetemp）
@@ -225,8 +240,8 @@ def _diagnose_card(
         if not items:
             diags.append(_diag(exc.code.name, "block", str(exc.message), task=task_id))
 
-    # 5) deps 边硬门（E042）
-    if not deps_missing:
+    # 5) deps 边硬门（E042）：仅 deps 面启用且真源存在时执行
+    if deps_face_on and not deps_missing:
         try:
             from orchd.cli.commands.control.amend_register_gate import (
                 _register_precheck_warnings,

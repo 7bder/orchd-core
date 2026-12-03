@@ -42,6 +42,40 @@ def _engine_manifest(eng_dir: Path) -> dict[str, tuple[int, str]] | None:
         return None
 
 
+# 任务 worktree 运行引擎所需的全部 `.orchd/` 资源目录（单一真源）：
+# orchd=引擎包，schema=校验契约，templates=审查/引导模板，scripts=生成器
+# （census 等 merge 物化脚本）。安装器 `.orchd/.gitignore` 不豁免这些目录 → 不进库，
+# 故必须随 claim 建 worktree 同步；只补其中一部分会造成 C2 类环境依赖失灵。
+_WORKTREE_ASSET_DIRS = ("orchd", "schema", "templates", "scripts")
+
+
+def _asset_manifest(root: Path) -> dict[str, tuple[int, str]] | None:
+    """资源目录全文件指纹（``{相对路径: (size, sha256)}``，排除 ``__pycache__``）。
+
+    与 :func:`_engine_manifest` 的 ``*.py`` 口径不同：templates/schema/scripts 的
+    有效内容多为 md/json/sh，必须逐文件比对，否则模板漂移会被「存在即跳过」吞掉。
+    """
+    try:
+        import hashlib
+
+        root = Path(root)
+        if not root.is_dir():
+            return None
+        out: dict[str, tuple[int, str]] = {}
+        for p in sorted(root.rglob("*")):
+            if not p.is_file() or "__pycache__" in p.parts:
+                continue
+            try:
+                data = p.read_bytes()
+            except OSError:
+                continue
+            out[p.relative_to(root).as_posix()] = (
+                len(data), hashlib.sha256(data).hexdigest())
+        return out
+    except OSError:
+        return None
+
+
 def _propagate_vendored_engine(main_wt: Path, task_wt: Path) -> dict[str, Any]:
     """把主工作树 vendored 引擎同步进任务 worktree（best-effort，永不抛异常）。
 
@@ -53,9 +87,10 @@ def _propagate_vendored_engine(main_wt: Path, task_wt: Path) -> dict[str, Any]:
 
     语义：
     - 主工作树无源（自托管仓：根 ``orchd/`` 已跟踪，worktree 自带分支引擎）→ 无动作；
-    - 目标缺引擎 → 整目录拷贝（排除 ``__pycache__``），不入库；
-    - 目标已有引擎 → 比对内容指纹（task-vendored-engine-integrity）：失配
-      （主工作树升级后长寿 worktree 陈旧）即删后重拷；一致则跳过。
+    - 逐目录同步 :data:`_WORKTREE_ASSET_DIRS`（orchd/schema/templates/scripts）：
+      目标缺失即整目录拷贝（排除 ``__pycache__``），不入库；
+    - 目标已有目录 → 比对内容指纹：orchd 用 ``*.py`` 口径，其余资源用全文件口径；
+      失配（主工作树升级后长寿 worktree 陈旧）即删后重拷，一致则跳过。
     拷贝物恒为 untracked（安装器忽略契约；宿主若自行跟踪则目标已存在走跳过分支），
     故不产生已跟踪改动、不触发 E017。
 
@@ -64,27 +99,36 @@ def _propagate_vendored_engine(main_wt: Path, task_wt: Path) -> dict[str, Any]:
         拷贝失败 → ``{"ok": False, ...}``（调用方以 degraded 透出，禁止静默）。
     """
     try:
-        src = Path(main_wt) / ".orchd" / "orchd"
-        dst = Path(task_wt) / ".orchd" / "orchd"
-        if not (src / "__init__.py").is_file():
+        src_root = Path(main_wt) / ".orchd"
+        dst_root = Path(task_wt) / ".orchd"
+        if not (src_root / "orchd" / "__init__.py").is_file():
             return {"ok": True, "method": "not_needed",
                     "reason": "主工作树无 vendored 引擎（自托管布局，根 orchd/ 已跟踪）"}
-        if (dst / "__init__.py").is_file():
-            if _engine_manifest(src) == _engine_manifest(dst):
-                return {"ok": True, "method": "exists", "reason": None}
-            try:
-                shutil.rmtree(dst)
-            except OSError as exc:
-                return {"ok": False, "method": "recopy_failed",
-                        "reason": f"陈旧引擎删除失败：{exc}"[:200]}
-            method = "recopied"
-        else:
-            method = "copied"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(
-            str(src), str(dst),
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
+        methods: list[str] = []
+        for name in _WORKTREE_ASSET_DIRS:
+            src = src_root / name
+            if not src.is_dir():
+                continue
+            dst = dst_root / name
+            fingerprint = _engine_manifest if name == "orchd" else _asset_manifest
+            if dst.is_dir():
+                if fingerprint(src) == fingerprint(dst):
+                    continue
+                try:
+                    shutil.rmtree(dst)
+                except OSError as exc:
+                    return {"ok": False, "method": "recopy_failed",
+                            "reason": f"陈旧资源删除失败（{name}）：{exc}"[:200]}
+                methods.append("recopied")
+            else:
+                methods.append("copied")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(
+                str(src), str(dst),
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+        method = ("recopied" if "recopied" in methods
+                  else "copied" if methods else "exists")
         return {"ok": True, "method": method, "reason": None}
     except (OSError, shutil.Error) as exc:
         return {"ok": False, "method": "copy_failed", "reason": str(exc)[:200]}

@@ -318,6 +318,7 @@ FEATURES: tuple[Feature, ...] = (
 
 #: engine_only 模块声明：引擎内部件，非宿主可操作特性（name → 理由）。
 ENGINE_ONLY_MODULES: dict[str, str] = {
+    "surface_role": "落地面角色默认值（宿主 opt-in 面判定），被 surfaces/diagnose/merge 消费",
     "__main__": "CLI 入口壳（python -m orchd），承载层",
     "cli": "CLI 路由框架（parser/envelope/skeleton/identity 等承载层）；子命令各自映射特性",
     "constants": "全局常量真源（环境变量名/上限），内部基座",

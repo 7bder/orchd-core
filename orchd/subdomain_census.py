@@ -369,6 +369,9 @@ TOP_LEVEL_MODULE_REASONS: dict[str, str] = {
     # task-surface-writer-format：生成面单一写入口（编码/行尾/原子写契约）。
     "orchd/surface_writer.py": "生成面单一写入口（UTF-8 + LF + 原子写）；"
     "行为面由 tests/test_surface_writer.py 覆盖",
+    # task-host-deps-face-role-split：面角色默认值（宿主 opt-in 判定）。
+    "orchd/surface_role.py": "落地面角色默认值（宿主 opt-in 面判定）；"
+    "行为面由 tests/test_surfaces.py 覆盖",
     # task-shared-surface-snapshot：共享面增量读写与 merge 点物化。
     "orchd/surfaces_delta.py": "共享面增量（快照 ∪ 增量）读写；"
     "行为面由 tests/test_surfaces_delta*.py 覆盖",

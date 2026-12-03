@@ -44,8 +44,10 @@ from orchd.contracts.events import (
     TERMINAL_STATUSES as _GHOST_TERMINAL_STATUSES,
 )
 from orchd.doctor.runtime import (
+    _is_stale_pid_tmp,
     _resolve_runtime_dir,
     _run_git,
+    _RuntimeStateFiles,
     _unavailable_residue,
 )
 
@@ -301,6 +303,52 @@ def _detect_stale_verify_tmps(project_root: Path) -> list[dict[str, Any]]:
                 f"verify basetemp 遗留（约 {int(age_s // 3600)}h 未更新且无"
                 "活跃任务引用），auto_clean 移入备份区可回滚"),
         })
+    return out
+
+
+def _detect_stale_pid_tmps(project_root: Path) -> list[dict[str, Any]]:
+    """崩溃残留的原子写 pid-tmp（``<已知状态文件>.<pid>.tmp`` 且超 24h）。
+
+    P0-4：``_RuntimeStateFiles.__contains__`` 为防「可能仍在写」，把已知状态文件的
+    ``.<pid>.tmp`` 一律视作受保护，崩溃残留因此既不可见也不可清（实测
+    ``_master.json.5956.tmp`` 挂了 15 天）。这里用 TTL 补上活性维度：只报
+    已知 stem + 超龄项；未知 stem（用户暂存）一律跳过。扫 canonical runtime 与
+    ``.orchd`` 两处（container 布局下二者不同根），按解析后路径去重。
+    """
+    now = time.time()
+    roots = [
+        _resolve_runtime_dir(Path(project_root) / ".orchd"),
+        Path(project_root) / ".orchd",
+    ]
+    seen: set[Path] = set()
+    out: list[dict[str, Any]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if not entry.is_file():
+                continue
+            try:
+                key = entry.resolve()
+            except OSError:
+                continue
+            if key in seen or not _is_stale_pid_tmp(entry, now):
+                continue
+            seen.add(key)
+            try:
+                age_s = now - entry.stat().st_mtime
+            except OSError:
+                continue
+            match = _RuntimeStateFiles._PID_TMP_RE.match(entry.name)
+            pid = match.group("pid") if match else "?"
+            out.append({
+                "path": str(entry),
+                "type": "stale_pid_tmp",
+                "action": "delete",
+                "reason": (
+                    f"原子写崩溃残留（pid={pid}，约 {int(age_s // 3600)}h 未更新），"
+                    "auto_clean 直接删除（崩溃产物，无需回滚）"),
+            })
     return out
 
 
