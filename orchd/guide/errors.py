@@ -234,7 +234,7 @@ ERROR_CODE_CHANNELS: dict[str, frozenset[str]] = {
     ErrorCode.E057.name: frozenset({"A", "B"}),  # design_meta_invalid（检查器 B / done 自检 A）
     ErrorCode.E058.name: frozenset({"A", "B"}),  # design_path_invalid（同上）
     ErrorCode.E059.name: frozenset({"A"}),       # design_note_missing
-    ErrorCode.E060.name: frozenset({"A"}),       # source_unparsable: pysource._source_error raise
+    ErrorCode.E060.name: frozenset({"A"}),       # source_unparsable: pysource.source_error raise（符号改名时同步本注释）
 }
 
 # 非 ErrorCode 枚举成员的兜底发射码：code → 实测位点。
