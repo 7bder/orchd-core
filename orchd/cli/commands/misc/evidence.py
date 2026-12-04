@@ -13,6 +13,7 @@ from orchd.names import (
 
 
 import json
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -130,20 +131,42 @@ def _cmd_full_regression(args) -> tuple[dict, int]:
     # basetemp 出仓到系统临时目录（task-release-chain-hardening）：若落在项目内，
     # pytest tmp_path 进入仓库会污染 canonical root 解析（实测 140 failed）。
     basetemp = Path(tempfile.gettempdir()) / "orchd-fullreg-basetemp"
+    # 固定路径「可复用」的代价是跨轮累积：v1.6.8 实测该目录已堆到 34,404 个子目录 /
+    # 415MB，pytest 建 tmp_path 与 conftest 清理都要在里面走一遍，单轮从 ~15 分钟
+    # 拖到 >30 分钟（两次 1800s 预算都被打爆）。故每轮起跑前先整树清空，保留
+    # 「固定路径、不进仓、一次一人跑」的既有语义，只去掉累积。
+    if basetemp.exists():
+        shutil.rmtree(basetemp, ignore_errors=True)
     basetemp.mkdir(parents=True, exist_ok=True)
     # Git Bash 双引号内反斜杠会被当转义符；统一正斜杠（POSIX 路径本无反斜杠，无副作用）
     py = sys.executable.replace("\\", "/")
     basetemp_arg = str(basetemp).replace("\\", "/")
     reg_cmd = (
         f'"{py}" -m pytest tests/ -q -c pyproject.toml '
-        f"--basetemp={basetemp_arg} -n 8 --max-worker-restart=5"
+        f'-m "not slow" --basetemp={basetemp_arg} -n 8 --max-worker-restart=5'
     )
+    if sys.platform == "win32":
+        # cmd /c 的引号启发式：命令行**以引号开头**且含多对引号时，cmd 会把首尾一对
+        # 当作外层而剥掉 ⇒ `"<带空格的 py>" -m pytest ... -m "not slow"` 被拆成
+        # `C:/Users/.../User` 命令（实测 rc=1、0.0s 失败）。前置 `call` 让命令行不再
+        # 以引号开头，引号语义即原样保留；call 不在 subproc 的 quoting-builtin 回落
+        # 名单里，仍走 cmd 快速通道。POSIX 侧 bash 本就能正确处理多对引号，不加前缀。
+        reg_cmd = "call " + reg_cmd
     reg_started = time.monotonic()
     # 预算（task-flaky-hunt-freeze-gate，2026-09-22 实测）：旧值 600s 小于本机
     # 16 worker 并行实测时长（528~646s），导致 M1 冻结 B1/B2 从未盖章（命令自身
     # 超时 + 未写 last_pass_commit）。给足 2.5x 余量覆盖负载抖动；这是**发版门禁
     # 单次预算**，非测试自身超时，超时仍显式失败不留假绿。
-    regression_budget = 1500
+    # 2026-12-04 实测：用例规模已到 10,925 条（`pytest tests --collect-only`），
+    # 干净 basetemp + 8 worker 直接跑实测 27~30 分钟，1500s/1800s 两档预算都被打爆
+    # （v1.6.8 发版连续三次撞 full_regression_timeout，第三次已是每轮清空 basetemp）。
+    # 结论：单轮本身就慢，不是累积拖的。两道并行收口（2026-12-04 用户决定）：
+    # ① 门禁只跑常规集 `-m "not slow"`（slow 标记 40 条，恰为 e2e/
+    #    verify_scripts_execute/ledger/file_census 等分钟级长尾）；
+    #    slow 集仍在 `pytest -m slow` 下独立可跑（不删不跳，只切分档）。
+    # ② 预算 1800 → 2700，按全量实测 27~30 分钟给 1.5x 余量，避免贴着上限偶发超时。
+    # 仍是硬上限：超时显式失败，不留假绿。
+    regression_budget = 2700
     try:
         reg_result = run_shell(reg_cmd, str(project_root), regression_budget)
     except subprocess.TimeoutExpired:
@@ -178,7 +201,7 @@ def _cmd_full_regression(args) -> tuple[dict, int]:
         last_pass_commit=head,
         command=(
             "python -m pytest tests/ -q -c pyproject.toml "
-            "-n 8 --max-worker-restart=5"
+            '-m "not slow" -n 8 --max-worker-restart=5'
         ),
     )
     response = {

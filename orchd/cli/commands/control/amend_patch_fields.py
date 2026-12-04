@@ -707,6 +707,18 @@ def _amend_patch_fields(*, args, master, store, project_root: Path,
             overlap = _decl_withdraw_branch_overlap(
                 project_root, patch_task, [w["path"] for w in withdrawn])
             _log_decl_withdraw(patch_task, withdrawn, not_present, overlap)
+        # task-card-read-set-projection：读集是写集与依赖的投影——写集或
+        # depends_on 一变就在这里重算（amend 是写集变更的唯一入口），作者手写
+        # 且不属于任何上游写集的条目原样保留；变更经 args 交 amend_impl 落
+        # AMEND 事件（fields=files_to_read / reason=derived_projection）并在响应
+        # 里列 dropped_reference。值不变时 helper 返回 None，不产生空提交。
+        if (patch_files or patch_remove_files
+                or patch_depends_present or patch_remove_depends_present):
+            from orchd.draft.derive import sync_read_set_projection
+
+            _projection = sync_read_set_projection(target, master)
+            if _projection:
+                args._read_set_projection = _projection
         # task-amend-patch-write-after-validate：此处仅改内存 master，不落盘。
         # 后续 dry-run 预计算与 amend() 均以内存对象为准（无任何回读文件），落盘
         # 推迟到 amend() 成功之后——失败路径（E007/E025/E028）不留脏 master，

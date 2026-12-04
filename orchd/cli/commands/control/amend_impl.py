@@ -109,6 +109,48 @@ def _persist_rework_audit(
         return None
 
 
+def _persist_read_set_projection_audit(
+    *, store: Any, patch_task: str | None, change: Any,
+    agent_id: str, result: dict[str, Any],
+) -> None:
+    """读集投影同步的留痕（task-card-read-set-projection）。
+
+    ``files_to_read`` 的投影子集随写集/依赖自动重算，属派生事实而非作者意图；
+    因此不静默：变更在响应里显式给出 ``derived_projection``（含 ``added`` 与
+    ``dropped_reference``），并在 master 持久化成功后补一条 AMEND 审计事件
+    （``fields=["files_to_read"]`` / ``reason="derived_projection"``）。审计失败
+    不回滚已成功的 amend，但必须可见。
+    """
+    if not patch_task or not isinstance(change, dict):
+        return
+    result["derived_projection"] = {
+        "fields": list(change.get("fields") or []),
+        "reason": change.get("reason") or "derived_projection",
+        "added": list(change.get("added") or []),
+        "dropped_reference": list(change.get("dropped_reference") or []),
+        "dropped_must_read": list(change.get("dropped_must_read") or []),
+    }
+    try:
+        from orchd.contracts.events import EVENT_AMEND
+        from orchd.gitops_ops import make_event
+
+        store.append_event(make_event(
+            patch_task, agent_id, EVENT_AMEND,
+            reason="derived_projection",
+            fields=list(change.get("fields") or ["files_to_read"]),
+            added=list(change.get("added") or []),
+            dropped_reference=list(change.get("dropped_reference") or []),
+            dropped_must_read=list(change.get("dropped_must_read") or []),
+            rationale=(
+                "读集投影自动同步：must_read ≡ 写集、reference ≡ 上游写集；"
+                "作者手写条目不受影响"),
+            hint="master 为唯一权威，mod-*/spec.json 快照已同步",
+        ))
+        store.update_checkpoint(store.replay())
+    except Exception as exc:  # noqa: BLE001 - 审计失败须可见
+        result["derived_projection_audit_warning"] = str(exc)
+
+
 def _surface_prune_plan(
     args, *, master, store, project_root: Path,
 ) -> dict[str, Any] | None:
@@ -733,6 +775,15 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
                 store=store,
                 patch_task=patch_task,
                 decl_changes=_decl_changes,
+                agent_id=agent_id,
+                result=result,
+            )
+            # task-card-read-set-projection：读集投影同步的留痕与可见性
+            # （master 已持久化才落事件，D9-3 同口径不留半态）。
+            _persist_read_set_projection_audit(
+                store=store,
+                patch_task=patch_task,
+                change=getattr(args, "_read_set_projection", None),
                 agent_id=agent_id,
                 result=result,
             )

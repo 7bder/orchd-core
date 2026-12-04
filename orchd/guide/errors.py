@@ -122,6 +122,12 @@ _ERROR_GUIDANCE_TABLE: tuple[tuple[str, str, tuple[str, ...], str, str, str], ..
     (ErrorCode.E058.name, "设计文档路径不符合 design_dir/naming：先移到 design/<design_id>.md 再校验", ("rules/design.md",), f"{_ENTRY_CMD} design check --task <task> --host", "suggest", "manual-action"),
     (ErrorCode.E059.name, "L1 缺四段 note 或为空（L2/L3 误用 note 同码）：note.json 需含 problem/decision/alternatives/rollback", ("rules/design.md",), f"{_ENTRY_CMD} design note --task <task> --file <note.json>", "suggest", "exec-command"),
     (ErrorCode.E060.name, "源码不可解析：按 details 的 path/line/offset 修正该文件的 BOM / coding cookie / 语法后重试（引擎已按 tokenize.open 读取，仍失败即文件本身不合法）", ("rules/recovery.md",), f"{_ENTRY_CMD} doctor", "suggest", "manual-action"),
+    # task-card-face-warnings（code 审查 B1）：两条出口原先手写 amend 命令且与真实
+    # 语义不符——`--files-to-read` 是整体覆写并一律登记为 reference（做不到「补
+    # hint」还会清掉其它 must_read），`--brief` 仅 pending 态放行。改为经
+    # amend_patch_cmd 生成、文案与命令同语义（conventions 引导层三查）。
+    (ErrorCode.E061.name, f"must_read 读集条目缺 hint：写集成员的 must_read 由投影自动带标准 hint，重述一次写集即触发重算（{amend_patch_cmd('<id>', files=['<该路径>'])}）；非写集的作者手写 must_read 只能把 hint 写进 intent 提案后重注册——不要用 amend --files-to-read 补 hint（该旗标是整体覆写且一律登记为 reference，会连带清掉其它 must_read）", ("rules/intake.md",), amend_patch_cmd("<id>", files=["<该路径>"]), "suggest", "continue"),
+    (ErrorCode.E062.name, f"L1 实现卡 brief 过薄（不足 80 字）：补问题、做法与边界——pending 态直接 {amend_patch_cmd('<id>', brief='<补齐后的 brief>')}；claimed 态先 {_ENTRY_CMD} retract --task <id> --type CLAIMED --reason <理由> --disposition retry 回 pending 再改；done/in_review 退回 pending 后改，或等终态走 {_ENTRY_CMD} amend --revise-terminal <id> --brief \"<补齐后的 brief>\" --reason <理由>", ("rules/intake.md",), amend_patch_cmd("<id>", brief="<补齐后的 brief>"), "suggest", "continue"),
 
 )
 # 显式豁免集：允许裸弱出口的码（默认空集，加入需逐一说理注释）
@@ -235,6 +241,8 @@ ERROR_CODE_CHANNELS: dict[str, frozenset[str]] = {
     ErrorCode.E058.name: frozenset({"A", "B"}),  # design_path_invalid（同上）
     ErrorCode.E059.name: frozenset({"A"}),       # design_note_missing
     ErrorCode.E060.name: frozenset({"A"}),       # source_unparsable: pysource.source_error raise（符号改名时同步本注释）
+    ErrorCode.E061.name: frozenset({"B"}),       # files_to_read_hint_missing: spec.quality 卡面告警
+    ErrorCode.E062.name: frozenset({"B"}),       # brief_too_thin: spec.quality 卡面告警
 }
 
 # 非 ErrorCode 枚举成员的兜底发射码：code → 实测位点。

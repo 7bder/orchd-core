@@ -14,11 +14,15 @@ from orchd.contracts.task_schema import (
     ACCEPTANCE_CRITERIA_FIELD,
     BRIEF_FIELD,
     DESIGN_ID_FIELD,
+    DESIGN_TIER_EFFECTIVE_FIELD,
+    DESIGN_TIER_FIELD,
     ESTIMATED_HOURS_FIELD,
     EXEMPT_FILES_FIELD,
     FILES_TO_EDIT_FIELD,
+    FILES_TO_READ_FIELD,
     ID_FIELD,
     KIND_FIELD,
+    RISK_FLAGS_FIELD,
     VERIFY_COMMAND_FIELD,
 )
 from orchd.errors import ErrorCode, OrchdError
@@ -33,6 +37,9 @@ from orchd.spec.declarations import (
 )
 from orchd.spec.quality_terms import (
     _DECL_COUNT_RE,
+    _FACE_AC_MAX_CHARS,
+    _FACE_AC_TARGET_CHARS,
+    _FACE_MIN_BRIEF_CHARS_L1,
     _GRANULARITY_MAX_AC,
     _GRANULARITY_MAX_FILES,
     _GRANULARITY_MAX_HOURS,
@@ -59,6 +66,27 @@ from orchd.spec.verify_cmd import (
 )
 
 
+def _face_effective_tier(task: dict[str, Any]) -> str:
+    """卡面告警用的生效分级：``max(compute_tier(写集), 声明值)``。
+
+    只在 brief 检查里用；分级判据本身仍归 ``orchd.design.policy``（这里不复制
+    阈值，只复用函数），局部 import 避免 quality → design → quality 的环。
+    """
+    from orchd.design.policy import compute_tier
+
+    computed = compute_tier(
+        task.get(FILES_TO_EDIT_FIELD) or [],
+        task.get(RISK_FLAGS_FIELD) or (),
+    )
+    declared = str(
+        task.get(DESIGN_TIER_FIELD)
+        or task.get(DESIGN_TIER_EFFECTIVE_FIELD)
+        or ""
+    ).strip().upper()
+    rank = {"L1": 1, "L2": 2, "L3": 3}
+    return max((computed, declared), key=lambda tier: rank.get(tier, 0))
+
+
 def validate_quality(
     master: Master,
     terminal_ids: frozenset[str] | None = None,
@@ -80,7 +108,11 @@ def validate_quality(
     5. E040 —— AC 声称「零残留 / 全仓」可判定性质但 verify_command 无对应
        grep 覆盖 → warning（全仓声称要求 repo 级 grep，文件级不算；manual 类跳过）。
     6. E024 / E026 / E029 其余项 —— 见各代码块内注释（basetemp / 测试连带 / 粒度锚点）。
-    7. D7-4 —— jsonschema 缺依赖时结构校验 fail-closed：本函数入口即抛 E003
+    7. E061 —— ``files_to_read`` 中 ``priority=must_read`` 条目缺 ``hint`` → warning
+       （卡面完备性；``reference`` 条目不查，终态豁免。task-card-face-warnings）。
+    8. E062 —— kind=implementation 且生效分级 L1 的 ``brief`` 去空白后不足 80 字 →
+       warning（L2/L3 有设计文档承载，不查；终态豁免。task-card-face-warnings）。
+    9. D7-4 —— jsonschema 缺依赖时结构校验 fail-closed：本函数入口即抛 E003
        阻断（不再记 E030 warning 跳过；依赖见 pyproject.toml 的 jsonschema>=4.20，
        宿主机须 pip install jsonschema 或 pip install -e .）。
 
@@ -242,6 +274,58 @@ def validate_quality(
                     message=
                     (f"task '{tid}' acceptance_criteria 数量 {len(ac_list2)} 超过粒度锚点 "
                      f"{_GRANULARITY_MAX_AC}（建议拆分，warning 不阻断）"),
+                ))
+
+        # E029 家族·内容密度（task-card-face-warnings）：AC 条数不超也可能写成
+        # 千字长文。600 是目标线、800 是异常线，故只在超 800 时告警。
+        ac_chars = sum(len(a.strip()) for a in ac_list2)
+        if ac_chars > _FACE_AC_MAX_CHARS:
+            errors.append(
+                ValidationError(
+                    code=ErrorCode.E029,
+                    path=f"$.tasks[{i}].acceptance_criteria",
+                    message=
+                    (f"task '{tid}' acceptance_criteria 总长 {ac_chars} 字超过异常线 "
+                     f"{_FACE_AC_MAX_CHARS}（目标 ≤{_FACE_AC_TARGET_CHARS}；超线须在 brief 说明不可拆理由，"
+                     "warning 不阻断）"),
+                ))
+
+        # E061（task-card-face-warnings）：``must_read`` 是「必须读」的投影面，
+        # 缺 hint 等于让执行者自己猜「为什么读」；``reference`` 属可选补充，不查。
+        for j, read_entry in enumerate(t.get(FILES_TO_READ_FIELD) or []):
+            if not isinstance(read_entry, dict):
+                continue
+            if str(read_entry.get("priority") or "") != "must_read":
+                continue
+            if str(read_entry.get("hint") or "").strip():
+                continue
+            errors.append(
+                ValidationError(
+                    code=ErrorCode.E061,
+                    path=f"$.tasks[{i}].files_to_read[{j}].hint",
+                    message=
+                    (f"task '{tid}' files_to_read[{j}] 是 must_read 但缺 hint"
+                     "（说明这份文件在卡里承担什么；warning 不阻断）"),
+                ))
+
+        # E062（task-card-face-warnings）：L1 没有设计文档兜底，brief 是唯一
+        # 说明「做什么」的载体；不足 80 字按卡面过薄计。判据是「brief 字段存在
+        # 且为字符串」，纯空白串同样计入（全空白能绕过 schema 的 minLength=1，
+        # 若先按真值短路就漏判）。
+        raw_brief = t.get(BRIEF_FIELD)
+        brief_text = str(raw_brief if raw_brief is not None else "").strip()
+        if (isinstance(raw_brief, str)
+                and str(t.get(KIND_FIELD) or "implementation")
+                == "implementation"
+                and _face_effective_tier(t) == "L1"
+                and len(brief_text) < _FACE_MIN_BRIEF_CHARS_L1):
+            errors.append(
+                ValidationError(
+                    code=ErrorCode.E062,
+                    path=f"$.tasks[{i}].brief",
+                    message=
+                    (f"task '{tid}' brief 仅 {len(brief_text)} 字，低于 L1 卡面下限 "
+                     f"{_FACE_MIN_BRIEF_CHARS_L1}（补齐问题/做法/边界；warning 不阻断）"),
                 ))
 
         # E023: acceptance_criteria 模糊词检测
@@ -514,7 +598,7 @@ def design_register_gate(master: Master) -> list[ValidationError]:
 # 质量类告警 E023/E026/E027/E029/E037/E038/E040 对终态（completed/cancelled）任务
 # 一律豁免——拆分/改写终态任务定义无意义（E007 终态保护无法改写）。validate 与
 # amend 共用；E022（代码类缺 verify_command 注册阻断）与 E024 不在豁免之列。
-TERMINAL_EXEMPT_QUALITY_CODES = frozenset({ErrorCode.E023.name, ErrorCode.E026.name, ErrorCode.E027.name, ErrorCode.E029.name, ErrorCode.E037.name, ErrorCode.E038.name, ErrorCode.E040.name})
+TERMINAL_EXEMPT_QUALITY_CODES = frozenset({ErrorCode.E023.name, ErrorCode.E026.name, ErrorCode.E027.name, ErrorCode.E029.name, ErrorCode.E037.name, ErrorCode.E038.name, ErrorCode.E040.name, ErrorCode.E061.name, ErrorCode.E062.name})
 
 
 def _quality_warning_code_name(w: Any) -> str:

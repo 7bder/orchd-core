@@ -101,9 +101,11 @@ STEPS: tuple[dict[str, str], ...] = (
 STATE_NAME = "_release_state.json"
 
 # 各步骤子进程超时上限（秒；full-regression 预算同 orchd full-regression 命令档）
+# full-regression 命令自身预算 2700s（orchd/cli/commands/misc/evidence.py），
+# 外层多留 60s 余量，避免内外同时到点、丢掉命令侧的超时证据。
 _STEP_TIMEOUTS: dict[str, int] = {
     "preflight": 120,
-    "full-regression": 1800,
+    "full-regression": 2760,
     "release-ready": 300,
     "baseline": 1800,
 }

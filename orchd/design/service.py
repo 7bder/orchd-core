@@ -161,7 +161,13 @@ def initial_document(
         "（待填写）\n\n"
         "## 2. 目标与非目标\n\n"
         "<!-- design:section id=\"2\" -->\n"
-        "（待填写）\n"
+        "（待填写）\n\n"
+        "## 3. 备选方案与取舍\n\n"
+        "<!-- design:section id=\"alternatives\" -->\n"
+        "（每个被否方案写清为什么被否；没有备选就写「无备选」并给理由）\n\n"
+        "## 4. 回退方案\n\n"
+        "<!-- design:section id=\"rollback\" -->\n"
+        "（指名文件 / 命令 / 数据迁移方向，可照着做）\n"
     )
     skeleton = body + design_meta.META_BEGIN + "\n```json\n{}\n```\n" + design_meta.META_END + "\n"
     payload = {
@@ -508,15 +514,21 @@ def _task_by_id(master: Any, task_id: str) -> Mapping[str, Any]:
     raise DesignWriteError("design_card_missing", f"任务不存在：{task_id}")
 
 
-def task_tier(task: Mapping[str, Any]) -> str:
-    """取任务的有效分级：优先 ``design_tier_effective``，回落到现算 computed。"""
+def task_tier(task: Mapping[str, Any], policy: Any = None) -> str:
+    """取任务的有效分级：优先 ``design_tier_effective``，回落到现算 computed。
+
+    ``policy`` 必须与门禁侧（``gate_register`` / ``gate_claim``）用同一份宿主
+    策略，否则同一张卡会在两处得出不同档位（历史缺陷：write_note 走无策略的
+    默认阈值，gate 走宿主 policy，同一张卡一个 L1 一个 L2）。
+    """
     declared = task.get("design_tier_effective") or task.get("design_tier_computed")
     if declared in TIER_ORDER:
         return declared
     from orchd.design.policy import compute_tier
 
     return compute_tier(list(task.get("files_to_edit") or []),
-                        list(task.get("risk_flags") or []))
+                        list(task.get("risk_flags") or []),
+                        policy)
 
 
 def write_note(
@@ -528,24 +540,32 @@ def write_note(
     *,
     reason: str | None = None,
 ) -> dict[str, Any]:
-    """``design note`` 写入通道：只允许 L1 实现卡，经 ``amend`` 持久化。
+    """``design note`` 写入通道：载体只看有没有 ``design_refs``，不看分级。
 
-    design §7.4 口径：note 仅适用 L1；L2/L3 调用按 ``design_note_missing``
-    （E058）拒绝，必须改走 ``design link``。
+    design §7.4 口径（本卡改后）：无 ``design_refs`` 的实现卡一律可写四段
+    note，L1/L2/L3 同口径；已绑定设计文档的卡按 ``design_note_missing``
+    （E059）拒绝，必须改走 ``design link``——否则同一事实两处真源。
 
     Raises:
-        DesignWriteError: 任务缺失（``design_card_missing``）、分级非 L1 或 note 不合法。
+        DesignWriteError: 任务缺失（``design_card_missing``）、已带 design_refs、
+            或 note 不合法。
     """
     task = _task_by_id(master, task_id)
-    tier = task_tier(task)
-    if tier != "L1":
+    refs = [r for r in (task.get("design_refs") or []) if isinstance(r, Mapping)]
+    if refs:
+        from orchd.design.policy import load_policy
+
+        tier = task_tier(task, load_policy(orchd_dir))
+        ids = ", ".join(str(r.get("design_id")) for r in refs)
         raise DesignWriteError(
             "design_note_missing",
-            f"{task_id} 分级为 {tier}：L2/L3 不得用 design note，请改走 design link")
+            f"{task_id} 分级为 {tier} 且已绑定设计文档（design_refs: {ids}）："
+            f"载体以文档为准，不得再写 design note，请改走 design link")
     note = build_note(payload)
     return persist_task_fields(
         orchd_dir, master, store, task_id, {"design_note": note},
         reason=reason or f"design note {task_id}")
+
 
 
 def write_exception(

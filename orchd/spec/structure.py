@@ -362,9 +362,11 @@ def _design_errors_for_task(
             add(name, "design_meta_invalid",
                 f"{name} must be L1/L2/L3 (got {task[name]!r})")
     if kind != "design" and effective in _DESIGN_TIERS:
-        if effective in ("L2", "L3") and not refs:
-            add("design_refs", "design_card_missing",
-                f"{effective} implementation card requires design_refs")
+        if effective in ("L2", "L3") and not refs and not note:
+            # 载体只看有没有 refs（task-design-doc-decision-fields）：无 refs 的
+            # L2/L3 与 L1 同口径，四段 note 即可，不再强制补设计文档。
+            add("design_note", "design_note_missing",
+                f"{effective} implementation card requires design_refs or design_note")
         elif (effective == "L1" and not refs and not note
                 and not exception):
             # 降档证据可以是 note（四段）或 exception（五键）任一：exception

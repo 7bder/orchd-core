@@ -41,6 +41,7 @@ AC 是**行为面**的唯一载体。写之前先过三条要求，评审也按�
 2. **职责三分**：`acceptance_criteria` 只放**行为/契约断言**；动机、边界、不做的事归 `brief`；跑什么命令判定归 `verify_command`。
    - 反例（三类混写）：`实现 X 且保持向后兼容，跑 pytest tests/test_x.py 通过，理由是需要支持 Y`——AC 与 brief/verify 形成第二真源，评审无法判"哪条标准未满足"。
 3. **总长预算**：全组 AC 目标 ≤600 字；超 800 字须在 `brief` 写明为何不可拆（多条契约同源等）。字数只是异常预警，不是硬门——真正的判据是第 1 条。
+   - 引擎在 800 字处落 `E029` 告警（warning、终态豁免）：600 是目标线，800 是异常线。
 
 ## 字段边界（谁写、谁能被引擎补）
 
@@ -55,6 +56,16 @@ AC 是**行为面**的唯一载体。写之前先过三条要求，评审也按�
 | `files_to_edit` | 写集（逐条具体文件，禁目录/通配符） | 写集边界喂 E010/E020/E026 精确成员判定，派生即失守 |
 
 可选——只在 provenance 标 `declared`，不进 master：`why`（为什么现在做）、`scope`（范围裁量说明）。
+
+**卡面下限（warning，不阻断注册）**：L1 实现卡的 `brief` 去空白后不少于 80 字（L1 没有
+设计文档兜底，brief 是唯一说清「做什么」的地方，`E062`）；`files_to_read` 里
+`priority=must_read` 的条目必须带 `hint`（说明这份文件在卡里承担什么，`E061`），
+`reference` 不要求。两类告警对 completed/cancelled 任务一律豁免。
+
+**已完成卡不回填**：卡面下限与读集投影只对「本卡 amend / 注册」生效，不对
+completed 的历史卡追溯补写——历史卡的 `brief`/`hint` 缺口按历史豁免，不构成
+当前卡片的返工项（完成态的 `files_to_read` 属执行字段，回填需
+`force-status --status pending` 重开，代价高于收益）。
 
 引擎派生（缺省补齐，**显式值恒不覆盖**）：`id`（name 的 slug）、`depends_on`（候选）、
 `files_to_read`、`exempt_files`、`verify_command`、`estimated_hours`。

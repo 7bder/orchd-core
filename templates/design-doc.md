@@ -21,6 +21,14 @@ guide_template:
 <!-- design:section id="2" -->
 ## 2. 目标与非目标
 
+<!-- design:section id="alternatives" -->
+## 3. 备选方案与取舍
+（每个被否方案写清**为什么被否**；只写采纳方案的好处不算数。没有备选就写「无备选，因为只有一条可行路径」并给出理由）
+
+<!-- design:section id="rollback" -->
+## 4. 回退方案
+（回退要能执行：指名文件 / 命令 / 数据迁移方向。「视情况回退」不算可执行）
+
 <!-- design:decision id="D1" status="accepted" -->
 ### D1 <决策标题>
 （决策 + 理由 + 后果；reviewer 按 decision id 逐条核验）
@@ -46,6 +54,8 @@ guide_template:
 - meta 块字段齐全（schema / design_id / status / version / content_hash / tier / cards）；
 - `content_hash` 与正文一致（正文 = 最后一个 meta 块之前的全部字节）；
 - `sections` / `decisions` 与正文标记一致；
+- `sections` 必含 `alternatives` / `rollback` 两节（备选方案与取舍、回退方案；
+  `design check --strict` 判，`meta.adopted` 的存量文档豁免）；
 - card map JSON 合法、无依赖环、伞包覆盖全部卡；
 - tier 降级有 `design_exception` 且 `effective < computed`。
 

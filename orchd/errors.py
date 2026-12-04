@@ -1,8 +1,8 @@
 """Orchd 统一错误处理模块。
 
 本模块提供四个核心组件：
-- ErrorCode 枚举：定义 E001–E060 码段的错误码（含 E031/E032/E035 三个
-  告警/拒绝码，统一纳入枚举以保证错误响应契约完整性）。**成员数量以枚举成员
+- ErrorCode 枚举：定义 E001–E062 码段的错误码（含 E031/E032/E035
+  告警/拒绝码与 E061/E062 卡面完备性告警，统一纳入枚举以保证错误响应契约完整性）。**成员数量以枚举成员
   为准，本处不记账**——历史教训：此处写死的计数与成员数漂移（写 36 实为 38），
   根治见 task-contract-drift-and-metatest-sync，契约由
   tests/test_errors.py::TestErrorCodeDocContract 机器校验。
@@ -21,7 +21,7 @@ from typing import Any
 
 
 class ErrorCode(Enum):
-    """全码段错误码枚举（E001–E060，无空洞）。
+    """全码段错误码枚举（E001–E062，无空洞）。
 
     成员数量以本枚举成员为准：注释与文档不重复记账，避免与枚举漂移
     （写死计数曾出现「注释 36 / 实际 38」）。码段范围同样由本类 docstring
@@ -94,6 +94,8 @@ class ErrorCode(Enum):
     E058 = "design_path_invalid"  # 文档路径不符合 design_dir/naming（通道 B）
     E059 = "design_note_missing"  # L1 缺四段 note 或为空
     E060 = "source_unparsable"  # Python 源码不可读取/解析（BOM、编码 cookie、语法错误；通道 A，task-pysource-bom-crash）
+    E061 = "files_to_read_hint_missing"  # must_read 条目缺 hint（卡面完备性，warning）
+    E062 = "brief_too_thin"  # L1 实现卡 brief 不足 80 字（卡面完备性，warning）
 
 
 # warning 级错误码（设计 §5）：不阻断操作，默认不触发 lesson 注入，仅 agent 主动打点。
@@ -107,6 +109,8 @@ WARNING_CODES = frozenset({
     ErrorCode.E035.name,  # session_collision_warning
     ErrorCode.E038.name,  # brief_decl_count_mismatch
     ErrorCode.E040.name,  # ac_verify_gap
+    ErrorCode.E061.name,  # files_to_read_hint_missing（卡面完备性）
+    ErrorCode.E062.name,  # brief_too_thin（卡面完备性）
 })
 
 # 引擎预判「值得上报」的 warning 码（设计 §5.1 信号 A：suggest_report=true）。

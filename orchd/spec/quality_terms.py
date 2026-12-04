@@ -63,6 +63,15 @@ _GRANULARITY_MAX_FILES = 5
 _GRANULARITY_MAX_HOURS = 8
 _GRANULARITY_MAX_AC = 6
 
+# 卡面完备性锚点（task-card-face-warnings）：数量之外补「内容密度」判据。
+# 600 是 AC 总长的**目标线**、800 是**异常线**（task-granularity-design-20261118
+# §AC 长度：超 600 开始劣化、超 800 须在 brief 说明不可拆理由），故告警落在 800。
+_FACE_AC_MAX_CHARS = 800
+# 目标线：超此字数开始劣化，供告警文案说明「600 是目标、800 才是异常」。
+_FACE_AC_TARGET_CHARS = 600
+# L1 实现卡 brief 低于该字数视为「没说清做什么」（L2/L3 由设计卡承载，不查）。
+_FACE_MIN_BRIEF_CHARS_L1 = 80
+
 
 # AC 结构术语形态（task-ac-term-resolvability，并入 E023 家族——见 AC 说明）：
 # 新码 E040 的替代方案。并入理由：① E023 本就是"AC 不可判定"类 warning，

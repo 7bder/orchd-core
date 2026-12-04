@@ -44,6 +44,8 @@ python .orchd/__main__.py design check   --task <impl_task>            # refs �
 | 项 | 判据 | 不满足时 |
 | --- | --- | --- |
 | 决策可追溯 | 每个 `decisions[]` 在正文有 `<!-- design:decision id="Dn" -->` 标记 | 退回补标记 |
+| 备选方案取舍 | `alternatives` 段写清每个被否方案**被否的理由**（只说采纳方案的好处不算） | 退回补 `alternatives` |
+| 回退方案可执行 | `rollback` 段指名文件 / 命令 / 数据迁移方向，可照着做（「视情况回退」不算） | 退回补 `rollback` |
 | 引用有效 | 实现卡 `design_refs.sections` 全部命中文档 section id | `design_link` 重做 |
 | 版本/哈希一致 | `design_refs.version` / `content_hash` 与 meta 相同 | `design revise` → `check` → `sync` |
 | 分级成立 | `design_tier_computed` 可复算，`effective` 满足 `max(computed, declared)` 或有效 exception | 修 `design_exception` |

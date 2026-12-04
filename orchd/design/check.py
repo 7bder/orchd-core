@@ -45,6 +45,9 @@ CONFIG_LABELS = frozenset({
     "design_path_invalid",          # E058
 })
 
+#: 必填决策段的稳定 section id（备选方案与取舍 / 回退方案）：按 id 判，标题可变。
+_REQUIRED_DECISION_SECTIONS: tuple[str, ...] = ("alternatives", "rollback")
+
 #: §13 标签 → 错误码（顺序与设计 §13 表逐行一致）。
 DESIGN_ERROR_CODES: dict[str, ErrorCode] = {
     "design_card_missing": ErrorCode.E044,
@@ -248,12 +251,16 @@ def check_document(
     declared_tier: str | None = None,
     exception: dict[str, Any] | None = None,
     allow_adopted_exemption: bool = True,
+    require_decision_sections: bool | None = None,
 ) -> CheckResult:
     """校验一份设计文档：meta、哈希、section/decision、card map、tier。
 
     ``allow_adopted_exemption=False`` 时不放宽 adopted 文档的结构性要求——供
     ``design check --strict`` 这类显式「要完整结构」的入口使用；done 门禁与默认
     检查保留豁免（§12.3 adopt 的正文按原样冻结）。
+
+    ``require_decision_sections`` 缺省与 ``allow_adopted_exemption`` 反向联动（=``--strict``
+    打开，显式传值可覆盖）；判据只对新文档与 revise 回 draft 生效，approved/adopted 豁免。
     """
     issues: list[Issue] = []
     meta: dict[str, Any] | None = None
@@ -287,6 +294,15 @@ def check_document(
     if not sections and not adopted:
         issues.append(Issue("design_ref_invalid", "sections",
                             "正文没有任何 section 标记"))
+    # grandfather：approved / adopted 存量一律不看这条（--strict 关掉 adopted 豁免也不看）。
+    require = (not allow_adopted_exemption if require_decision_sections is None
+               else require_decision_sections)
+    if require and meta.get("adopted") is not True and meta.get("status") != "approved":
+        missing = [sid for sid in _REQUIRED_DECISION_SECTIONS if sid not in sections]
+        if missing:
+            issues.append(Issue("design_note_missing", "sections",
+                                f"缺少必填决策段：{'、'.join(missing)}"
+                                "（section id 固定为 alternatives / rollback）"))
 
     try:
         card_map = design_meta.parse_card_map(text)
@@ -312,6 +328,35 @@ def check_document(
                             f"声明 {declared} 低于 computed {computed}，且无有效 exception"))
 
     return _result(issues, meta=meta, computed=computed, eff=eff)
+
+
+def _check_ref_ids(ref: Mapping[str, Any], sections: Iterable[str],
+                   decisions: Iterable[str], where: str,
+                   issues: list[Issue]) -> None:
+    """ref 的 sections / decisions 必填且逐个存在：register 与 claim 共用一个口径。"""
+    wanted = ref.get("sections")
+    if not isinstance(wanted, list) or not wanted:
+        issues.append(Issue("design_ref_invalid", f"{where}.sections",
+                            "sections 至少要有一个 section id"))
+    else:
+        for sid in wanted:
+            if sid not in sections:
+                issues.append(Issue("design_ref_invalid", f"{where}.sections",
+                                    f"section 不存在：{sid}"))
+    for did in ref.get("decisions") or []:
+        if did not in decisions:
+            issues.append(Issue("design_ref_invalid", f"{where}.decisions",
+                                f"decision 不存在：{did}"))
+
+
+def _note_issue(tier: str) -> Issue:
+    """无 refs 的卡缺 note（L1 是 note 或 exception，L2/L3 是四段 note）：同口径。"""
+    if tier == "L1":
+        return Issue("design_note_missing", "design_note",
+                     "L1 实现卡缺少 design_note 四段或 design_exception（未绑定设计卡时）")
+    return Issue("design_note_missing", "design_note",
+                 f"{tier} 实现卡无 design_refs：需 design_note 四段"
+                 "（或 design link 绑定设计文档）")
 
 
 def check_design_refs(
@@ -365,20 +410,7 @@ def check_design_refs(
             issues.append(Issue(exc.label, where, exc.message))
             continue
 
-        wanted_sections = ref.get("sections")
-        if not isinstance(wanted_sections, list) or not wanted_sections:
-            issues.append(Issue("design_ref_invalid", f"{where}.sections",
-                                "sections 至少要有一个 section id"))
-        else:
-            for sid in wanted_sections:
-                if sid not in sections:
-                    issues.append(Issue("design_ref_invalid", f"{where}.sections",
-                                        f"section 不存在：{sid}"))
-
-        for did in ref.get("decisions") or []:
-            if did not in decisions:
-                issues.append(Issue("design_ref_invalid", f"{where}.decisions",
-                                    f"decision 不存在：{did}"))
+        _check_ref_ids(ref, sections, decisions, where, issues)
 
         if require_version:
             if not ref.get("version"):
@@ -646,10 +678,9 @@ def gate_register(
         tier = effective_tier_of(task, policy)
         refs = [r for r in (task.get("design_refs") or [])]
         if tier in ("L2", "L3"):
-            if not refs:
-                issues.append(Issue(
-                    "design_card_missing", "design_refs",
-                    f"{tier} 实现卡缺少 design_refs"))
+            # 载体只看有没有 refs：无 refs 用四段 note 放行，有 refs 才校验文档落地。
+            if not refs and not task.get("design_note"):
+                issues.append(_note_issue(tier))
             for idx, ref in enumerate(refs):
                 design_id = ref.get("design_id") if isinstance(ref, Mapping) else None
                 if design_id not in design_ids:
@@ -662,9 +693,7 @@ def gate_register(
         # 单值承载（design §11.3 / D8），二者有一即可。
         elif (tier == "L1" and not refs and not task.get("design_note")
               and not task.get("design_exception")):
-            issues.append(Issue(
-                "design_note_missing", "design_note",
-                "L1 实现卡缺少 design_note 四段或 design_exception（未绑定设计卡时）"))
+            issues.append(_note_issue(tier))
     return issues
 
 
@@ -685,15 +714,12 @@ def gate_claim(
         return []
     issues: list[Issue] = []
     tier = effective_tier_of(task, policy)
-    if tier in ("L2", "L3") and not refs:
-        issues.append(Issue(
-            "design_card_missing", "design_refs",
-            f"{tier} 实现卡缺少 design_refs"))
+    if tier in ("L2", "L3") and not refs and not task.get("design_note"):
+        # claim 期与 register 期同口径：无 refs 用 note 放行，不逼作者申请降级例外。
+        issues.append(_note_issue(tier))
     if (tier == "L1" and not refs and not task.get("design_note")
             and not task.get("design_exception")):
-        issues.append(Issue(
-            "design_note_missing", "design_note",
-            "L1 实现卡缺少 design_note 四段或 design_exception（未绑定设计卡时）"))
+        issues.append(_note_issue(tier))
     computed = task.get("design_tier_computed")
     if computed in TIER_ORDER:
         expected = effective_tier(
@@ -746,20 +772,7 @@ def gate_claim(
                 "design_hash_mismatch", f"{where}.version",
                 f"version 不一致：{ref.get('version')} != "
                 f"{doc_meta.get('version')}"))
-        wanted = ref.get("sections")
-        if not isinstance(wanted, list) or not wanted:
-            issues.append(Issue("design_ref_invalid", f"{where}.sections",
-                                "sections 至少要有一个 section id"))
-        else:
-            for section in wanted:
-                if section not in sections:
-                    issues.append(Issue("design_ref_invalid",
-                                        f"{where}.sections",
-                                        f"section 不存在：{section}"))
-        for decision in ref.get("decisions") or []:
-            if decision not in decisions:
-                issues.append(Issue("design_ref_invalid", f"{where}.decisions",
-                                    f"decision 不存在：{decision}"))
+        _check_ref_ids(ref, set(sections), set(decisions), where, issues)
         if tier == "L3" and design_id not in reviewed:
             issues.append(Issue(
                 "design_review_required", f"{where}.design_id",
