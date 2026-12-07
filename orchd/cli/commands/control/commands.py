@@ -27,18 +27,20 @@ def _cmd_amend(args, tasks, orchd_dir, master, store, agent_id) -> dict:
     # runtime 硬校验（存在/active/未过 TTL）；放在任何 git/worktree 动作之前→零写入。
     agent_id = _require_agent_id(orchd_dir)
 
-    from_intent = getattr(args, "from_intent", None)
-    if getattr(args, "apply", False) and from_intent is None:
+    # intent 通道退役（D1）：参数保留一版以给出可执行的迁移错误，而不是让
+    # argparse 抛「unrecognized arguments」。
+    if getattr(args, "from_intent", None) is not None or getattr(args, "apply", False):
         raise OrchdError(
             ErrorCode.E007,
-            "apply_requires_from_intent: --apply 仅与 --from-intent 同用（--register 恒写盘）",
+            "from_intent_retired: intent 通道已删除，注册唯一入口是 amend --register",
             [{
-                "reason": "apply_requires_from_intent",
-                "hint": "去掉 --apply；注册默认路径 amend --from-intent <intent.json> --apply",
+                "reason": "from_intent_retired",
+                "hint": ("三步迁移：1) 写提案 .orchd/proposals/<id>.json（5 语义字段，"
+                         "id 可省）；2) python .orchd/__main__.py draft check --proposal "
+                         "<file> 取得 confirm_token；3) python .orchd/__main__.py amend "
+                         "--register <file> --confirm-token <token>"),
             }],
         )
-    if from_intent is not None:
-        return _amend_from_intent(args, tasks, orchd_dir, master, store, agent_id)
 
     caller_root = Path.cwd()
     caller_branch = get_current_branch(caller_root)
@@ -66,138 +68,6 @@ def _cmd_amend(args, tasks, orchd_dir, master, store, agent_id) -> dict:
             "default_branch": roundtrip["default_branch"],
             "checked_out": roundtrip["from_branch"],
         }
-    return result
-
-
-def _amend_from_intent(args, tasks, orchd_dir, master, store, agent_id) -> dict:
-    """--from-intent 入口：intent 内存编译，默认 preview-only（零写入），--apply 才走注册。
-
-    设计 §3.7 路径 B：编译不写中间文件；``--apply`` 时交给 ``_amend_impl`` 同一注册门禁。
-    """
-    from orchd.draft.derive import REGISTER_DERIVED_FIELDS
-    from orchd.draft.payloads import compile_payload, tasks_diff_fields, tasks_equivalent
-    from orchd.register_telemetry import record_from_intent
-    from orchd.spec.structure import load_master
-    from orchd.worktree import resolve_canonical_project_root
-
-    intent_path = args.from_intent
-    no_derive = tuple(getattr(args, "no_derive", None) or ())
-    canonical_root = resolve_canonical_project_root(Path.cwd())
-    canonical_master = load_master(canonical_root / ".orchd" / "_master.json")
-
-    payload = compile_payload(
-        canonical_root,
-        canonical_master,
-        intent_path,
-        run_dry_run=True,
-        disabled_fields=no_derive,
-    )
-    proposal = payload.get("proposal")
-    provenance = dict(payload.get("provenance") or {})
-    derived_provenance = {
-        str(field): str(source)
-        for field, source in provenance.items()
-        if field in REGISTER_DERIVED_FIELDS and str(source).startswith("derived:")
-    }
-    diagnostics = payload.get("diagnostics") or []
-    base: dict[str, Any] = {
-        "applied": False,
-        "registered": False,
-        "mode": "from-intent",
-        "intent": str(intent_path),
-        "proposal": proposal,
-        "provenance": provenance,
-        "register_provenance": (
-            {str(proposal.get("id")): derived_provenance}
-            if proposal is not None and derived_provenance else {}
-        ),
-        "preview": payload.get("preview") or "",
-        "diagnostics": diagnostics,
-        "error_codes": sorted({str(item.get("code")) for item in diagnostics
-                               if item.get("code")}),
-        "warnings": [item for item in diagnostics if item.get("level") == "warn"],
-        "next_action": (
-            "草案通过诊断：加 --apply 走注册通道"
-            if payload.get("ok") else "按 diagnostics 修正 intent 后重试"
-        ),
-        "hint": payload.get("hint") or "",
-    }
-    if proposal is None:
-        return base
-    task_id = proposal.get("id")
-    existing = next(
-        (task for task in canonical_master.tasks if task.get("id") == task_id), None)
-    if existing is not None:
-        # 幂等/差异比对只看「作者语义面」：Layer B 三字段中，编译期 provenance 为
-        # derived:<来源> 的机械派生值不参与同 id 比较（编译期建议 vs 注册期 runnable
-        # 可能不同）；作者显式声明（provenance=declared）的字段属于语义，必须参与
-        # 比较，否则改值重放会被幂等 no-op 静默吞掉（设计 §3.7 B5）。
-        derived_fields = {
-            str(field)
-            for field in REGISTER_DERIVED_FIELDS
-            if provenance.get(field) != "declared"
-        }
-        existing_view = {k: v for k, v in existing.items() if k not in derived_fields}
-        proposal_view = {k: v for k, v in proposal.items() if k not in derived_fields}
-        if tasks_equivalent(existing_view, proposal_view):
-            noop = dict(base)
-            # 设计 §3.7 B5 主键为 already_registered；idempotent 保留为兼容键。
-            noop["already_registered"] = True
-            noop["idempotent"] = True
-            noop["hint"] = (
-                "同一 intent 规范化后与既有任务语义等价：幂等 no-op（零写入、无 AMEND、无提交）")
-            return noop
-        diff_fields = tasks_diff_fields(existing_view, proposal_view)
-        dup_hint = (
-            f"同 id 语义变更请走既有 `amend --task {task_id}` 更新通道；"
-            "幂等重放应保持语义一致。不一致字段："
-            + "、".join(diff_fields)
-        )
-        raise OrchdError(
-            ErrorCode.E007,
-            f"register_proposal_dup_id: 任务 id 已存在且编译结果与既有定义不一致: "
-            f"{task_id}",
-            [{
-                "reason": "register_proposal_dup_id",
-                "task_id": task_id,
-                "diff_fields": diff_fields,
-                "hint": dup_hint,
-            }],
-        )
-    if not getattr(args, "apply", False):
-        return base
-    blocking = [item for item in diagnostics if item.get("level") == "block"]
-    if blocking:
-        record_from_intent(orchd_dir, proposal, provenance, ok=False,
-                           block_codes=[item.get("code") for item in blocking])
-        raise OrchdError(
-            ErrorCode.E007,
-            "from_intent_blocked: intent 编译存在 block 级诊断，--apply 未写盘",
-            [{
-                "reason": "from_intent_blocked",
-                "codes": sorted({str(item.get("code")) for item in blocking}),
-                "diagnostics": blocking,
-                "hint": "按 diagnostics 修正后重试；去掉 --apply 可只做预览（零写入）",
-            }],
-        )
-    args._from_intent_compiled = payload
-    args._from_intent_applied = True
-    result = _amend_impl(args, tasks, orchd_dir, master, store, agent_id)
-    record_from_intent(orchd_dir, proposal, provenance, ok=True)
-    if isinstance(result, dict):
-        # --apply 走同一注册/硬化序后，把编译产物与派生 provenance 回挂到结果，
-        # 供 CLI 调用方与宿主等价测试读取（注册路径结果键仍以引擎为准）。
-        result.setdefault("applied", True)
-        result.setdefault("mode", "from-intent")
-        result.setdefault("intent", str(intent_path))
-        result.setdefault("proposal", proposal)
-        result.setdefault("provenance", provenance)
-        result.setdefault("error_codes", base["error_codes"])
-        result.setdefault("warnings", base["warnings"])
-        result.setdefault("diagnostics", base["diagnostics"])
-        result.setdefault("next_action", "已应用：任务已登记到 canonical master，可继续实现或 done")
-        if derived_provenance and not result.get("register_provenance"):
-            result["register_provenance"] = {str(task_id): derived_provenance}
     return result
 
 

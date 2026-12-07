@@ -95,14 +95,15 @@ COMMANDS: tuple[CommandMeta, ...] = (
         True,
         "落地面登记与汇总：surfaces list / validate / check / assemble",
     ),
-    # task-draft-check-command：任务卡编译器 Phase 0（draft check 只读诊断；
-    # draft compile 内存编译，--out 仅写被忽略的 .orchd/proposals/）。
+    # task-draft-check-command：任务卡编译器 Phase 0（draft check 只读诊断）。
+    # 2026-12-06 冻结精简：`draft compile` 子命令从未落地（parser 只有 check），
+    # 登记值同步为实际命令面，避免 manifest 出现幽灵子命令。
     CommandMeta(
         "draft",
-        ("check", "compile"),
+        ("check",),
         False,
         False,
-        "任务卡草案诊断/编译：draft check（只读）/ draft compile（内存编译）",
+        "任务卡草案诊断：draft check（只读）",
     ),
     # task-design-cli-link：设计绑定机制命令面（design §7，14 子命令）。
     # scaffold-cards / apply-cards 仅注册 parser，行为由 scaffold-reconcile 卡补齐。

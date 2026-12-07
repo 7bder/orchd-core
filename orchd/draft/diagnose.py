@@ -6,7 +6,7 @@ import copy
 from pathlib import Path
 from typing import Any
 
-from orchd.errors import ErrorCode, OrchdError
+from orchd.errors import ErrorCode, OrchdError, WARNING_CODES
 from orchd.schema_policy import required_task_fields
 from orchd.spec.quality import validate_quality
 from orchd.spec.sources import validate_source
@@ -159,10 +159,13 @@ def _diagnose_card(
                            hint=(f"建议 verify_command：{suggested}" if suggested
                                  else "补充可推导的测试文件声明，或显式给出 verify_command")))
 
-    # 1) id 形状 / 重复
+    # 1) id 形状 / 重复（缺省由 check_payload 按 name 派生后再进本函数）
     if not task_id:
-        diags.append(_diag("E007", "block", "任务缺少 id：intent 应给出 name 供派生",
-                           task=task_id or None))
+        diags.append(_diag(
+            "E007", "block",
+            "任务缺少 id：未给 name 无法派生 task-<slug>",
+            task=task_id or None,
+            hint="补 name（注册时自动派生 id）或显式写 id"))
     elif not _TASK_ID_RE.match(task_id):
         diags.append(_diag("E007", "block", f"id 不符合 ^task-[a-z0-9-]+$：{task_id}",
                            task=task_id))
@@ -199,17 +202,67 @@ def _diagnose_card(
         validate_structure(patched), task_path, task_id=task_id or None))
     diags.extend(_collect_validation_diags(
         validate_quality(patched), task_path, task_id=task_id or None,
-        level_by_code={code: _quality_level(code)
-                       for code in (
-                           ErrorCode.E022, ErrorCode.E023, ErrorCode.E024,
-                           ErrorCode.E026, ErrorCode.E027, ErrorCode.E029,
-                           ErrorCode.E037, ErrorCode.E038, ErrorCode.E040,
-                       )}))
+        level_by_code={code: ("warn" if code.name in WARNING_CODES else "block")
+                       for code in ErrorCode}))
     try:
         diags.extend(_collect_validation_diags(
             validate_source(patched, project_root), task_path, task_id=task_id or None))
     except Exception as exc:  # noqa: BLE001 - source 面异常降级为诊断，不炸整份报告
         diags.append(_diag("E025", "warn", f"source 校验执行异常：{exc}", task=task_id))
+
+    # 3b) 设计注册门禁（C4：与 amend --register 同口径）
+    # 旧版预览只跑 structure/quality/source，``gate_register`` 从未调用，导致
+    # 「draft check 绿灯、register E059」两套口径。此处以 scope=本卡调用同一门禁，
+    # 级别取 gate_level("register")（hard→block / warn→warn），设计卡再补 card map。
+    try:
+        from orchd.design import check as design_check
+        from orchd.design import meta as design_meta
+        from orchd.design.policy import PolicyError, load_policy
+
+        orchd_dir = Path(project_root) / ".orchd"
+        if not orchd_dir.is_dir():
+            orchd_dir = Path(project_root)
+        policy = load_policy(orchd_dir)
+        gate = design_check.gate_level(policy, "register")
+        if gate != "off":
+            issues = design_check.gate_register(
+                patched.tasks, policy, scope_ids={task_id} if task_id else None)
+            if card.get("kind") == "design":
+                design_id = str(
+                    card.get("design_id")
+                    or (task_id[5:] if task_id.startswith("task-") else ""))
+                documents = design_check.design_documents(
+                    project_root, patched.tasks, policy)
+                text = documents.get(design_id)
+                if text:
+                    try:
+                        meta = design_meta.parse_meta(text)
+                        card_map = design_meta.parse_card_map(text)
+                    except design_meta.DesignFormatError:
+                        card_map = None
+                    if card_map is not None:
+                        issues.extend(design_check.check_card_map(
+                            card_map, design_id=design_id,
+                            version=str(meta.get("version") or "")))
+            for issue in issues:
+                code = design_check.DESIGN_ERROR_CODES.get(issue.label)
+                diags.append(_diag(
+                    code.name if code is not None else "E044",
+                    "block" if gate == "hard" else "warn",
+                    f"{issue.label}: {issue.message}",
+                    task=task_id or None,
+                    path=issue.path,
+                    hint=("与 amend --register 同一门禁：先按 rules/design.md 补齐"
+                          "设计载体后重跑 draft check")))
+    except PolicyError as exc:
+        diags.append(_diag(
+            "E056", "block", f"设计策略非法：{exc}", task=task_id or None,
+            hint="修正 .orchd/shared/design.json 后重试"))
+    except OrchdError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 预览诊断降级为可见告警，不炸整份报告
+        diags.append(_diag(
+            "E044", "warn", f"设计门禁执行异常：{exc}", task=task_id or None))
 
     # 4) 共享面闸门（新声明只登记 files_to_edit；exempt 视作越界豁免）
     try:

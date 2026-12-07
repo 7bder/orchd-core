@@ -69,8 +69,6 @@ _GRANULARITY_MAX_AC = 6
 _FACE_AC_MAX_CHARS = 800
 # 目标线：超此字数开始劣化，供告警文案说明「600 是目标、800 才是异常」。
 _FACE_AC_TARGET_CHARS = 600
-# L1 实现卡 brief 低于该字数视为「没说清做什么」（L2/L3 由设计卡承载，不查）。
-_FACE_MIN_BRIEF_CHARS_L1 = 80
 
 
 # AC 结构术语形态（task-ac-term-resolvability，并入 E023 家族——见 AC 说明）：

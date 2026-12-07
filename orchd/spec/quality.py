@@ -39,7 +39,6 @@ from orchd.spec.quality_terms import (
     _DECL_COUNT_RE,
     _FACE_AC_MAX_CHARS,
     _FACE_AC_TARGET_CHARS,
-    _FACE_MIN_BRIEF_CHARS_L1,
     _GRANULARITY_MAX_AC,
     _GRANULARITY_MAX_FILES,
     _GRANULARITY_MAX_HOURS,
@@ -110,9 +109,7 @@ def validate_quality(
     6. E024 / E026 / E029 其余项 —— 见各代码块内注释（basetemp / 测试连带 / 粒度锚点）。
     7. E061 —— ``files_to_read`` 中 ``priority=must_read`` 条目缺 ``hint`` → warning
        （卡面完备性；``reference`` 条目不查，终态豁免。task-card-face-warnings）。
-    8. E062 —— kind=implementation 且生效分级 L1 的 ``brief`` 去空白后不足 80 字 →
-       warning（L2/L3 有设计文档承载，不查；终态豁免。task-card-face-warnings）。
-    9. D7-4 —— jsonschema 缺依赖时结构校验 fail-closed：本函数入口即抛 E003
+    8. D7-4 —— jsonschema 缺依赖时结构校验 fail-closed：本函数入口即抛 E003
        阻断（不再记 E030 warning 跳过；依赖见 pyproject.toml 的 jsonschema>=4.20，
        宿主机须 pip install jsonschema 或 pip install -e .）。
 
@@ -308,25 +305,8 @@ def validate_quality(
                      "（说明这份文件在卡里承担什么；warning 不阻断）"),
                 ))
 
-        # E062（task-card-face-warnings）：L1 没有设计文档兜底，brief 是唯一
-        # 说明「做什么」的载体；不足 80 字按卡面过薄计。判据是「brief 字段存在
-        # 且为字符串」，纯空白串同样计入（全空白能绕过 schema 的 minLength=1，
-        # 若先按真值短路就漏判）。
-        raw_brief = t.get(BRIEF_FIELD)
-        brief_text = str(raw_brief if raw_brief is not None else "").strip()
-        if (isinstance(raw_brief, str)
-                and str(t.get(KIND_FIELD) or "implementation")
-                == "implementation"
-                and _face_effective_tier(t) == "L1"
-                and len(brief_text) < _FACE_MIN_BRIEF_CHARS_L1):
-            errors.append(
-                ValidationError(
-                    code=ErrorCode.E062,
-                    path=f"$.tasks[{i}].brief",
-                    message=
-                    (f"task '{tid}' brief 仅 {len(brief_text)} 字，低于 L1 卡面下限 "
-                     f"{_FACE_MIN_BRIEF_CHARS_L1}（补齐问题/做法/边界；warning 不阻断）"),
-                ))
+        # brief 长度下限判据已于 2026-12-05 退役：L1 由设计载体承载，
+        # brief 不再是唯一语义来源，长度下限无判据。
 
         # E023: acceptance_criteria 模糊词检测
         ac_list = t.get(ACCEPTANCE_CRITERIA_FIELD, [])
@@ -598,7 +578,7 @@ def design_register_gate(master: Master) -> list[ValidationError]:
 # 质量类告警 E023/E026/E027/E029/E037/E038/E040 对终态（completed/cancelled）任务
 # 一律豁免——拆分/改写终态任务定义无意义（E007 终态保护无法改写）。validate 与
 # amend 共用；E022（代码类缺 verify_command 注册阻断）与 E024 不在豁免之列。
-TERMINAL_EXEMPT_QUALITY_CODES = frozenset({ErrorCode.E023.name, ErrorCode.E026.name, ErrorCode.E027.name, ErrorCode.E029.name, ErrorCode.E037.name, ErrorCode.E038.name, ErrorCode.E040.name, ErrorCode.E061.name, ErrorCode.E062.name})
+TERMINAL_EXEMPT_QUALITY_CODES = frozenset({ErrorCode.E023.name, ErrorCode.E026.name, ErrorCode.E027.name, ErrorCode.E029.name, ErrorCode.E037.name, ErrorCode.E038.name, ErrorCode.E040.name, ErrorCode.E061.name})
 
 
 def _quality_warning_code_name(w: Any) -> str:

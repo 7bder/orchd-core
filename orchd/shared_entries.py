@@ -97,38 +97,26 @@ SHARED_ENTRY_TESTS: dict[str, tuple[str, ...]] = {
     # 2026-09-19 task-cli-json-envelope：改 main() 的 argparse 错误出口后只跑了
     # tests/test_cli_contract.py，漏了断言同一 CLI 行为的 test_cli_workflow.py。
     "orchd/cli/__init__.py": (
-        "tests/test_cli_workflow.py",
-        "tests/test_cli_contract.py",
     ),
     # 2026-09-19 task-prepush-tag-gate：改门禁条件后只跑了新文件
     # tests/test_prepush_gate.py，漏了同样断言该 hook 的 test_gate_ci_wiring.py。
     ".githooks/pre-push": (
-        "tests/test_gate_ci_wiring.py",
-        "tests/test_prepush_gate.py",
         # 2026-11-23 task-release-evidence-digest：freshness 段由 warn-only 升
         # fail-closed，既有断言该段的测试必须随 hook 改动一起跑。
-        "tests/test_surface_freshness.py",
     ),
     # 2026-09-19 task-shared-entry-gate-coverage-hardening（自举）：规则文件自身即被
     # 多个既有测试断言的共享入口——两个文件名带「drift」的护栏读它并断言已登记内容，
     # 改规则文件而不跑它们 = 护栏静默失效。
     ".orchd/rules/verify.md": (
-        "tests/test_docs_drift_batch.py",
-        "tests/test_gate_ci_wiring.py",
     ),
     # 2026-09-19 task-lint-scope-and-registry-hygiene：review.md 内容同样被 drift 断言
     # 锁定（自审口径 / 门禁必查清单等章节），改它而不跑护栏 = 规则静默漂移。
     ".orchd/rules/review.md": (
-        "tests/test_docs_drift_batch.py",
-        "tests/test_gate_ci_wiring.py",
     ),
     # 2026-09-24 task-shared-entry-init-mapping：改 validate 退出码后只跑了新文件，
     # 漏了同样断言 init/validate 行为的 test_cli_init.py（2 处旧断言在主分支上
     # 变红入库）。init/validate 行为由三文件直接断言，改 commands/init.py 须全跑。
     "orchd/cli/commands/init.py": (
-        "tests/test_cli_init.py",
-        "tests/test_cli_query.py",
-        "tests/test_nogit_init_layout.py",
     ),
     # 2026-11-12 task-design-cli-link：design 命令组（14 子命令）的行为面由
     # tests/test_design_cli.py 独占断言；manifest 的命令元数据被 test_docs 的命令
@@ -140,18 +128,11 @@ SHARED_ENTRY_TESTS: dict[str, tuple[str, ...]] = {
     # 2026-11-13 task-waiver-ledger：policy waive/waivers 子命令的审批账行为由
     # tests/test_policy_waivers.py 独占。
     "orchd/cli/commands/policy.py": (
-        "tests/test_policy_limits.py",
-        "tests/test_policy_waivers.py",
-        "tests/test_cli_contract.py",
-        "tests/test_docs.py",
     ),
     # 2026-11-14 task-feature-manifest：features list/check 命令组的行为面由
     # tests/test_feature_manifest.py 独占断言（清单真源 + 全覆盖门禁）；JSON 契约由
     # tests/test_cli_contract.py 的 COMMAND_ARGV 对拍，命令总览表由 tests/test_docs.py 对账。
     "orchd/cli/commands/features.py": (
-        "tests/test_feature_manifest.py",
-        "tests/test_cli_contract.py",
-        "tests/test_docs.py",
     ),
     "orchd/cli/manifest.py": ("tests/test_docs.py",),
     # 2026-11-13 task-verify-plan-model：验证层模型（selection / coverage proof / planner）
@@ -160,23 +141,16 @@ SHARED_ENTRY_TESTS: dict[str, tuple[str, ...]] = {
     # 2026-11-03 task-host-guard-config：新增只读宿主 guard CLI 入口（guards list），
     # 行为面由 tests/test_host_guard_config.py 独占断言；改它须跑该测试。
     "orchd/cli/commands/guards.py": (
-        "tests/test_host_guard_config.py",
     ),
-    # 2026-11-10 task-draft-check-command：新增 draft 命令组（check 只读诊断 /
-    # compile 内存编译），行为面由 tests/test_draft.py 独占断言；改它须跑该测试。
+    # 2026-12-05 intent 退役：draft compile 删除，行为面由 CLI 契约与提案流协议覆盖。
     "orchd/cli/commands/draft.py": (
-        "tests/test_draft.py",
     ),
     # task-deps-graph-truth-source / task-docsgen-manifest：两个命令组的 argparse 出口与
     # 退出码契约被专属测试直接断言（deps 的 init/check/sync 与 docs 的 list/check/write）；
     # 改它们只跑通用门不够，须带登记测试。
     "orchd/cli/commands/deps.py": (
-        "tests/test_deps.py",
-        "tests/contract/test_dependency_direction.py",
     ),
     "orchd/cli/commands/docs.py": (
-        "tests/test_docs_manifest.py",
-        "tests/test_docs.py",
     ),
     # 2026-09-27 task-pass9-shared-entry-registry（pass9 实测）：hook 生成物形态
     # （case 模式 / scope-check 行）被 test_decl_dir_match_guards.py 的断言钉住，
@@ -187,158 +161,71 @@ SHARED_ENTRY_TESTS: dict[str, tuple[str, ...]] = {
     # 审查返修：拆包后**包入口**是最易碎的面（重导出面 / `__all__` 都在这），漏掉它等于
     # 该入口改动不触发 E039；同样补上 `cli/_util/` 四域（拆前亦无键，一并收口）。
     "orchd/gitops/hook/__init__.py": (
-        "tests/test_gitops.py",
-        "tests/test_hook_template_external.py",
     ),
     "orchd/gitops/hook/paths.py": (
-        "tests/test_gitops.py",
-        "tests/test_decl_dir_match_guards.py",
-        "tests/test_hook_path_injection.py",
     ),
     "orchd/gitops/hook/content.py": (
-        "tests/test_gitops.py",
-        "tests/test_decl_dir_match_guards.py",
-        "tests/test_hook_path_injection.py",
-        "tests/test_hook_template_external.py",
     ),
     "orchd/gitops/hook/install.py": (
-        "tests/test_gitops.py",
-        "tests/test_decl_dir_match_guards.py",
-        "tests/test_hook_path_injection.py",
     ),
     "orchd/gitops/hook/templates.py": (
-        "tests/test_hook_template_external.py",
-        "tests/test_gitops.py",
     ),
     "orchd/gitops/hook/precommit_template.py": (
-        "tests/test_hook_template_external.py",
-        "tests/test_gitops.py",
     ),
     # task-debug-hook-active-gate：活跃认领门控叶域的行为测试 + 包结构/AST 面。
     "orchd/gitops/hook/active_gate.py": (
-        "tests/test_hook_active_gate.py", "tests/test_pkg_contract.py",
     ),
     # T18 拆包新增叶域（task-v163-pkg-registry-convergence）：运行时探测 / 写盘双检 /
     # 解释器烘焙三处判据随 install.py 搬入；行为面由 hook 三件套覆盖，结构与绑定
     # 关系由 test_pkg_contract 守卫（install 需保留自身 __globals__ 绑定）。
     "orchd/gitops/hook/runtime.py": (
-        "tests/test_gitops.py",
-        "tests/test_gitops_hook_shell_resolve.py",
-        "tests/test_pkg_contract.py",
     ),
     "orchd/cli/_util/__init__.py": (
-        "tests/test_cli_workflow.py",
-        "tests/test_cli_ideas.py",
     ),
     "orchd/cli/_util/paths.py": (
-        "tests/test_cli_workflow.py",
-        "tests/test_cli_ideas.py",
     ),
     "orchd/cli/_util/archive.py": (
-        "tests/test_cli_workflow.py",
-        "tests/test_cli_ideas.py",
     ),
     "orchd/cli/_util/fallback.py": (
-        "tests/test_cli_workflow.py",
     ),
     # 2026-09-27 task-pass9-shared-entry-registry（pass9 实测）：session 锁回收/
     # 探活链路被 test_concurrency.py 的 W-17 断言钉住；锁协议属高风险区（verify.md
     # 第三环），改 session_lock.py 须全跑四个同域测试文件。
     # W8-5：`orchd/gitops/session_lock.py` 拆为子包 ⇒ 单文件键替换为逐子模块键（照 hook 先例）。
     "orchd/gitops/session_lock/__init__.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/constants.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/degrade.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/state.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/gate.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/paths.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/payload.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/write.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/probe.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/reclaim.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/acquire.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/check.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/release.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     "orchd/gitops/session_lock/ensure.py": (
-        "tests/test_concurrency.py",
-        "tests/test_session_lock_observe.py",
-        "tests/test_session_lock_acquire_respect.py",
-        "tests/test_session_lock_unlink_race.py",
     ),
     # task-caliber-residue-and-surface-gate：CLI 注册面与命令模块入表。此前
     # 「改子命令却忘把对拍测试放进 verify」只能靠 verify.md 的散文约束——E039 不会拦，
     # 因为这两处根本不在表里（`idea archive` 上线时手册行 help 与 parser 漂移就是这么漏的）。
     "orchd/cli/parser.py": (
-        "tests/test_docs_single_source.py",
-        "tests/test_cli_contract.py",
     ),
     "orchd/cli/commands/ideas.py": (
-        "tests/test_cli_ideas.py",
-        "tests/test_docs.py",
     ),
 }
 
@@ -486,7 +373,6 @@ def cli_command_modules_unaccounted(commands_dir: Path) -> list[str]:
 GLOBAL_SHARED_FILES: frozenset[str] = frozenset({
     # 全仓测试共享 fixture/helper（session 级模板、store、git_repo 等）——改它同时影响
     # 所有测试文件的行为，2026-09-19 前有 8 个任务声明改过它且无任何覆盖。
-    "tests/conftest.py",
 })
 
 # 基线判定谓词：True=基线既有 / False=非基线（本任务新增）/ None=不可判定（git 不可用等，

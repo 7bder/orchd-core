@@ -180,25 +180,64 @@
             "x-terminal-attachable": false
           },
           "design_note": {
-            "type": "object",
-            "required": ["problem", "decision", "alternatives", "rollback"],
-            "additionalProperties": false,
-            "properties": {
-              "problem": {"type": "string", "minLength": 1, "maxLength": 800},
-              "decision": {"type": "string", "minLength": 1, "maxLength": 800},
-              "alternatives": {
-                "anyOf": [
-                  {"type": "string", "minLength": 1, "maxLength": 800},
-                  {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
-                ],
-                "description": "考虑过但没选的方案及原因；四段式内联设计的 alternatives 段。"
-              },
-              "rollback": {"type": "string", "minLength": 1, "maxLength": 800}
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 560,
+                  "description": "v2 六行码块：C/W/R/B/F/U；; 分条，— 分因。"
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "problem",
+                    "decision",
+                    "alternatives",
+                    "rollback"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "problem": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 800
+                    },
+                    "decision": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 800
+                    },
+                    "alternatives": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 800
+                        },
+                        {
+                          "type": "array",
+                          "minItems": 1,
+                          "items": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        }
+                      ],
+                      "description": "v1 四段式 alternatives（仅存量只读兼容）。"
+                    },
+                    "rollback": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 800
+                    }
+                  },
+                  "description": "v1 四段对象：存量只读兼容，写入通道已拒绝。"
+                }
+              ],
+              "description": "实现卡的卡内设计载体：v2 六行为新写唯一形态；v1 对象仅存量只读。",
+              "x-amendable": false,
+              "x-terminal-attachable": false
             },
-            "description": "L1 实现卡的四段式内联设计（5.3）；L2/L3 不得用它替代设计文档。",
-            "x-amendable": false,
-            "x-terminal-attachable": false
-          },
           "risk_flags": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},

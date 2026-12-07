@@ -9,18 +9,11 @@ from typing import Any
 
 from orchd.schema_policy import task_field_defaults
 from orchd.spec.declarations import derive_related_test_files_wide, is_concession_file
+from orchd.spec.naming import slug_task_id
+from orchd.spec.register_fields import REGISTER_DERIVED_FIELDS
 from orchd.spec.verify_cmd import render_pytest_command
 
 from .common import CROSS_PLATFORM_BASETEMP, _CODE_SUFFIX, _or_empty_list
-from .intent import slug_task_id
-
-
-# 注册期缺省派生字段（Phase 1，设计 §5）：只在提案缺该键时补齐。
-REGISTER_DERIVED_FIELDS: tuple[str, ...] = (
-    "verify_command",
-    "files_to_read",
-    "exempt_files",
-)
 
 def _related_tests(files_to_edit: list[str], project_root: Path) -> list[str]:
     """宽口径测试连带候选（纯字符串推导，允许测试尚未创建）。

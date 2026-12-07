@@ -36,6 +36,7 @@ from orchd.design import policy as design_policy
 from orchd.design import reconcile as design_reconcile
 from orchd.design import scaffold as design_scaffold
 from orchd.design import service as design_service
+from orchd.spec.confirm_token import file_token
 
 __all__ = ("register",)
 
@@ -345,8 +346,17 @@ def _cmd_unlink(args: argparse.Namespace) -> tuple[dict, int]:
 
 
 def _cmd_note(args: argparse.Namespace) -> tuple[dict, int]:
-    """``design note``：写 L1 卡四段 note（仅 L1，经 amend 持久化）。"""
-    payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    """``design note``：写六行码块 note（C/W/R/B/F/U，经 amend 持久化）。"""
+    raw = Path(args.file).read_text(encoding="utf-8")
+    payload: object = raw
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, str):
+        payload = parsed
+    elif isinstance(parsed, dict):
+        payload = parsed
     result = design_service.write_note(
         _orchd_dir(), _load_master(), _store(), args.task, payload)
     return _ok({"command": "design note", "amended": result.get("amended")})
@@ -833,8 +843,11 @@ def _cmd_apply_cards(args: argparse.Namespace) -> tuple[dict, int]:
     from orchd.cli.parser import _build_parser
 
     reason = str(args.reason or f"design apply-cards {proposal['design_id']}")
+    # ``--yes`` 即显式确认；令牌绑定落盘后的注册提案字节，交给 amend 同口径校验。
+    token = file_token(register_path)
     amend_args = _build_parser().parse_args(
-        ["amend", "--register", str(register_path), "--reason", reason])
+        ["amend", "--register", str(register_path), "--reason", reason,
+         "--confirm-token", token])
     result = _amend_impl(amend_args, list(master.tasks), orchd_dir, master,
                          _store(), "")
     archived = _archive_proposal(
@@ -893,10 +906,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     unlink_p.add_argument("--design", required=True, help="design_id")
     unlink_p.set_defaults(func=_guard(_cmd_unlink))
 
-    note_p = sub.add_parser("note", help="写 L1 卡 design_note 四段")
-    note_p.add_argument("--task", required=True, help="L1 实现卡 task id")
+    note_p = sub.add_parser("note", help="写 design_note 六行码块（C/W/R/B/F/U）")
+    note_p.add_argument("--task", required=True, help="实现卡 task id")
     note_p.add_argument("--file", required=True,
-                        help="note.json（problem/decision/alternatives/rollback）")
+                        help="六行块文本（或 JSON {\"text\": \"C: ...\"}）")
     note_p.set_defaults(func=_guard(_cmd_note))
 
     approve_p = sub.add_parser("approve", help="记录设计卡批准（作者自批拒绝）")

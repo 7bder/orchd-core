@@ -32,24 +32,26 @@ def register(sub) -> None:
         default=None,
         metavar="INTENT",
         dest="from_intent",
-        help=("注册链路 --from-intent（设计 §3.7 路径 B）：读语义 intent JSON，内存编译成"
-              "任务卡后走与 --register 同一门禁/写盘路径；默认 preview-only（零写入），"
-              "加 --apply 才真正注册；与 --register 互斥"))
+        help="已退役：intent 通道删除，注册唯一入口 amend --register")
+    p.add_argument(
+        "--confirm-token",
+        default=None,
+        metavar="TOKEN",
+        help=("显式确认令牌（必填）：draft check --proposal 输出的 12 位 sha256；"
+              "与提案文件字节绑定，改一字节即过期。令牌必须来自用户消息"))
     p.add_argument(
         "--apply",
         action="store_true",
         default=False,
-        help=("仅与 --from-intent 同用：确认预览后真正写盘（默认只返回 applied=false 预览；"
-              "--register 本身恒写盘，不需要该旗标）"))
+        help="已退役：确认语义改由 --confirm-token 承担")
     p.add_argument("--no-derive",
                    action="append",
                    choices=list(REGISTER_DERIVED_FIELDS),
                    default=None,
                    dest="no_derive",
                    metavar="FIELD",
-                   help=("注册期派生逐字段逃逸口（--register 与 --from-intent 均"
-                         "生效，可重复）：指定字段不派生，留空由提案作者手填；"
-                         "字段 ∈ verify_command / files_to_read / exempt_files"))
+                   help=("注册期派生逐字段逃逸口（可重复）：指定字段不派生，留空由提案"
+                         "作者手填；字段 ∈ verify_command / files_to_read / exempt_files"))
     p.add_argument("--task", default=None, help="声明域补登：目标任务 id（需至少再带一个补丁字段）")
     p.add_argument("--files-to-edit",
                    nargs="*",

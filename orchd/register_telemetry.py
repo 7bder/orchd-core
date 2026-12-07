@@ -71,6 +71,8 @@ def build_entry(
     applied: bool = False,
     block_codes: Iterable[Any] | None = None,
     provenance: Mapping[str, Any] | None = None,
+    confirm_token: str | None = None,
+    proposal_digest: str | None = None,
 ) -> dict[str, Any]:
     """构造一行遥测（纯函数，无 IO）：字段集固定，值里不含路径与正文。"""
     derived, defaulted, overrides = _field_groups(provenance)
@@ -83,6 +85,8 @@ def build_entry(
         "ok": bool(ok),
         "applied": bool(applied),
         "block_codes": _sort_codes(block_codes),
+        "confirm_token": confirm_token,
+        "proposal_digest": proposal_digest,
         "derived": derived,
         "defaulted": defaulted,
         "overrides": overrides,
@@ -122,6 +126,8 @@ def record_registration(
     applied: bool = False,
     block_codes: Iterable[Any] | None = None,
     provenance: Mapping[str, Any] | None = None,
+    confirm_token: str | None = None,
+    proposal_digest: str | None = None,
 ) -> dict[str, Any] | None:
     """写一行注册遥测；成功返回条目，任何失败返回 None（best-effort）。"""
     try:
@@ -133,6 +139,8 @@ def record_registration(
             applied=applied,
             block_codes=block_codes,
             provenance=provenance,
+            confirm_token=confirm_token,
+            proposal_digest=proposal_digest,
         )
         return entry if append_entry(resolve_telemetry_path(orchd_dir), entry) else None
     except Exception:
@@ -162,13 +170,21 @@ def record_from_intent(
 
 
 def record_register(
-    orchd_dir: str | Path, task_ids: Iterable[Any] | None
+    orchd_dir: str | Path,
+    task_ids: Iterable[Any] | None,
+    *,
+    source: Any = None,
+    confirm_token: str | None = None,
+    proposal_digest: str | None = None,
 ) -> dict[str, Any] | None:
-    """legacy --register 成功一行（失败路径刻意不埋点）。"""
+    """--register 成功一行（失败路径刻意不埋点）。"""
     return record_registration(
         orchd_dir,
         channel=CHANNEL_REGISTER,
         task_ids=task_ids,
+        source=source,
         ok=True,
         applied=True,
+        confirm_token=confirm_token,
+        proposal_digest=proposal_digest,
     )

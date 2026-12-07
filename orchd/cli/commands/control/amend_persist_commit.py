@@ -19,6 +19,9 @@ def _amend_persist_commit(
     register_path: str | None,
     changed: list[str],
     from_intent: bool = False,
+    register_token: str | None = None,
+    proposal_digest: str | None = None,
+    proposal_source: str | None = None,
     project_root: Path,
     register_warnings: list[dict[str, Any]] | None = None,
     extra_commit_paths: list[str] | None = None,
@@ -72,7 +75,10 @@ def _amend_persist_commit(
             proposal_consumed = _consume_registered_proposal(
                 Path(register_path), project_root)
             from orchd.register_telemetry import record_register
-            record_register(Path(project_root) / ".orchd", changed)
+            record_register(
+                Path(project_root) / ".orchd", changed,
+                source=proposal_source,
+                confirm_token=register_token, proposal_digest=proposal_digest)
 
     # 成功后 best-effort 自动提交（锁内、不阻塞状态机，语义对齐 merged:false）
     summary = ", ".join(changed) if changed else "snapshot refresh"

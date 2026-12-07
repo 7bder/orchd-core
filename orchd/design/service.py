@@ -53,42 +53,50 @@ class DesignWriteError(Exception):
 # --------------------------------------------------------------------------- #
 # L1 note
 # --------------------------------------------------------------------------- #
-def validate_note(payload: Mapping[str, Any] | None) -> list[str]:
-    """校验 L1 四段 note：四段齐全、非空字符串、每段不超 800 字符。"""
-    if not isinstance(payload, Mapping):
-        return ["note 必须是 JSON 对象"]
-    problems: list[str] = []
-    for key in NOTE_SECTIONS:
-        value = payload.get(key)
-        if key == "alternatives":
-            if not isinstance(value, list) or not value:
-                problems.append("alternatives 必须是非空字符串数组")
-            elif not all(isinstance(x, str) and x.strip() for x in value):
-                problems.append("alternatives 每项必须是非空字符串")
-            continue
-        if not isinstance(value, str) or not value.strip():
-            problems.append(f"{key} 不能为空")
-        elif len(value) > NOTE_MAX_CHARS:
-            problems.append(f"{key} 超过 {NOTE_MAX_CHARS} 字符")
-    return problems
+def validate_note(payload: Mapping[str, Any] | str | None) -> list[str]:
+    """校验 note：v2 为六行码块（C/W/R/B/F/U），v1 四段对象仅存量只读。
+
+    写入通道只接受 v2；v1 对象返回明确的退役提示，避免「看起来通过、写不进去」。
+    """
+    from orchd.spec import note as note_v2
+
+    if isinstance(payload, str):
+        return note_v2.validate(payload)
+    if isinstance(payload, Mapping):
+        for key in ("text", "note"):
+            text = payload.get(key)
+            if isinstance(text, str):
+                return note_v2.validate(text)
+        return [
+            "design_note 已升级为六行码块（C/W/R/B/F/U）；"
+            "四段对象仅存量只读兼容，写入请改用 --text 六行块"
+        ]
+    return ["note 必须是六行字符串（C/W/R/B/F/U）"]
 
 
-def build_note(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """把外部 note JSON 规范化为 ``design_note`` 字段值。
+def build_note(payload: object) -> str:
+    """把外部输入规范化为 v2 ``design_note`` 字符串。
 
     Raises:
-        DesignWriteError: 缺段或超长（E058 ``design_note_missing``）。
+        DesignWriteError: 格式不合法或仍是 v1 四段对象（E059）。
     """
-    problems = validate_note(payload)
+    from orchd.spec import note as note_v2
+
+    if isinstance(payload, str):
+        text = payload
+    elif isinstance(payload, Mapping):
+        text = str(payload.get("text") or payload.get("note") or "")
+        if not text:
+            raise DesignWriteError(
+                "design_note_missing",
+                "design_note 已升级为六行码块：文件须为纯文本，或 JSON "
+                '{"text": "C: ...\\nW: ..."}；四段对象已退役')
+    else:
+        raise DesignWriteError("design_note_missing", "note 必须是六行字符串")
+    problems = note_v2.validate(text)
     if problems:
         raise DesignWriteError("design_note_missing", "；".join(problems))
-    alternatives = [str(x).strip() for x in payload["alternatives"]]
-    return {
-        "problem": str(payload["problem"]).strip(),
-        "decision": str(payload["decision"]).strip(),
-        "alternatives": alternatives,
-        "rollback": str(payload["rollback"]).strip(),
-    }
+    return note_v2.parse(text).text
 
 
 # --------------------------------------------------------------------------- #
@@ -536,19 +544,19 @@ def write_note(
     master: Any,
     store: Any,
     task_id: str,
-    payload: Mapping[str, Any],
+    payload: object,
     *,
     reason: str | None = None,
 ) -> dict[str, Any]:
     """``design note`` 写入通道：载体只看有没有 ``design_refs``，不看分级。
 
-    design §7.4 口径（本卡改后）：无 ``design_refs`` 的实现卡一律可写四段
+    design §7.4 口径（本卡改后）：无 ``design_refs`` 的实现卡一律可写六行码块
     note，L1/L2/L3 同口径；已绑定设计文档的卡按 ``design_note_missing``
     （E059）拒绝，必须改走 ``design link``——否则同一事实两处真源。
 
     Raises:
         DesignWriteError: 任务缺失（``design_card_missing``）、已带 design_refs、
-            或 note 不合法。
+            或 note 不合法（v1 四段对象在此明确拒绝）。
     """
     task = _task_by_id(master, task_id)
     refs = [r for r in (task.get("design_refs") or []) if isinstance(r, Mapping)]

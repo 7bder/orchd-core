@@ -18,22 +18,15 @@
          "milestone": {"EXIT_VERSIONS": {"host-ready": "v2.0.0"}}
      }}}
 
-校验口径（fail-closed，全部结构化错误）：
-
-- 缺省逐条等于引擎现值（:data:CHECK_SPECS / :data:DEFAULT_PYTEST_ARGS /
-  `DEFAULT_*_SCRIPT`），故引擎仓无配置时命令行为与响应逐条不变；
-- `check.<name>`：`paths` 必须非空、必须出现在 `args` 里、不得与子命令同名、不得紧跟选项
-  （路径只允许位置参数）；覆盖 `args` 而未声明 `paths` 直接拒绝 —— 不允许「靠猜哪些参数是路径」；
-- `baseline.targets` 必须出现在 `pytest_args` 里（判据不得盯一条永不执行的路径）；
-- `milestone` 只做「必须是对象」的形状校验，语义校验归
-  :func:orchd.milestone.constants.resolve_overrides（不建第二份真源）。
-
-本模块只读配置并做纯校验：不写盘、不起子进程、不执行检查；
-计划构建与 done 期评估在 :mod:orchd.guards.release。
+校验口径（fail-closed，全部结构化错误）：缺省逐条等于引擎现值（:data:CHECK_SPECS /
+:data:DEFAULT_PYTEST_ARGS / `DEFAULT_*_SCRIPT`），覆盖项做路径/键/类型校验；
+`baseline.targets` 必须出现在 `pytest_args` 里；`milestone` 只做形状校验。
+本模块只读配置并做纯校验：不写盘、不起子进程、不执行检查。
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +48,7 @@ __all__ = (
     "ReleasePolicy",
     "load_release_policy",
     "parse_policy",
+    "pytest_workers",
 )
 
 
@@ -103,6 +97,12 @@ DEFAULT_CHECKS: dict[str, list[str]] = {spec.name: spec.python_args() for spec i
 
 DEFAULT_BASELINE_PATH = ".orchd/test_baseline.json"
 DEFAULT_PYTEST_ARGS: tuple[str, ...] = ("tests/", "-n", "8", "--max-worker-restart=5")
+
+
+def pytest_workers(default: str = "8") -> str:
+    raw = os.environ.get("ORCHD_PYTEST_WORKERS", "").strip()
+    return raw if raw.isdigit() and 1 <= int(raw) <= 64 else default
+
 #: 基线步须判存在性的 pytest 目标路径（显式声明，不靠「像不像路径」猜）。
 DEFAULT_BASELINE_TARGETS: tuple[str, ...] = ("tests/",)
 DEFAULT_ENTRY_SCRIPT = ".orchd/__main__.py"

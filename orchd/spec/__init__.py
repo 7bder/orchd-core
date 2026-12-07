@@ -82,7 +82,6 @@ from orchd.spec.quality_terms import (
     _DOC_SUFFIXES,
     _FACE_AC_MAX_CHARS,
     _FACE_AC_TARGET_CHARS,
-    _FACE_MIN_BRIEF_CHARS_L1,
     _GRANULARITY_MAX_FILES,
     _GRANULARITY_MAX_HOURS,
     _GRANULARITY_MAX_AC,

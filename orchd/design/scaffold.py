@@ -20,6 +20,7 @@ from typing import Any, Iterable, Mapping
 from orchd.design import check as design_check
 from orchd.design import meta as design_meta
 from orchd.design import policy as design_policy
+from orchd.spec.engine_fields import ENGINE_OWNED_REJECT
 from orchd.design.service import DesignWriteError
 
 PROPOSAL_SCHEMA = "orchd.design-proposal/1"
@@ -205,8 +206,16 @@ def dependency_order(cards: Iterable[Mapping[str, Any]]) -> list[str]:
 
 
 def executable_card(card: Mapping[str, Any]) -> dict[str, Any]:
-    """提案卡 → 可注册 master 卡（剥离拆解视图字段）。"""
-    return {key: value for key, value in card.items() if key in MASTER_TASK_FIELDS}
+    """提案卡 → 可注册 master 卡（剥离拆解视图与引擎所有权字段）。
+
+    ``design_tier*`` / ``design_exception`` 由引擎按写集计算或走专门通道，
+    注册核心对提案携带这些字段一律 E007；scaffold 只把它们留在预览报告里，
+    不进入可执行载荷。
+    """
+    return {
+        key: value for key, value in card.items()
+        if key in MASTER_TASK_FIELDS and key not in ENGINE_OWNED_REJECT
+    }
 
 
 def changelog_fragment_path(

@@ -66,7 +66,7 @@
 | `docs` | list check write sync | 写 | 是 | 契约文档产物清单与生成 |
 | `package` | closure | 只读 | 否 | 分发闭包静态推导与三类缺口检查（C-CLOSURE@1） |
 | `surfaces` | list validate check assemble | 写 | 是 | 落地面登记与汇总：surfaces list / validate / check / assemble |
-| `draft` | check compile | 写 | 否 | 任务卡草案诊断/编译：draft check（只读）/ draft compile（内存编译） |
+| `draft` | check | 写 | 否 | 任务卡草案诊断：draft check（只读） |
 | `design` | new init adopt link unlink note approve exception revise sync check status scaffold-cards apply-cards | 写 | 是 | 设计绑定：设计卡交付物、卡级 note/exception、引用绑定与校验（design §7） |
 | `policy` | show check waive waivers | 只读 | 否 | 策略阈值真源：policy show/check；放宽审批账：policy waive / waivers |
 | `features` | list check | 只读 | 否 | 特性清单：features list（稳定 id 全量声明）/ features check（映射全覆盖门禁） |

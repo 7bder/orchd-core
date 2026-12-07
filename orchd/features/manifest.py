@@ -215,7 +215,7 @@ FEATURES: tuple[Feature, ...] = (
         cli_commands=("draft",),
         host_artifacts=("proposals/",),
         host_behavior="full",
-        acceptance=("tests/test_draft.py",),
+        acceptance=("tests/test_cli_contract.py", "tests/contract/test_intake_protocol.py"),
     ),
     Feature(
         id="policy-limits",
@@ -329,7 +329,8 @@ ENGINE_ONLY_MODULES: dict[str, str] = {
     "lockfile": "文件锁原语（ExclusiveFileLock），内部基座",
     "names": "运行时资产名/目录名真源，内部基座",
     "parallel_face": "共享核心面与子域并行面，并发基座",
-    "pysource": "Python 源码读取原语（BOM/PEP 263 coding cookie），deps/census/包契约扫描链共用基座",
+    "pysource": ("Python 源码读取原语（BOM/PEP 263 coding cookie），"
+                 "deps/census/包契约扫描链共用基座"),
     "storage": "存储后端（file/sqlite），账本持久化基座",
     "subproc": "子进程封装，内部基座", "metrics": "派生度量内核（input_digest/compute），内部基座",
     "red_items": "红测项扫描（repo 内 pytest 收集），仅被 doctor/ops 诊断消费",
@@ -413,7 +414,6 @@ def discover_modules(root: Path | None = None) -> tuple[str, ...]:
 def _live_command_names() -> tuple[str, ...]:
     """现网命令宇宙：cli.manifest 登记的顶层命令（延迟导入破环）。"""
     from orchd.cli.manifest import command_names
-
     return command_names()
 
 

@@ -686,6 +686,23 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
      read_head, revise_terminal, register_provenance,
      register_scope, register_existing_hits) = _amend_admission(
          args, orchd_dir, master, store)
+    # 幂等 no-op 短路（C2）：同 id 提案与既有任务语义等价时零写盘、无 AMEND、
+    # 无提交——不进入任何门禁或持久化段。
+    if getattr(args, "_register_noop", False) and not getattr(args, "task", None):
+        return {
+            "amended": True,
+            "registered": True,
+            "new_tasks": [],
+            "updated_tasks": [],
+            "unchanged_tasks_count": len(getattr(master, "tasks", []) or []),
+            "removed_tasks": [],
+            "already_registered": list(getattr(args, "_already_registered", []) or []),
+            "commit": {"performed": False, "reason": "no_changes"},
+            "hint": ("同 id 提案与既有任务语义等价：幂等 no-op"
+                     "（零写盘、无 AMEND、无提交）"),
+            "scope": (register_scope.as_dict() if register_scope is not None
+                      else {"ids": [], "channel": "none"}),
+        }
     pruned = _amend_surface_prune(
         args=args, master=master, store=store, orchd_dir=orchd_dir,
         master_path=master_path, project_root=project_root, agent_id=agent_id,
@@ -759,6 +776,9 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
             patch_task=patch_task,
             register_path=register_path,
             changed=changed, from_intent=getattr(args, "_from_intent_applied", False),
+            register_token=getattr(args, "_proposal_token", None),
+            proposal_digest=getattr(args, "_proposal_digest", None),
+            proposal_source=getattr(args, "_proposal_source", None),
             project_root=project_root, register_warnings=register_warnings,
             extra_commit_paths=[
                 str(item.get("path") or "") for item in register_warnings or []
@@ -814,6 +834,8 @@ def _amend_impl(args, tasks, orchd_dir, master, store, agent_id) -> dict:
     # ② amend --master 指向非 canonical：仅写该 master 所在 orchd_dir，不落当前
     #    canonical → registered=false + 明确 hint（不再用 amended:true 暗示已注册）。
     if register_path is not None or getattr(args, "_from_intent_applied", False):
+        if getattr(args, "_already_registered", None):
+            result["already_registered"] = list(args._already_registered)
         # task-register-from-intent（Phase 2）：--from-intent --apply 与 --register 走同一
         # 注册语义（恒写 canonical、registered=true；B2 单一写盘路径）。
         # D9-3：提交失败已回滚 master（canonical 里并没有该任务）时不能对外宣称注册

@@ -149,7 +149,7 @@ def _paths(args: argparse.Namespace, project_root: Path) -> tuple[Path, Path, st
         package=args.package or None,
         deps=args.deps or None,
     )
-    return cfg.snapshot, cfg.root_dir, cfg.package
+    return cfg.snapshot, cfg.root_dir, cfg.package or cfg.root_dir.name
 
 
 _partition = partition_ast_edges

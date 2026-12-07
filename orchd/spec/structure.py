@@ -320,30 +320,42 @@ def _design_errors_for_task(
 
     note = task.get("design_note")
     if note is not None:
-        if not isinstance(note, dict) or set(note) != _DESIGN_NOTE_KEYS:
-            add("design_note", "design_note_missing",
-                "note requires exactly problem/decision/"
-                "alternatives/rollback")
-        else:
-            for key in ("problem", "decision", "rollback"):
-                value = note[key]
-                if (not isinstance(value, str) or not value.strip()
-                        or len(value) > 800):
-                    add(f"design_note.{key}", "design_note_missing",
-                        f"{key} must be non-empty and <= 800 chars")
-            alternatives = note["alternatives"]
-            if isinstance(alternatives, str):
-                alt_ok = bool(alternatives.strip()) and len(alternatives) <= 800
-            elif isinstance(alternatives, list):
-                alt_ok = bool(alternatives) and all(
-                    isinstance(a, str) and bool(a.strip())
-                    for a in alternatives
-                )
+        if isinstance(note, str):
+            # v2 六行块（C6）：单一真源 orchd/spec/note.py；错误带行号。
+            from orchd.spec.note import validate as validate_note_v2
+
+            for problem in validate_note_v2(
+                    note, brief=str(task.get("brief") or "")):
+                add("design_note", "design_note_missing", problem)
+        elif isinstance(note, dict):
+            # v1 四段对象：存量只读兼容（不迁移、不升级、写入通道拒绝）。
+            if set(note) != _DESIGN_NOTE_KEYS:
+                add("design_note", "design_note_missing",
+                    "note requires exactly problem/decision/"
+                    "alternatives/rollback (v1) or a v2 six-line block")
             else:
-                alt_ok = False
-            if not alt_ok:
-                add("design_note.alternatives", "design_note_missing",
-                    "alternatives must be non-empty")
+                for key in ("problem", "decision", "rollback"):
+                    value = note[key]
+                    if (not isinstance(value, str) or not value.strip()
+                            or len(value) > 800):
+                        add(f"design_note.{key}", "design_note_missing",
+                            f"{key} must be non-empty and <= 800 chars")
+                alternatives = note["alternatives"]
+                if isinstance(alternatives, str):
+                    alt_ok = bool(alternatives.strip()) and len(alternatives) <= 800
+                elif isinstance(alternatives, list):
+                    alt_ok = bool(alternatives) and all(
+                        isinstance(a, str) and bool(a.strip())
+                        for a in alternatives
+                    )
+                else:
+                    alt_ok = False
+                if not alt_ok:
+                    add("design_note.alternatives", "design_note_missing",
+                        "alternatives must be non-empty")
+        else:
+            add("design_note", "design_note_missing",
+                "note must be a v2 six-line string (or v1 object for legacy)")
 
     flags = task.get("risk_flags")
     if flags is not None and (

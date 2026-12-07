@@ -341,8 +341,7 @@ OTHER_PACKAGE_REASONS: dict[str, str] = {
     "orchd/worktree": "工作树域根；子域 layout、recycle、lifecycle 各自决策",
     "orchd/worktree/lifecycle": "工作树生命周期编排域；行为面由 tests/test_worktree*.py 覆盖",
     # P5/P7 批次新增的两个引擎侧包（合并时漏登，P8 同批清零 subdomain 存量红）：
-    "orchd/draft": "任务卡编译器 Phase 0 只读诊断域（task-draft-check-command）；"
-                   "行为面由 tests/test_draft.py 覆盖",
+    "orchd/draft": "任务卡编译器只读诊断域；compile 已退役，行为面由 CLI 契约与提案流测试覆盖",
     "orchd/gate": "L3 裁决层一次求值入口（task-gate-single-pass）；"
                   "行为面由 tests/contract/test_gate_single_pass.py 覆盖",
     # task-feature-manifest 新增的引擎侧包：特性清单单一真源（manifest.py 数据 +

@@ -1,6 +1,6 @@
 # 字段表（生成物，勿手改）
 
-- 真源唯一 = `schema/_master.schema.json`；可达 property 83 处（properties / $defs / items 递归）
+- 真源唯一 = `schema/_master.schema.json`；可达 property 79 处（properties / $defs / items 递归）
 - `x-amendable: true` = amend 声明域白名单（`orchd/schema_policy.py::amendable_fields` 同源）；`x-terminal-attachable: true` = 终态可附加字段集
 - 重新生成：`python scripts/gen_contract_docs.py --write docs/_generated`
 
@@ -27,11 +27,7 @@
 | `tasks[].design_refs[].decisions` | array | optional | - | - | 依据的决策 id；review checklist 逐条生成。 | - | - |
 | `tasks[].design_refs[].version` | string | optional | - | - | 设计文档 meta.version；register 可缺省，claim 必填。 | - | - |
 | `tasks[].design_refs[].content_hash` | string | optional | - | - | 设计正文 SHA-256（不含 meta 块）；register 可缺省，claim 必填。 | - | - |
-| `tasks[].design_note` | object | optional | - | - | L1 实现卡的四段式内联设计（5.3）；L2/L3 不得用它替代设计文档。 | false | false |
-| `tasks[].design_note.problem` | string | required | - | - | - | - | - |
-| `tasks[].design_note.decision` | string | required | - | - | - | - | - |
-| `tasks[].design_note.alternatives` | anyOf | required | - | - | 考虑过但没选的方案及原因；四段式内联设计的 alternatives 段。 | - | - |
-| `tasks[].design_note.rollback` | string | required | - | - | - | - | - |
+| `tasks[].design_note` | anyOf | optional | - | - | 实现卡的卡内设计载体：v2 六行为新写唯一形态；v1 对象仅存量只读。 | false | false |
 | `tasks[].risk_flags` | array | optional | - | [] | 高风险标记（state_machine/cli_contract/...）；分级计算输入。 | false | false |
 | `tasks[].design_tier` | enum | optional | ["L1","L2","L3"] | - | 人工声明的设计分级；只能上调，缺省按引擎计算值处理。 | false | false |
 | `tasks[].design_tier_computed` | enum | optional | ["L1","L2","L3"] | - | 引擎按文件数/模块数/高风险标记计算的分级底档（只读字段）。 | false | false |

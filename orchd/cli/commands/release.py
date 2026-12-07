@@ -39,11 +39,11 @@ from orchd.contracts.responses import (
 )
 from orchd.guards.release import (
     DEFAULT_BASELINE_PATH as _BASELINE_PATH,
-    DEFAULT_PYTEST_ARGS as _DEFAULT_PYTEST_ARGS,
     ReleaseGuardConfigError,
     ReleasePolicy,
     load_release_policy,
 )
+from orchd.guards.release_policy import pytest_workers
 from orchd.milestone.constants import (
     MilestoneOverrideError,
     merge_overrides,
@@ -112,7 +112,7 @@ _STEP_TIMEOUTS: dict[str, int] = {
 
 # 基线步默认参数（与 .githooks/pre-push 的 PYTEST_ARGS/BASELINE_PATH 逐字同参；
 # 真源已上移到 orchd/guards/release.py，本处仅为兼容旧引用名）。
-_BASELINE_PYTEST_ARGS = list(_DEFAULT_PYTEST_ARGS)
+_BASELINE_PYTEST_ARGS = ["tests/", "-n", pytest_workers(), "--max-worker-restart=5"]
 
 # 步骤执行器签名：(step, tag, project_root) -> {"ok", "evidence", "awaiting"?}
 StepRunner = Callable[[dict[str, str], str, Path], dict[str, Any]]

@@ -4,7 +4,7 @@ guide:
 ---
 # 摄入协议 v2（IDEAS.md pending → orchd 任务）
 
-> TL;DR: ① 三条铁律：原文可追溯 / 推断项标注 / 全量查重 ② 双闸门：草案人工确认"做什么"、claim 确认"谁做" ③ 仅在 main 且工作区干净时 amend ④ 撞车条目置 covered 或 questioning，不得重复注册
+> TL;DR: ① 三条铁律：原文可追溯 / 推断项标注 / 全量查重 ② 双闸门：提案显式确认（confirm_token）"做什么"、claim 确认"谁做" ③ 仅在 main 且工作区干净时 amend ④ 撞车条目置 covered 或 questioning，不得重复注册
 
 > 原 .orchd/SKILL.md「摄入协议 v2」+「任务拆解粒度启发式」，外置自 task-skill-hub-refactor。
 
@@ -36,12 +36,12 @@ guide:
 > **④ 在途 source 引用的条目禁止人工裁决搬走**——`idea close` 命中 `source`/`additional_sources` 仍被**非终态**任务引用时，返回 `reason=source_live_reference` 并在 hint 列出任务 id、文件零改动。理由与 ① 同源：E025 溯源只读 `IDEAS.md`，条目一旦被搬走，在途任务当场失去来源、`validate` 立刻判红。判据与自动归档共用 `orchd/ideas.py` 的 `_group_ref_tasks` 单源分组（一侧改口径两侧同步漂移会被用例抓住）。
 > **⑤ 半写收敛与去重键（原 ideas-dropped-exit，2026-10-11；dropped 分支已随 task-intake-exit-verb-close 整条删除，自动归档判据收敛为 resolved-only）**——自动归档通道的单一判据入口 `find_archivable_entries`（resolved-only，两处调用点都走它，`text` 为关键字必传）移入 `IDEAS-archive.md`；追加前逐块过 `_archive_has_identical_block` 去重键——半写重试使「归档已有该块、主文件仍留该块」可达，不去重就会在归档里留下两份同 id 同正文块，此后任何按 id 的判据（E031 落地、roadmap-land 判重）都读到两份历史；命中则跳写、仍删主文件。HTML 注释内的 `##` 章节按流程第 0 步前置过滤排除在外，判定对象是**标题位置是否落在注释区间内**，不是"该行出现过 `<!--`"（后者会让 `## 标题 <!-- 尾注 -->` 这类真条目永不出场且零诊断）：`parse_ideas` 不认注释，而示例模板块里就写着 `- status:` 与 `- id:` 两行——模板存在的意义就是被复制改写，所以判据不能依赖"示例此刻恰好写的是哪个状态词"。该过滤**罩住两条分支**（resolved 也不例外，否则同一份文本两把尺子：注释里的 `- id: rsv` 命中终态任务时模板块照样被搬走，实测 main 亦如此，属本卡有意统一的历史口径）；**未闭合的 `<!--` 视为延伸到文件末尾**（区间正则匹不上就等于零区间、过滤整体失明，而半截注释恰是手改 IDEAS.md 最可能的坏形态），方向单一：这道网只会少选、不会多选。**但「只少选不多选」说的是选择面，搬块本身还有第二道腐蚀面（code 审查 BLOCKER 1 实测）**：`parse_ideas` 的块边界止于下一个 `##` 行，故「上一条目正文之后、下一条目标题之前」那个独立的 `<!--` 属于**上一条目的块**——整块搬走它，主文件就留下没有 opener 的 `-->`，用户亲手封存的模板块当场解禁，下一次触发连封存正文一起搬走（实测分支上主文件塌成仅剩标题行），归档件那侧同时多出一个没有 closer 的 opener、尾部渲染成注释。于是放行前逐块过 `_block_comment_balanced`：块内含无配对的 `<!--` 或 `-->` 一律不搬，锁外预扫描与锁内判定同判据；被挡下的条目经同一个核的第 1 列 `find_deferred_unbalanced_entries` 取回，以 `deferred_comment_unbalanced` 键随结果返回并进步骤子进程转发面白名单，不得静默少搬。人工裁决通道 `idea_archive_decision` 复用同一谓词（它与自动通道共用 `extract_entry_block` / `_remove_blocks`，留一条会腐蚀的路没有意义），命中即拒、reason=`comment_unbalanced_block` 并给处置提示。反向对照必须放行：块内**成对**注释（`<!-- x -->`）整块搬走无损，把守卫写成"含注释就不搬"就是永远拒的空转。落档前每块 canonical 化成"以 `\n` 结尾"再判重再追加——归档件是多块拼接体，主文件最后一块没有尾换行而归档里那份有（写归档前统一补过）时，判重会把同一份正文判成两块不同内容、当场翻倍。分工：任务全终态的条目由 ③ 的机器判据归档；零引用条目（总纲类 pending、未拍板的 study 等）走人工裁决 `idea close`——close 一律归档并留痕。在途守护的实际保护面要说清：被非终态任务引用的条目**本来就已 E025 判红**（`_check_idea_reference` 要求条目 status 为 pending），这道网保的不是"一个合法态"，而是块被销毁后诊断退化成「无匹配条目」、在途任务台账失去可追溯的来源文本。配套硬约束：`idea propose` 的标题查重面自同一起由「只读 `IDEAS.md`」扩为「`IDEAS.md` ∪ `IDEAS-archive.md` 任一命中即拒」，reason 仍是 `duplicate_title`（不新造枚举），hint 指名命中文件与该条目 `- status`；归档件里的历史 dropped 命中时 hint 仍给出重议路径（另立新 id 并在正文引用旧 id），否则「搬走」会连带抹掉「这条已被裁决放弃」的记忆、同一标题被无声重提。归档件不可读时 propose **fail-closed**（reason=`archive_unreadable`，不写主文件、不抛异常出界）：判重面缺一角还照常追加，正是把已离场条目重提成第二份的那件事。
 
-> 本协议 = 双闸门（闸门一：草案人工确认"做什么"；闸门二：claim 确认"谁做"）。
-> 设计依据：docs/self-hosting-design-merged.md §4.3。约定层实现，引擎/schema 零改动；引擎化（`orchd proposal/confirm` 命令 + 状态机"待确认"态）评估留待 v1.2（触碰 §9.1 边界）。
+> 本协议 = 双闸门（闸门一：提案显式确认"做什么"；闸门二：claim 确认"谁做"）。
+> 设计依据：design/register-single-entry.md §3（唯一入口）与 §4.4（显式确认令牌）。注册唯一入口 `amend --register`；旧 intent 通道已删除。
 
 **三条铁律（防整理偏差，缺一不可）**：
 
-1. **原文可追溯**：每条整理结果必须能对应回原始口语（notes 保留原文或引用）；人工确认闸门看"原文 + 整理文本"对照，不看整理后文本
+1. **原文可追溯**：每条整理结果必须能对应回原始口语（notes 保留原文或引用）；显式确认闸门看"原文 + 整理文本"对照，不看整理后文本
 2. **推断项显式标注**：所有补全/猜测标注"待确认"，**禁止默认补全关键字段**（module / acceptance_criteria / files_to_edit）
 3. **全量整理后统一查重**：同一 session 摄入的全部条目必须在同一视野内完成查重，禁止跨 session 拆开处理（撞车教训的机制保证）
 
@@ -49,14 +49,14 @@ guide:
 
 > **全局默认**：同一 `source`（`idea:` / `roadmap:` / `debug:` 前缀）下的多卡任务包按**历史模式**推进——**批量注册骨架 + 逐张串行实现 + 实现前修订定义**。
 
-- **批量注册骨架**（`--register` 遗留通道的常规场景）：摄入时一次 `amend --register` 把包内全部子卡（含最后的收口卡）以骨架定义注册（同 source 挂伞）。注册侧**不设串行门**——逐个注册（执行完一张才注册下一张）会与自动归档判据（引用任务全终态→归档）互斥：末张终态时下一张尚未注册即成空窗，伞被提前归档，后续注册 E025（2026-10-23 实测）。
+- **批量注册骨架**（`--register` 的常规场景）：摄入时一次 `amend --register` 把包内全部子卡（含最后的收口卡）以骨架定义注册（同 source 挂伞）。注册侧**不设串行门**——逐个注册（执行完一张才注册下一张）会与自动归档判据（引用任务全终态→归档）互斥：末张终态时下一张尚未注册即成空窗，伞被提前归档，后续注册 E025（2026-10-23 实测）。
 - **串行包 `serial_order` 信封（2026-10-24）**：`amend --register` 接受 `{tasks, serial_order, closeout}` 信封；`serial_order` 须为除唯一 closeout 外全部 id 的排列，注册时自动展开为链（首张 `[]`、第 N 张 `[N-1]`）并让 closeout 依赖全部子卡。要求同 source、全为新任务、各卡无非空显式 `depends_on`；旧数组含 closeout 时 closeout 必须显式覆盖全部子卡，否则拒绝注册。
   - **`closeout` 是 id 字符串，不是任务对象**（task-feedback-register-fields-show，2026-10-31）：收口卡对象放在 `tasks[]` 内，`closeout` 只写其 `id`，且必须等于 `tasks[]` 中唯一的 `*-closeout` id。正例：`{"tasks":[{"id":"task-a",...},{"id":"task-a-closeout",...}],"serial_order":["task-a"],"closeout":"task-a-closeout"}`。把对象传给 `closeout` 会以 `E007 register_serial_closeout_missing` 拒绝（错误信息会点名缺 closeout id）。
 - **串行实现 + claim 侧引擎门**：同 source 任务卡**逐张 claim→闭环**，禁止并行领取。引擎门落 **claim 侧**（同 source 存在在手 / 在途任务 → 拒绝 claim 该 source 其他卡，新错误码；由停服施工单落地，本契约为口径真源）。E010 只看 `files_to_edit` 重叠，组内文件不重叠的卡由本门兜底。
 - **request 前置过滤（task-request-serial-source-pregate）**：同一判定抽为 `serial_busy_siblings` 单一谓词（`orchd/onboard/serial_source.py`），request 在文件冲突过滤后剔除忙态同源候选并入 `serial_blocked`（task_id / source / busy_siblings）；全部实现候选被剔除时返回 `candidate=null` + `next_action=wait` + `reason=serial_source_busy`，**不落回 none_ready**（后者文案是「所有任务已完成或被阻塞」，会被读成池空）。**边界**：request 是只读快照，request→claim 间状态可变（TOCTOU），**claim 侧 E041 仍是唯一强制点**；两会话并发 request 同 source 不同 pending 卡时，后 claim 者仍可能被拒——彻底消除需 request 阶段预约（未做，禁止据「已前置过滤」推断必可领）。
 - **实现前修订**：每张卡 claim 前若前序卡已改动相关现场，须先 `amend` 校正 `files_to_edit` / AC 再 claim（防定义失效——批量骨架定义基于拆解时现场，逐张实现时现场已漂移）。
 - **伞与归档**：idea 条目 pending 挂伞（E025 锚存活）；**收口卡最后 claim** → 写包收口清单 → 终态；引用任务全终态 → idea 条目自动归档。
-- **行为敏感任务人工硬阻断**：**行为敏感**类任务（典型：根 / 路径解析逻辑等改行为语义者）的**立卡**须**人工显式确认**后方可注册，禁止与其余任务一并自动注册。
+- **行为敏感任务硬阻断**：**行为敏感**类任务（典型：根 / 路径解析逻辑等改行为语义者）的**立卡**须收到用户**显式确认**（`--confirm-token` 来自用户消息）后方可注册，禁止与其余任务一并自动注册。
 - **跨组不覆盖**：本规则只约束**同一 source 组内**；不同 source 的跨组并行若改同一批文件，仍由既有 `files_to_edit` 冲突门（request 依赖感知过滤 + E010 越界）兜底。
 
 ## 流程（3 阶段 + 1 说明 + 1 转场）
@@ -68,8 +68,8 @@ guide:
 ### 阶段一·整理（agent，吸收原步骤 1 + 4）
 
 - 整理（原步骤 1）：本批摄入条目先统一整理——规范化表述、术语统一、单条单主题、推断项标注、原文可追溯（`goal:` 字段帮助判断拆解方向）
-- 一次产出**任务意图（intent）草案**：默认产物是意图文件 `.orchd/proposals/<task_id>.intent.json`（已被 .gitignore 忽略，过程产物不入库）。作者只写**语义面**必填 5 项：name、brief、module、acceptance_criteria、files_to_edit（id 缺省由引擎按 name 生成 slug；**必填唯一真源仍是** `schema/_master.schema.json` 的 `tasks[].required`，仓内不维护第二份清单）；可选 why / scope 只在 provenance 里标 `declared`（不进 master、不参与任何字段推导）。作者显式写的其它 schema 字段（max_attempts / risk_flags / require_independent_review 等）同样以 `declared` 进卡，schema 缺省只在**字段缺失**时补。**引擎只读字段**（design_tier / design_tier_computed / design_tier_effective / design_exception / design_id / design_refs / design_note）例外：intent 写其一即 block 并丢弃该字段（overrides 同样封锁），分级与设计引用只由引擎与 design 通道写入。**引擎派生面**（id 候选、depends_on 候选、files_to_read、exempt_files、verify_command、estimated_hours）由引擎按写集与测试面推导、缺省按 schema 补齐——作者显式写了就**恒不覆盖**，`--no-derive <field>` 可退化为 schema 缺省。意图形状见 `templates/intent.md`，字段与派生边界细则见附录 D
-- 遗留兜底通道：完整任务定义提案（`.orchd/proposals/<task_id>.json` + `amend --register`，恒写盘）自 task-intake-from-intent-switch 起**不再是默认路径**，只在意图通道表达不了的场合使用（serial_order 信封批量注册、需显式覆盖派生字段）
+- 一次产出**任务提案**（`.orchd/proposals/<task_id>.json`，已被 .gitignore 忽略，过程产物不入库）。作者写**语义面**必填 5 项：name、brief、module、acceptance_criteria、files_to_edit（id 缺省由引擎按 name 生成 slug；**必填唯一真源仍是** `schema/_master.schema.json` 的 `tasks[].required`，仓内不维护第二份清单）。可选 why / scope 不进 master、不参与任何字段推导。作者显式写的其它 schema 字段（max_attempts / risk_flags / require_independent_review 等）原样进卡，schema 缺省只在**字段缺失**时补。**引擎所有权字段**：`design_tier` / `design_tier_computed` / `design_tier_effective` / `design_exception` 一律由引擎按写集计算（降档走 design exception 通道），提案携带即 E007；`design_id` / `design_refs` / `design_note` 可携带，由注册门禁校验。**引擎派生面**（id 候选、depends_on 候选、files_to_read、exempt_files、verify_command、estimated_hours）由引擎按写集与测试面推导、缺省按 schema 补齐——作者显式写了就**恒不覆盖**，`--no-derive <field>` 可退化为 schema 缺省。提案形状见 `templates/proposal.md`，字段与派生边界细则见附录 D
+- 单卡提案与 `serial_order` 串行包信封（`{tasks, serial_order, closeout}`）都走同一条 `amend --register` 写盘路径；没有第二注册通道。
 
 ### 阶段二·对账（＝批次内查重 + 与在池任务的冲突/依赖规划；agent + 引擎，吸收原步骤 2 + 3，位置移到草案之后）
 
@@ -78,13 +78,13 @@ guide:
 - 统一查重（两轮）：① **本次摄入全部条目间相互查重**——近义条目合并为单一任务定义，notes 注明合并理由与合并来源条目；② **与已有任务比对**——`python .orchd/__main__.py status` 按任务 name 比对（列表模式覆盖 pending / claimed / in_review，但不含 brief / files_to_edit）；名称无法排除的候选，直接读 `.orchd/_master.json` 比对 brief 与 files_to_edit。**撞车条目 status 处置二选一，明确写入 notes**：置 `covered` 并入已有任务（notes 标注已有 task id），或置 `questioning` 待用户裁决（notes 列出冲突任务 id，用户裁决后 `idea close` 归档或确认合并）；不得重复注册，不得留下"两种解读都说得通"的含糊状态
 - 冲突与依赖规划：拆解产物逐一核对新任务与在池 pending 任务、及本次摄入任务之间的 files_to_edit 交集，冲突任务以 depends_on 串行化或合并为同一任务定义；依赖链做无环验证；杜绝注册后并行领取触发 E010 仅靠人工预警；amend 冲突校验降级、共享核心文件并行知情决策与在途可见性细则见附录 E
 
-### 阶段三·过闸（＝人工确认闸门一 + 引擎注册落盘；人 + 引擎，原步骤 5 + 6，前置守卫已上提）
+### 阶段三·过闸（＝提案显式确认 + 引擎注册落盘；人 + 引擎，原步骤 5 + 6，前置守卫已上提）
 
-- **前置自检（呈现给人之前先验）**：仅在 main 且工作区干净时，先 `python .orchd/__main__.py draft check --intent .orchd/proposals/<task_id>.intent.json` 拿**零写入**诊断与字段 provenance（block 项须清零、派生项须看得懂）——诊断与 `amend --from-intent` 走同一编译路径，preview 与注册结果不会两套口径
-- 人工确认 / 修改（闸门一：确认"做什么"）：向用户呈现"原文 + 整理文本 + 意图草案 + draft check 诊断"对照清单，用户确认或修改后才 `python .orchd/__main__.py amend --from-intent .orchd/proposals/<task_id>.intent.json --apply` 注册（`--from-intent` 默认 preview-only，只有 `--apply` 才写盘）。信息不足 → 意图内列具体问题置 `status: questioning`，用户回答即确认；**只有用户可 close**；超出 orchd 能力范围（需外部服务、采购）置 questioning 说明原因
-- 注册与状态语义：条目**不置任何状态**（任务的 `source` 引用了该条目时（`idea:<id>`）E025 要求必须保持 `pending`——见上方「来源条目生命周期与 confirm 标题口径」；条目在引用它的任务全部终态后由自动归档通道离场），notes 记录 task id、整理后规范表述、推断项与来源 commit。仅改 IDEAS/ROADMAP 暂不注册任务时的单独提交通道：**只改 IDEAS/ROADMAP、暂不注册任务**时可执行 `python .orchd/__main__.py intake` 单独提交摄入产物（引擎命令，前置守卫 + 强制提交）；**工作区干净判定与提交面细则见附录 A，注册用测试骨架 hygiene 见附录 B，提案草稿生命周期见附录 C**
+- **前置自检（呈现给人之前先验）**：仅在 main 且工作区干净时，先 `python .orchd/__main__.py draft check --proposal .orchd/proposals/<task_id>.json` 拿**零写入**诊断、字段 provenance 与 `confirm_token`（block 项须清零、派生项须看得懂）——`draft check --proposal` 与 `amend --register` 跑同一套结构/质量/source/设计门禁，preview 与注册结果不会两套口径
+- **显式确认（闸门一：确认"做什么"）**：向用户呈现"原文 + 整理文本 + 提案草案 + draft check 诊断 + confirm_token"对照清单；用户明确确认后，才 `python .orchd/__main__.py amend --register .orchd/proposals/<task_id>.json --confirm-token <token>` 注册。**沉默、未表态、推定同意均不构成确认；令牌必须来自用户消息**。`--confirm-token` 是提案文件字节 sha256 前 12 位：改一字节即 `register_confirmation_stale`，缺失即 `register_confirmation_missing`。信息不足 → 提案内列具体问题置 `status: questioning`，用户回答即确认；**只有用户可 close**；超出 orchd 能力范围（需外部服务、采购）置 questioning 说明原因
+- 注册与状态语义：条目**不置任何状态**（任务的 `source` 引用了该条目时（`idea:<id>`）E025 要求必须保持 `pending`——见上方「来源条目生命周期与 confirm 标题口径」；条目在引用它的任务全部终态后由自动归档通道离场），notes 记录 task id、整理后规范表述、推断项与来源 commit。
 
-**转场（非步骤，原步骤 7）**：注册完成后走 `python .orchd/__main__.py request` → 人工确认 → `python .orchd/__main__.py claim`，确认领取者后转入优先级 2/3
+**转场（非步骤，原步骤 7）**：注册完成后走 `python .orchd/__main__.py request` → 显式确认 → `python .orchd/__main__.py claim`，确认领取者后转入优先级 2/3
 
 ---
 
@@ -106,7 +106,7 @@ guide:
 
 **验证面闭环（2026-09-21，宿主 FE lint 缺口教训）**：每个任务的验证面在拆解期一次写全——单测文件 + lint/门禁入口 + 发版门禁引用，缺一即在草案内显式标注缺口归属（哪个后续任务补），不得默认"后续有人管"。审查者身份由引擎自动识别会话指纹 + 防自审校验，任务定义不再含 `reviewers` 字段。**exempt_files 字段（2026-08-08 新增，可选）**：任务实现**必然连带修改但不在 files_to_edit 内**的文件（典型：新增错误码 → 连带 `tests/test_errors.py` 计数断言；schema 字段 → 连带 schema 相关测试）可声明 `exempt_files: [...]`——hook 豁免、不占 files_to_edit 额度；**连带文件必须显式声明**（files_to_edit 或 exempt_files 二选一），否则 E020 hook 拦截 + validate_quality E026 预警。**拆分粒度按模块独立性**（粒度锚点见下），参考 `.orchd/shared/architecture.md` 与 `templates/architect.md`，拆出几个算几个。**声明形态要求（2026-09-12）**：`files_to_edit` / `exempt_files` 必须逐条枚举**具体文件路径**——不得写目录、以 `/` 结尾的目录式声明或通配符。门禁（E010 越界、request 冲突检测）一律按枚举做**精确成员匹配**，全仓无目录展开逻辑：目录式声明会在冲突检测处**漏检**（集合交集永远不命中）、在 E010 越界检测处**误报**（精确成员判定）。测试文件按「一个测试文件一个域」声明（见 [testing.md](testing.md)）。**例外（2026-09-13，task-decl-dir-notation-docs）**：上述形态约束仅适用 `files_to_edit` / `exempt_files`；`files_to_read` 供上下文查阅，不参与冲突检测 / E010 / E026，允许目录式路径与通配符，不受此约束。**字段形态与值域补记（2026-10-05，task-intake-rules-schema-shape；以 schema 为唯一真源，本节为转述）**：`files_to_read` 数组元素为对象 `{path, priority ∈ [must_read, reference], hint 可选}`，schema 必填键为 path + priority（真源 `schema/_master.schema.json` 键路径 `tasks.items.properties.files_to_read.items.required`，priority 枚举在同文件键路径 `tasks.items.properties.files_to_read.items.properties.priority.enum`）；上述「允许目录式路径与通配符」例外只放宽 path 取值、不改变元素形状，按 files_to_edit 的扁平字符串照抄会被 E003 拒。`importance ∈ {critical, high, normal, low}`（真源键路径 `tasks.items.properties.importance.enum`，`schema/v2/_master.schema.json` 同值）；`difficulty ∈ {low, medium, high}`（键路径 `tasks.items.properties.difficulty.enum`，v2 同）；二者值域不同、不可互抄，且两字段均 x-amendable=false ⇒ 注册后改不动，只能改草案重注册。
 
-**意图 / 派生字段边界（intent-field-boundary，2026-11-15，task-intake-from-intent-switch）**：意图文件只写作者才能判断的语义面——必填 `name` / `brief` / `module` / `acceptance_criteria` / `files_to_edit`（`id` 缺省由 name 生成 slug）；可选 `why` / `scope` 仅在 provenance 标 `declared`（不进 master、不覆盖字段）。`module` 是架构边界、`files_to_edit` 是写集边界（喂 E010/E020/E026 的精确成员判定），二者**必须显式声明**——设计 §5.2 明确否决派生，把声明义务换成引擎猜测会让写集越界门失效。引擎派生面：`id` 候选、`depends_on` 候选、`files_to_read`、`exempt_files`、`verify_command`、`estimated_hours`——缺省按 schema / 写集推导补齐，作者显式值**恒不覆盖**；`--no-derive <field>` 显式退化为 schema 缺省。provenance（`declared` / `declared:override` / `derived:<source>` / `default:schema`）只出现在响应与 runtime 遥测里，**永不写进 master**。该边界即设计决策 **D2（intent 保留 module / files_to_edit 为作者声明）** 的落点：`--register` 永久保留为旧提案 / fallback，不改 schema required / 状态机，adoption 度量只走运行时遥测 JSONL。
+**提案 / 派生字段边界（proposal-field-boundary，2026-12-05，register-single-entry）**：提案只写作者才能判断的语义面——必填 `name` / `brief` / `module` / `acceptance_criteria` / `files_to_edit`（`id` 缺省由 name 生成 slug）；`why` / `scope` 不进 master、不覆盖字段。`module` 是架构边界、`files_to_edit` 是写集边界（喂 E010/E020/E026 的精确成员判定），二者**必须显式声明**——把声明义务换成引擎猜测会让写集越界门失效。引擎派生面：`id` 候选、`depends_on` 候选、`files_to_read`、`exempt_files`、`verify_command`、`estimated_hours`——缺省按 schema / 写集推导补齐，作者显式值**恒不覆盖**；`--no-derive <field>` 显式退化为 schema 缺省。注册期 provenance 只出现在响应与 runtime 遥测里，**永不写进 master**。同 id 且语义等价的重放是幂等 no-op（零写盘、无 AMEND、无提交）；语义不一致返回 E007 + `diff_fields`，改卡走 `amend --task` 更新通道。L1 卡的设计载体为六行码块 `design_note`（`C/W/R/B/F/U`），旧四段对象仅存量只读兼容。
 
 **引用形式纪律（2026-10-22，task-intake-reflow-followups）**：本文件引用 schema 一律写**键路径**、不写行号。行号会随 schema 增删行漂移：本节原引 `:170-176 / :181 / :216-219 / :227-231`，v1 写于 2026-10-05 时正确，其后 schema 插行导致实测漂到 177 / 188 / 223-226 / 234-238（统一偏低约 7 行）。把行号刷新为当下值不解决问题（同一漂移机制仍在），故改键路径引用。
 

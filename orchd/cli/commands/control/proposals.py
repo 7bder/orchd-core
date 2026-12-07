@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import copy
+import json as _json
 from pathlib import Path
 from typing import Any
 
 from orchd.errors import ErrorCode, OrchdError
-from orchd.contracts.task_schema import DEPENDS_ON_FIELD, ID_FIELD, SOURCE_FIELD
+from orchd.contracts.task_schema import (
+    DEPENDS_ON_FIELD, ID_FIELD, NAME_FIELD, SOURCE_FIELD,
+)
 from orchd.schema_policy import required_task_fields, task_field_defaults
+from orchd.spec.confirm_token import file_token
+from orchd.spec.engine_fields import rejected_engine_fields
+from orchd.spec.naming import slug_task_id
+from orchd.spec.register_fields import REGISTER_DERIVED_FIELDS
+from orchd.spec.task_compare import tasks_diff_fields, tasks_equivalent
 
 
-#: 注册成功后的草稿归档目录（同 `.orchd/proposals/` 下；被 `.orchd/*` 忽略，不入库）。
+#: 注册成功后的草稿归档目录（`.orchd/proposals/registered/`）。
 _REGISTERED_DIRNAME = "registered"
 
 
@@ -269,35 +277,18 @@ def _apply_register_proposals(
     derive: bool = True,
     project_root: Path | None = None,
     disabled_fields: tuple[str, ...] = (),
+    confirm_token: str | None = None,
 ) -> dict[str, dict[str, str]]:
-    """task-amend-register-channel：读提案 JSON（单任务对象或任务数组）追加到 master。
+    """读提案 JSON（单任务对象 / 数组 / 串行包信封）并注册进 master。
 
-    注册契约（proposals/ schema 单一来源）：提案须为单个任务对象、任务数组，或
-    ``{tasks, serial_order, closeout}`` 串行包信封。信封存在时先按 serial_order
-    展开链式 depends_on，并让 closeout 依赖全部子卡；旧数组含 closeout 时必须显式
-    覆盖全部子卡。非法提案 fail-fast（调用方在写盘前抛出 → canonical 零修改）：
-      ① 文件不存在 / ② JSON 解析失败 / ③ 提案为整份 master（疑似基于过期 canonical，
-      缺已有任务）/ ④ 缺必填字段 / ⑤ 重复 id。坏 source 由后续 amend() 的 E025 口径拒绝。
-
-    task-register-derive-defaults（Phase 1，设计 §5）：在**必填校验之后、schema
-    default 补齐之前**为缺失的 ``verify_command`` / ``files_to_read`` / ``exempt_files``
-    调 ``derive_register_defaults`` 派生补全（优先级 explicit > derived > schema
-    default；显式值恒不覆盖）。派生 provenance 形如 ``{task_id: {field: "derived:<来源>"}}``
-    返回给调用方（amend 结果键 ``register_provenance``，仅输出、不落盘）；``derive=False``
-    整体关闭派生，``disabled_fields`` 是 ``--no-derive <field>`` 的逐字段逃逸口。
-    ``project_root=None`` 时（既有单测直调）跳过派生，行为与旧版一致。
-
-    成功注册后由调用方消费本文件（见 :func:`_consume_registered_proposal`）——上述
-    任一路径抛出时调用方尚未落盘，草稿原样保留（批量数组同理：一项失败整批不写不删）。
+    顺序：令牌校验 → 解析 → 结构校验 → 必填 → 引擎字段 → 幂等/追加。
+    同 id 语义等价返回 ``{"_already_registered": "true"}``（no-op），不等抛 E007。
+    派生 provenance 仅返回调用方，不落盘；``project_root=None`` 时跳过派生。
     """
-    import json as _json
-
     proposal_file = Path(register_path)
     if not proposal_file.is_file():
         archived = _archived_copy(proposal_file)
         if archived.is_file():
-            # task-debug-claim-register-ux：注册成功后草稿会被归档；重跑同一命令时
-            # 必须报「已注册」而不是「文件不存在」（后者把 agent 引向找错文件）。
             raise OrchdError(
                 ErrorCode.E007,
                 f"register_proposal_dup_id: 提案 {proposal_file.name} 此前已注册成功"
@@ -321,8 +312,47 @@ def _apply_register_proposals(
                          "请用 status 核对任务是否已入库"),
             }],
         )
+
+    # 令牌先于解析：缺失时不产生任何诊断/读取副作用。
     try:
-        data = _json.loads(proposal_file.read_text(encoding="utf-8"))
+        digest = file_token(proposal_file)
+    except OSError as exc:
+        raise OrchdError(
+            ErrorCode.E001,
+            f"register_proposal_unreadable: {exc}",
+            [{"register": str(proposal_file)}],
+        ) from exc
+    provided = str(confirm_token or "").strip()
+    if not provided:
+        raise OrchdError(
+            ErrorCode.E007,
+            "register_confirmation_missing: 注册必须携带 --confirm-token（显式确认）",
+            [{
+                "reason": "register_confirmation_missing",
+                "register": str(proposal_file),
+                "confirm_token": digest,
+                "hint": ("先运行 python .orchd/__main__.py draft check --proposal "
+                         f"{proposal_file} 取得 confirm_token；令牌必须来自用户消息，"
+                         "沉默/未表态/推定同意均不构成确认"),
+            }],
+        )
+    if provided != digest:
+        raise OrchdError(
+            ErrorCode.E007,
+            "register_confirmation_stale: 提案字节已变化，确认令牌过期",
+            [{
+                "reason": "register_confirmation_stale",
+                "register": str(proposal_file),
+                "expected_token": digest,
+                "provided_token": provided,
+                "hint": ("提案在确认后被改动或令牌抄错：重新运行 draft check "
+                         f"--proposal {proposal_file}，确认最新内容后再注册"),
+            }],
+        )
+
+    raw_bytes = proposal_file.read_bytes()
+    try:
+        data = _json.loads(raw_bytes.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
         raise OrchdError(
             ErrorCode.E002,
@@ -345,10 +375,13 @@ def _apply_register_proposals(
     else:
         proposals = data if isinstance(data, list) else [data]
         _validate_closeout_coverage(proposals, str(proposal_file))
-    existing = {t.get(ID_FIELD) for t in master.tasks}
-    # 必填字段 / 缺省值真源 = schema（AC1）：schema 增删 required / default 即时生效。
+    existing = {
+        str(t.get(ID_FIELD)): t
+        for t in master.tasks
+        if isinstance(t, dict) and t.get(ID_FIELD)
+    }
+    # 必填/缺省真源 = schema（AC1）。
     required, defaults = _schema_task_contract()
-    # task-register-derive-defaults：派生 provenance 集合（仅返回给调用方，不落盘）。
     register_provenance: dict[str, dict[str, str]] = {}
     for prop in proposals:
         merged = _append_registered_task(
@@ -362,8 +395,11 @@ def _apply_register_proposals(
             project_root=project_root,
             disabled_fields=disabled_fields,
         )
-        if merged:
-            register_provenance[str(prop.get(ID_FIELD))] = merged
+        tid = str(prop.get(ID_FIELD) or "")
+        if merged.pop("_already_registered", None):
+            register_provenance[tid] = {"_already_registered": "true"}
+        else:
+            register_provenance[tid] = merged
     return register_provenance
 
 
@@ -371,7 +407,7 @@ def _append_registered_task(
     master,
     prop,
     *,
-    existing: set,
+    existing: dict[str, dict],
     required: tuple[str, ...],
     defaults: dict,
     register: str,
@@ -380,17 +416,34 @@ def _append_registered_task(
     disabled_fields: tuple[str, ...],
     provenance: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """单卡注册应用（--register 与 --from-intent 共用同一校验/派生/内存落点）。
-
-    ``provenance`` 是 --from-intent 路径在编译期已算好的逐字段来源标注（声明的派生值
-    不再重复派生，只做校验与默认补齐）。返回该卡派生 provenance（字段 → derived:<来源>）。
-    """
+    """单卡注册：id 派生 / 引擎字段封锁 / 语义幂等；返回派生 provenance。"""
     if not isinstance(prop, dict):
         raise OrchdError(
             ErrorCode.E007,
             "register_proposal_bad_type: 提案项须为任务对象",
             [{"register": register}],
         )
+    # 引擎所有权字段只能由引擎/design exception 写入。
+    rejected = rejected_engine_fields(prop)
+    if rejected:
+        raise OrchdError(
+            ErrorCode.E007,
+            "engine_owned_field: 提案不得携带引擎计算字段：" + "、".join(rejected),
+            [{
+                "reason": "engine_owned_field",
+                "register": register,
+                "fields": rejected,
+                "hint": ("删掉这些键：design_tier* 由引擎按写集计算，"
+                         "design_exception 走 design exception 通道；"
+                         "design_note / design_refs 可保留，由注册门禁校验"),
+            }],
+        )
+    # id 缺省派生：name → 确定性 task-<slug>。
+    derived_id = not str(prop.get(ID_FIELD) or "").strip()
+    if derived_id:
+        name = str(prop.get(NAME_FIELD) or "").strip()
+        if name:
+            prop[ID_FIELD] = slug_task_id(name)
     missing = [f for f in required if f not in prop]
     if missing:
         raise OrchdError(
@@ -404,23 +457,44 @@ def _append_registered_task(
                 "hint": (
                     "按 schema/_master.schema.json 的 tasks[].required 补齐下列字段后重试："
                     + "、".join(missing)
-                    + "（带 default 的字段由注册自动补齐，无需手填）"
+                    + "（id 可由 name 自动派生；带 default 的字段由注册自动补齐，无需手填）"
                 ),
             }],
         )
-    tid = prop.get(ID_FIELD)
-    if tid in existing:
-        raise OrchdError(
-            ErrorCode.E007,
-            f"register_proposal_dup_id: 任务 id 已存在: {tid}",
-            [{"register": register, ID_FIELD: tid}],
-        )
+    tid = str(prop.get(ID_FIELD) or "")
     register_provenance: dict[str, str] = {}
+    if derived_id:
+        register_provenance[ID_FIELD] = f"derived:slug({prop.get(NAME_FIELD)})"
     if provenance:
         register_provenance.update(
             {str(field): str(source) for field, source in provenance.items() if source})
-    # task-register-derive-defaults：必填校验后、schema default 前派生 Layer B
-    # 缺省字段（explicit > derived > default；显式值恒不覆盖；--no-derive 关断）。
+    existing_task = existing.get(tid)
+    if existing_task is not None:
+        # 语义级幂等：剔除机械派生字段后比较；等价 no-op，不等 E007+diff_fields。
+        derived_fields = {
+            field for field in REGISTER_DERIVED_FIELDS if field not in prop
+        }
+        derived_fields.update(field for field in defaults if field not in prop)
+        if derived_id:
+            derived_fields.add(ID_FIELD)
+        if tasks_equivalent(existing_task, prop, derived_fields=derived_fields):
+            return {"_already_registered": "true"}
+        diff_fields = tasks_diff_fields(
+            existing_task, prop, derived_fields=derived_fields)
+        raise OrchdError(
+            ErrorCode.E007,
+            f"register_proposal_dup_id: 任务 id 已存在且提案与既有定义不一致: {tid}",
+            [{
+                "reason": "register_proposal_dup_id",
+                "register": register,
+                ID_FIELD: tid,
+                "diff_fields": diff_fields,
+                "hint": (f"同 id 语义变更请走既有 `amend --task {tid}` 更新通道；"
+                         "幂等重放应保持语义一致。不一致字段："
+                         + "、".join(diff_fields)),
+            }],
+        )
+    # 派生 Layer B 缺省字段（explicit > derived > default）。
     if derive and project_root is not None:
         from orchd.draft.derive import derive_register_defaults
 
@@ -428,42 +502,10 @@ def _append_registered_task(
             prop, master, project_root, disabled=disabled_fields)
         if derived:
             register_provenance.update(derived)
-    # schema default 补齐（AC1）：缺省语义由 schema 决定，不再硬编码。
+    # schema default 补齐（AC1）。
     for field, default in defaults.items():
         if field not in prop:
             prop[field] = copy.deepcopy(default)
     master.raw.setdefault("tasks", []).append(prop)
-    existing.add(tid)
+    existing[tid] = prop
     return register_provenance
-
-
-def _apply_compiled_proposal(
-    master,
-    proposal: dict,
-    provenance: dict[str, str] | None = None,
-    *,
-    project_root: Path | None = None,
-    disabled_fields: tuple[str, ...] = (),
-    register: str = "intent",
-) -> dict[str, dict[str, str]]:
-    """--from-intent 路径 B2：把内存编译出的任务卡应用到内存 master（不写任何盘）。
-
-    与 :func:`_apply_register_proposals` 共用同一校验与派生助手——单一写盘路径由调用方
-    （amend 注册门禁 + split.amend + persist）保证，此处只改内存。
-    """
-    existing = {t.get(ID_FIELD) for t in master.tasks}
-    required, defaults = _schema_task_contract()
-    tid = str(proposal.get(ID_FIELD))
-    merged = _append_registered_task(
-        master,
-        proposal,
-        existing=existing,
-        required=required,
-        defaults=defaults,
-        register=register,
-        derive=project_root is not None,
-        project_root=project_root,
-        disabled_fields=disabled_fields,
-        provenance=provenance,
-    )
-    return {tid: merged} if merged else {}
