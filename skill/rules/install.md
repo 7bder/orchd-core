@@ -125,3 +125,28 @@ python .orchd/__main__.py session current   # 检查 identity_source / identity_
 **用户文档随包**：`docs/decomposition-guide.md`、`docs/user-manual.md`、`docs/runtime-spec.md` 三份随安装落宿主 `.orchd/docs/`，`scripts/sync_orchd_core.sh` 的 `CORE_DOCS` 同步维护（两处清单必须一致）。
 
 > 校验：装好后先读 `.orchd/docs/user-manual.md`；`git check-ignore .orchd/.install-manifest.json` 应命中 `.orchd/.gitignore` 的 `/*`（即不入库）。
+
+## 陈旧分发文件清理（task-installer-stale-prune，2026-12-11）
+
+> 根因：旧 `_sync_tree` 的删除判据是 `rel in planned and rel not in shipped`，而 `planned` 来自本次 `package-plan`、`shipped` 来自同一份源——同版本同源，该条件只能命中「计划声明但源缺失」的破损分发；远端**删除**一个文件（计划与源一并移除）时它既不在 `planned` 也不在 `shipped`，永远不会被删，宿主的 `.orchd/` 因此留下与新版本并存、且已无任何清单登记的陈旧文件。
+
+`--update` 在组装完成后，以**上一版** `.orchd/.install-manifest.json` 的 `files` 键为基线做差集：`陈旧 = 旧清单 − 本次 planned`。判定与处置：
+
+- **归属只认清单**：只有旧清单登记过的路径才进入候选。无清单（首次安装、清单缺失或损坏）→ 零删除，安装 JSON 的 `stale_pruned.no_baseline` 为 `true`，人读模式打印「跳过陈旧文件清理」。宿主自建文件从未被旧清单登记，因此永不进入候选。
+- **禁止用新版计划做范围闸**：「下架」的定义就是路径已移出新计划；若再要求候选命中新计划，待删文件会把自己排除掉。单文件型计划面（`resource_files` 的单篇文档、`skill_files`、`packaging_files`、RUNTIME_FILES 如 `scripts/*.py`）正是这样被漏掉的（spec 审查 AC1）。因此只排除宿主数据区 `shared/`（`_HOST_DATA_PREFIXES`），并要求文件仍存在。
+- **`shared/` 恒跳过**：即使旧清单误登了该前缀，宿主数据区一律不动。
+- **默认直接删除**（不备份）；若文件内容与旧清单登记的 sha256 不一致（即宿主改过），先备份到 `.orchd/.doctor-backup/install-<UTC>/<相对路径>` 再删除。
+- 删除后自底向上回收空目录（不越过 `.orchd` 根）。安装 JSON 返回 `stale_pruned`：`deleted` / `backed_up_deleted` / `no_baseline` / `dirs_removed` / `backup_dir` / `skipped`（`install` / `force` 表示该模式不执行差集，`null` 表示已执行）；`host_extra_files` 不再包含本次清理掉的路径。读不到内容（`OSError`）的陈旧文件按「可能已改」处理，先备份再删，不裸删。
+- **生效面只有 `--update`**：`--force` 是 `rmtree` 重建语义，本就不存在残留；首次安装没有可清理对象。
+- `_sync_tree` 自此**只写不删**，删除职责统一由上述差集承担（避免两条删除路径互相掩盖）。
+
+## 清理失败路径（task-installer-prune-failure-path，2026-12-11）
+
+> 根因：清理失败只写进当轮 JSON，`_write_manifest` 又只登记本次 `planned`——失败文件既没删也没登记，下一轮 `.install-manifest.json` 里已无该键，归属证据丢失即永久脱管，还会被 `_host_extra_files` 当成宿主自加文件；删前备份抛 `OSError` 则直接冒泡，把整轮 `--update` 中断在半完成态。
+
+- **失败文件留册**：`stale_pruned.failed` 里的路径由 `_write_manifest(carry_over=…)` 续登进新清单的 `files` 键，**登记值沿用上版 sha 而非磁盘当前哈希**。用旧值才能让下一轮继续判「宿主改过、需先备份」，宁可多一份备份副本也不裸删。
+- **两类失败同栏**：`failed` 同时收「unlink 失败」（如 Windows 独占句柄）与「删前备份失败」；两者都保证原文件留在磁盘上。
+- **备份失败不中断**：`_backup_to(errors=…)` 只收集失败路径并继续。该参数**只在删前备份路径使用**；覆盖前保护（`_backup_modified_shipped`）保持不传，仍然 fail-closed——备份没落盘就绝不覆盖宿主内容。
+- **备份失败不删**：备份未成功的文件直接跳过 unlink，不因「有备份目录」就当作已保护。
+- 下一轮 `--update` 会把留册路径重新算进差集：仍失败则继续留册，条件消失后正常删除。
+- 已知限制（刻意不修）：`failed` 路径每轮都会重试，若宿主永远不释放句柄，它会长期留在清单里——这是「不静默丢件」的代价，比脱管后被误报成宿主自加可接受。
