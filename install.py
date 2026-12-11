@@ -409,9 +409,7 @@ def _resolve(src_name: str) -> Path:
     return p
 
 
-def _sync_tree(
-    src: Path, dst: Path, prefix: str, planned: set[str] | None = None,
-) -> None:
+def _sync_tree(src: Path, dst: Path) -> None:
     """按计划面同步目录（task-installer-overwrite-safety）。
 
     旧的 ``_copy_tree`` 是「dst 存在即 rmtree 再整树拷贝」，宿主在 ``.orchd/rules``
@@ -420,41 +418,29 @@ def _sync_tree(
 
     - 源目录里的文件逐个写入（内容相同则跳过，避免无谓改写）；
     - 目录内**计划外**文件（宿主自加）原样保留；
-    - 计划内但源里已下架的文件删除（替代旧 rmtree 的陈旧文件清理语义）；
     - ``__pycache__`` / ``*.pyc`` 不参与（可再生产物，并行门禁清理时会半路消失）。
+
+    **只写不删**（task-installer-stale-prune）：本函数不再承担删除职责。旧实现在
+    这里按 ``rel in planned and rel not in shipped`` 删除，但 ``planned`` 来自本次
+    ``package-plan``、``shipped`` 来自同一份源，同版本同源使该条件只能命中「计划
+    声明但源缺失」的破损分发；「上版有、本版从计划与源一并移除」恒假，陈旧文件
+    永不清理。删除统一由 :func:`_prune_stale_shipped` 以上一版安装清单为基线执行。
 
     Args:
         src: 分发源目录。
         dst: 目标目录。
-        prefix: 目标目录在 ``.orchd`` 下的相对前缀（如 ``rules``、``orchd``）。
-        planned: ``.orchd`` 相对路径全集（``_planned_relpaths``）；None 表示调用方
-            无从判定计划面，此时不删任何既有文件（保守：宁可留旧件也不删宿主文件）。
     """
     if not src.is_dir():
         return
     dst.mkdir(parents=True, exist_ok=True)
-    shipped: set[str] = set()
     for path in src.rglob("*"):
         if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
             continue
-        rel = f"{prefix}/{path.relative_to(src).as_posix()}" if prefix else \
-            path.relative_to(src).as_posix()
-        shipped.add(rel)
         target = dst / path.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file() and target.read_bytes() == path.read_bytes():
             continue
         shutil.copy2(path, target)
-    if planned is None:
-        return
-    for path in sorted(dst.rglob("*"), reverse=True):
-        if not path.is_file() or "__pycache__" in path.parts:
-            continue
-        rel = f"{prefix}/{path.relative_to(dst).as_posix()}" if prefix else \
-            path.relative_to(dst).as_posix()
-        # 只删「计划内、但本次不再分发」的陈旧文件；计划外 = 宿主资产，永不删。
-        if rel in planned and rel not in shipped:
-            path.unlink()
 
 
 def _clean_pycache(root: Path) -> None:
@@ -541,11 +527,10 @@ def _copy_generated_docs(orchd: Path, plan: dict) -> list[str]:
 def _assemble_assets(orchd: Path, plan: dict | None = None) -> None:
     """组装分发资产（首次安装 / --update / --force 共用；内容面 = package-plan）。"""
     plan = load_package_plan() if plan is None else plan
-    planned = set(_planned_relpaths(plan))
     (orchd / "docs").mkdir(parents=True, exist_ok=True)
 
     # vendored 只读引擎（按计划面同步：宿主在 .orchd/ 内自加的文件不被删）
-    _sync_tree(ENGINE_DIR, orchd / "orchd", "orchd", planned)
+    _sync_tree(ENGINE_DIR, orchd / "orchd")
     # census 生成器：merge 物化必须在任务 worktree 执行（E018），生成器须随安装
     # 就位；只装这一个文件，不整目录复制 scripts/（其余为发布侧脚本，宿主不需要）。
     # 运行时资源（census 生成器等）：不整目录复制 scripts/，只按清单逐文件安装。
@@ -560,7 +545,7 @@ def _assemble_assets(orchd: Path, plan: dict | None = None) -> None:
         shutil.copy2(src_path, target)
     # schema / templates / rules 资源
     for src_name, dst_name in _plan_entries(plan, "resource_dirs"):
-        _sync_tree(_resolve(src_name), orchd / dst_name, dst_name, planned)
+        _sync_tree(_resolve(src_name), orchd / dst_name)
     # docs/ 单文档（计划里的 dst 即安装后相对路径）
     for src_name, dst_name in _plan_entries(plan, "resource_files"):
         target = orchd / dst_name
@@ -1167,19 +1152,27 @@ def _read_host_files(orchd: Path) -> dict[str, str]:
 
 def _write_manifest(
     orchd: Path, relpaths: list[str], host_files: dict[str, str] | None = None,
-    features: dict | None = None,
+    features: dict | None = None, carry_over: dict[str, str] | None = None,
 ) -> None:
     """写安装清单：``files``（.orchd/ 内 shipped）+ ``host_files``（宿主根自有）。
 
     ``host_files`` 为**本轮结束时的最终指纹**（只含安装器自有文件），供下一轮
     ``--update`` 判定宿主是否改动过客户端指针；``features`` 为特性维度安装摘要
     （task-installer-manifest-driven，与安装输出共源，宿主状态可读）。
+
+    ``carry_over`` 是本轮清理失败、**保留在册**的路径及其上版登记值
+    （task-installer-prune-failure-path）：不登记就会在下一轮失去归属证据、永久
+    脱管，并被 ``_host_extra_files`` 误判成宿主自加。登记值刻意沿用**上版** sha
+    而非当前文件哈希——文件里的内容是宿主改过的版本，用旧值才能让下一轮继续
+    判定「改过、需先备份」，宁可多一份备份副本也不裸删。
     """
     files = {
         rel: _sha256_file(orchd / rel)
         for rel in relpaths
         if (orchd / rel).is_file()
     }
+    for rel, digest in (carry_over or {}).items():
+        files.setdefault(rel, digest)
     payload = {
         "schema_version": 2,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1191,6 +1184,34 @@ def _write_manifest(
     _write_text_lf(
         orchd / INSTALL_MANIFEST,
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _contained_path(orchd: Path, rel: str) -> Path | None:
+    """把清单键解析为 ``.orchd`` 内的路径；越界或非法键返回 ``None``。
+
+    task-installer-stale-prune（code 审查 B1）：``previous`` 的键来自宿主可写的
+    ``.install-manifest.json``，是**不可信输入**，不能当相对路径直接拼接。这里拒绝
+    绝对路径、Windows 盘符、UNC、含 ``..`` 段的键，并要求解析结果仍位于 ``orchd``
+    之下——否则一份被污染的清单就能把删除或备份的手伸到 ``.orchd`` 之外（实测可删
+    宿主文件，并让 ``_prune_empty_parents`` 抛 ``ValueError`` 把更新中断在半完成态）。
+    """
+    if not rel:
+        return None
+    raw = rel.replace("\\", "/")
+    if raw.startswith("/") or Path(rel).is_absolute():
+        return None
+    if ".." in raw.split("/"):
+        return None
+    if len(raw) >= 2 and raw[1] == ":":
+        return None
+    try:
+        root = orchd.resolve()
+        resolved = (orchd / raw).resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root):
+        return None
+    return orchd / raw
 
 
 def _backup_dir_for(orchd: Path) -> Path:
@@ -1208,11 +1229,29 @@ def _backup_dir_for(orchd: Path) -> Path:
         index += 1
 
 
-def _backup_to(orchd: Path, backup_dir: Path, rels: list[str]) -> None:
+def _backup_to(
+    orchd: Path, backup_dir: Path, rels: list[str],
+    errors: list[str] | None = None,
+) -> None:
+    """把 ``rels`` 复制进备份目录。
+
+    ``errors`` 为 ``None`` 时备份失败直接抛 ``OSError``——覆盖前保护是 fail-closed
+    语义，备份没落盘就绝不能继续覆盖。给出列表时改为逐条收集失败路径并继续，
+    供「删前备份」使用：单个文件备份失败只应跳过它自己的删除，不该让整轮
+    ``--update`` 停在半完成态（task-installer-prune-failure-path）。
+    """
     for rel in rels:
+        src = _contained_path(orchd, rel)
+        if src is None or not src.is_file():
+            continue
         target = backup_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(orchd / rel, target)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+        except OSError:
+            if errors is None:
+                raise
+            errors.append(rel)
 
 
 def _backup_modified_shipped(
@@ -1291,6 +1330,135 @@ def _host_extra_files(
             if rel not in planned_set:
                 extras.append(rel)
     return sorted(extras)
+
+
+# 宿主数据区：即使旧清单误登也绝不参与陈旧清理（task-installer-stale-prune）。
+_HOST_DATA_PREFIXES: tuple[str, ...] = ("shared/",)
+
+
+def _stale_shipped_relpaths(
+    orchd: Path, planned: list[str], previous: dict[str, str],
+) -> list[str]:
+    """上一版安装器写过、本版计划不再包含的分发文件（``.orchd`` 相对路径）。
+
+    ``previous`` 是上一版 ``.install-manifest.json`` 的 ``files`` 键——它是「归属」
+    的唯一证据：只有它登记过的路径才能被认定是安装器所有物。故无基线（首次安装、
+    清单缺失或损坏）时直接返回空，**绝不按目录内容猜测**，宿主自建文件因此永不
+    进入删除候选。
+
+    **不能用本次 ``package-plan`` 做范围闸**（spec 审查首轮 AC1 blocking）：「下架」
+    恰好意味着该路径已移出新计划，按新计划推导的闸门会把待删文件自己排除掉；单
+    文件型计划面（``resource_files`` 的单篇文档、``skill_files``、
+    ``packaging_files``、RUNTIME_FILES）正是这样被漏掉的。因此这里只做两件事：排除
+    宿主数据区（``_HOST_DATA_PREFIXES``），以及要求文件仍存在。
+    """
+    if not previous:
+        return []
+    stale: list[str] = []
+    for rel in sorted(set(previous) - set(planned)):
+        if rel.startswith(_HOST_DATA_PREFIXES):
+            continue
+        path = _contained_path(orchd, rel)
+        if path is None or not path.is_file():
+            continue
+        stale.append(rel)
+    return stale
+
+
+def _prune_empty_parents(orchd: Path, files: list[Path]) -> list[str]:
+    """删除文件后自底向上回收空目录（不越过 ``.orchd`` 根）。"""
+    removed: list[str] = []
+    parents = sorted({p.parent for p in files}, key=lambda p: len(p.parts), reverse=True)
+    for start in parents:
+        current = start
+        while current != orchd and current.is_dir() and not any(current.iterdir()):
+            try:
+                rel = current.relative_to(orchd).as_posix()
+            except ValueError:
+                # 不在 .orchd 之下（越界路径）：绝不回收，更不能抛出去打断安装。
+                break
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            removed.append(rel)
+            current = current.parent
+    return sorted(set(removed))
+
+
+def _prune_stale_shipped(
+    orchd: Path, stale: list[str], previous: dict[str, str],
+    backup_dir: Path | None = None,
+) -> dict:
+    """删除陈旧分发文件；宿主改过的先备份再删（task-installer-stale-prune）。
+
+    Returns:
+        ``deleted`` 直接删除的路径；``backed_up_deleted`` 内容与上版登记 sha256
+        不一致、先备份再删除的路径；``failed`` 未能清理而保留原文件的路径（删除
+        失败如句柄占用，或删前备份失败）；``no_baseline`` 无上版清单（此时零
+        删除）；``dirs_removed`` 删除后回收的空目录；``backup_dir`` 本轮备份目录
+        （至少有一条真正落盘时才设）；``skipped`` 非 ``--update`` 模式下说明
+        「未执行清理」的原因（``install`` / ``force``），``None`` 表示本轮确实
+        执行了差集。
+    """
+    report: dict = {"deleted": [], "backed_up_deleted": [], "failed": [],
+                    "no_baseline": not previous, "dirs_removed": [],
+                    "backup_dir": None, "skipped": None}
+    if not stale:
+        return report
+    modified: list[str] = []
+    plain: list[str] = []
+    for rel in stale:
+        # 纵深防御：``stale`` 可能由调用方直接给出，这里再校验一次包含性。
+        path = _contained_path(orchd, rel)
+        if path is None or not path.is_file():
+            continue
+        recorded = previous.get(rel)
+        try:
+            changed = recorded is not None and _sha256_file(path) != recorded
+        except OSError:
+            # 读不到内容就无法证明「没改」：归到备份侧，宁可多一份副本也不裸删
+            # （spec 审查 advisory）。
+            changed = True
+        (modified if changed else plain).append(rel)
+    backup_errors: list[str] = []
+    if modified:
+        backup_dir = backup_dir or _backup_dir_for(orchd)
+        # 删前备份只收集失败、不冒泡：单文件备份失败不阻断整轮更新（见 _backup_to）。
+        _backup_to(orchd, backup_dir, modified, errors=backup_errors)
+        if len(backup_errors) < len(modified):
+            report["backup_dir"] = str(backup_dir)
+    unbacked = set(backup_errors)
+    touched: list[Path] = []
+    for rel in plain:
+        path = _contained_path(orchd, rel)
+        if path is None:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            # 句柄占用等失败必须留痕：吞掉会让文件既不在报告里、下轮又脱管。
+            report["failed"].append(rel)
+            continue
+        touched.append(path)
+        report["deleted"].append(rel)
+    for rel in modified:
+        if rel in unbacked:
+            # 备份没落盘就不删：宿主改动只存在这一份，删了不可恢复。
+            report["failed"].append(rel)
+            continue
+        path = _contained_path(orchd, rel)
+        if path is None:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            report["failed"].append(rel)
+            continue
+        touched.append(path)
+        report["backed_up_deleted"].append(rel)
+    report["dirs_removed"] = _prune_empty_parents(orchd, touched)
+    return report
 
 
 def _next_step_text(orchd: Path, mode: str) -> str:
@@ -1378,6 +1546,11 @@ def _install(
     modified: list[str] = []
     overwritten_host_files: list[str] = []
     host_extra_files: list[str] = []
+    # 上版清单（仅 --update 分支填充）；清单写入阶段要用它给清理失败的路径续登旧 sha。
+    previous: dict[str, str] = {}
+    stale_pruned: dict = {"deleted": [], "backed_up_deleted": [], "failed": [],
+                          "no_baseline": False, "dirs_removed": [],
+                          "backup_dir": None, "skipped": "install"}
     backup_dir: str | None = None
     # 上轮客户端指针基线：--force 为显式重建语义，不沿用旧基线（不覆盖宿主改动）。
     previous_host_files = {} if force else _read_host_files(orchd)
@@ -1391,14 +1564,25 @@ def _install(
             # 覆盖安装：重建 .orchd/（覆盖全部，含用户数据；--force 为显式销毁语义）
             shutil.rmtree(orchd)
             _assemble_assets(orchd)
+            stale_pruned["skipped"] = "force"
             mode = "force"
         else:
-            # 就地升级：先按上次清单备份宿主改过的 shipped 文件，再同步分发资产。
+            # 就地升级：先按上次清单备份宿主改过的 shipped 文件，再同步分发资产，
+            # 最后以上次清单为基线清理本版已下架的陈旧文件（task-installer-stale-prune）。
             planned = _planned_relpaths()
+            previous = _read_manifest(orchd)
             modified, overwritten_host_files, backup_dir = _backup_modified_shipped(
-                orchd, planned, _read_manifest(orchd))
-            host_extra_files = _host_extra_files(orchd, planned)
+                orchd, planned, previous)
+            stale = _stale_shipped_relpaths(orchd, planned, previous)
+            stale_set = set(stale)
+            host_extra_files = [rel for rel in _host_extra_files(orchd, planned)
+                                if rel not in stale_set]
             _assemble_assets(orchd)
+            stale_pruned = _prune_stale_shipped(
+                orchd, stale, previous,
+                Path(backup_dir) if backup_dir else None)
+            if stale_pruned["backup_dir"]:
+                backup_dir = stale_pruned["backup_dir"]
             mode = "update"
     else:
         _assemble_assets(orchd)
@@ -1426,7 +1610,15 @@ def _install(
     # 特性维度摘要在骨架/资源全部就位后计算（IDEAS.md 等骨架产物已存在），
     # 与安装输出同源落进 .install-manifest.json（宿主 status 可读）。
     features_summary = _feature_install_summary(orchd)
-    _write_manifest(orchd, _planned_relpaths(), host_files, features_summary)
+    # 清理失败的陈旧文件继续留在册（沿用上版登记 sha）：不续登就失去归属证据，
+    # 下一轮既不会被重试，还会被 _host_extra_files 误判成宿主自加。
+    retained = {
+        rel: previous[rel]
+        for rel in (stale_pruned.get("failed") or [])
+        if rel in previous
+    }
+    _write_manifest(orchd, _planned_relpaths(), host_files, features_summary,
+                    carry_over=retained)
     hooks_path = _ensure_repo_hooks(host)
     # 入库完整性断言（task-vendored-engine-integrity）：三种模式统一执行——
     # 新装即有差集同样是未来的 worktree 断点，不限于 --update。
@@ -1451,6 +1643,7 @@ def _install(
         "modified_shipped_files": modified,
         "host_extra_files": host_extra_files,
         "overwritten_host_files": overwritten_host_files,
+        "stale_pruned": stale_pruned,
         "backup_dir": backup_dir,
         "next": _next_step_text(orchd, mode),
     }
@@ -2050,6 +2243,25 @@ def main(argv: list[str] | None = None) -> int:
         if extras:
             print(f"    提示：保留宿主自加文件 {len(extras)} 个（不属于分发计划，未改动）："
                   f"{_shorten_list(extras)}")
+        # task-installer-stale-prune：本版已下架的分发文件清理结果必须回显，
+        # 否则宿主无从知道哪些旧文件被删、是否备份。
+        stale_report = result.get("stale_pruned") or {}
+        stale_deleted = stale_report.get("deleted") or []
+        stale_backed = stale_report.get("backed_up_deleted") or []
+        if stale_deleted or stale_backed:
+            print(f"    清理陈旧分发文件 {len(stale_deleted) + len(stale_backed)} 个"
+                  f"（宿主改动过的 {len(stale_backed)} 个已备份）")
+            if stale_deleted:
+                print(f"    已删除：{_shorten_list(stale_deleted)}")
+            if stale_backed:
+                print(f"    改动后删除（备份见 {stale_report.get('backup_dir')}）："
+                      f"{_shorten_list(stale_backed)}")
+        elif stale_report.get("no_baseline"):
+            print("    提示：无上一版安装清单，跳过陈旧文件清理（零删除）")
+        stale_failed = stale_report.get("failed") or []
+        if stale_failed:
+            print(f"    警告：{len(stale_failed)} 个陈旧文件删除失败（已保留原文件）："
+                  f"{_shorten_list(stale_failed)}")
         print(f"    下一步：{result['next']}")
     # 特性维度缺件 = 安装不完整（full 特性产物缺失）：安装本体已完成（清单/骨架
     # 均已落盘，可 --update 重试），但以非零退出向调用方暴露清单漂移。
