@@ -11,7 +11,7 @@
 
 **规范源声明（task-docs-single-source）**：本文件为运行时语义的唯一规范源；
 `implementation-design.md` / `system-design.md` / `user-manual.md` / `.orchd/rules/`
-与本文件互斥处，以本文件 + 引擎代码常量为准（amend 白名单真源 = `schema/_master.schema.json` 的 `x-amendable` 注解，
+与本文件互斥处，以本文件 + 引擎代码常量为准（amend 白名单真源 = `schema/v3/_master.schema.json` 的 `x-amendable` 注解，
 机读推导见 `orchd/schema_policy.py::amendable_fields`；错误码全表见 `docs/_generated/error-codes.md`（由 `orchd/errors.py` 生成））。
 
 **输出约定**：所有命令默认输出 JSON，供 agent 解析。`orchd status` 支持 `--text` 输出人类可读表格（仅改变展示层，不改变 JSON 语义）。错误统一使用 `{"error": {...}}` 结构（错误码见 `docs/_generated/error-codes.md`）。
@@ -46,8 +46,6 @@
 | `facts` | --task --refresh | 只读 | 否 | L0 事实层派生投影（只读；--refresh 重算缓存） |
 | `ledger` | repair | 写 | 是 | 账本维护：ledger repair 单行 schema 修复/隔离 |
 | `ledger-compact` | --dry-run | 写 | 是 | 终态事件归档 |
-| `migrate` | --dry-run | 写 | 是 | schema 版本前移 |
-| `upgrade` | --path --check | 写 | 是 | 一站式 schema 升级（migrate+validate+doctor） |
 | `master-archive` | - | 写 | 是 | 终态任务定义归档 |
 | `storage-rollback` | - | 写 | 是 | sqlite→file 回滚 |
 | `storage-recutover` | --dry-run | 写 | 是 | 回滚残留并账 |
@@ -55,13 +53,13 @@
 | `ideas-archive` | - | 写 | 是 | 归档已完结 IDEAS |
 | `idea` | append close confirm propose | 写 | 是 | 灵感写入门禁 |
 | `ideas` | list | 只读 | 否 | IDEAS 台账只读盘点 |
-| `session` | start current end | 写 | 是 | 会话生命周期 |
+| `session` | start current heartbeat end | 写 | 是 | 会话生命周期 |
 | `lesson` | add archive list report resolve review show stage | 写 | 是 | 经验回灌 |
 | `sync` | --push --pull --compact --status --remote | 写 | 是 | 账本跨设备同步 |
 | `line-sync` | - | 写 | 是 | 跨线回移通道 |
 | `check` | - | 只读 | 否 | 静态门禁 ruff + mypy |
 | `release` | plan run status | 写 | 是 | 发版受管通道 |
-| `guards` | list check init | 写 | 否 | 宿主 guard 配置与检查 |
+| `guards` | list check init baseline | 写 | 否 | 宿主 guard 配置与检查 |
 | `deps` | init check sync | 写 | 否 | 依赖图真源 |
 | `docs` | list check write sync | 写 | 是 | 契约文档产物清单与生成 |
 | `package` | closure | 只读 | 否 | 分发闭包静态推导与三类缺口检查（C-CLOSURE@1） |
@@ -72,7 +70,7 @@
 | `features` | list check | 只读 | 否 | 特性清单：features list（稳定 id 全量声明）/ features check（映射全覆盖门禁） |
 <!-- END GENERATED: commands-runtime-spec -->
 
-> `status` 选项语义（总览块不逐项承载）：默认仅活跃任务（pending/claimed/done/in_review）；`--all` 回退全量（含终态 completed/cancelled）；跟 task-id 输出单任务详情（与 `show` 等价）；summary 含 active + total + 六状态计数。
+> `status` 选项语义（总览块不逐项承载）：默认仅活跃任务（pending/claimed/done/in_review）；`--all` 回退全量（含终态 completed/cancelled）；跟 task-id 输出单任务详情（与 `show` 等价）；summary 含 active + total + 六状态计数。全局 `tasks[]` 每行固定包含 `updated_at: string | null`，值为账本中该任务最后一条有效事件的原始 timestamp（与单卡 `task.updated_at` 同口径），无有效事件时为 `null`；该字段不改变任务顺序、summary 或 `--text` 表格。
 
 `amend` 语法：`orchd amend`，读取 `.orchd/_master.json`。
 仅更新 snapshot 文件，不重置 ledger。
@@ -919,7 +917,7 @@ Orchd 运行时存在四类独立锁文件，均落于**共享账本根**（cont
 | `census.file_max_lines` | 阈值 | — | 500 | 1000 | lines | 是 | `.orchd/shared/conventions.md` |
 | `census.function_max_lines` | 阈值 | — | 300 | 500 | lines | 是 | `.orchd/shared/conventions.md` |
 | `census.class_max_lines` | 阈值 | — | 500 | 1000 | lines | 是 | `.orchd/shared/conventions.md` |
-| `ratchet.census_noise_lines` | 阈值 | — | 0 | 50 | lines | 否 | `.orchd/shared/conventions.md` |
+| `ratchet.census_noise_lines` | 阈值 | — | 50 | 50 | lines | 否 | `.orchd/shared/conventions.md` |
 | `ratchet.coverage_noise_pct` | 阈值 | — | 0.1 | 5 | % | 否 | `docs/runtime-spec.md` |
 | `ratchet.verify_noise_s` | 阈值 | — | 0 | 60 | s | 否 | `.orchd/rules/verify.md` |
 | `session.ttl_minutes` | 阈值 | `ORCHD_SESSION_TTL_MIN` | 1440 | 10080 | min | 是 | `.orchd/rules/session.md` |

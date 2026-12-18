@@ -93,6 +93,8 @@ class FilesystemBackend(StorageBackend):
         from orchd.storage import read_archive_events
 
         self.corrupt_lines = []
+        if to_line is not None and to_line < from_line:
+            return []
         arch, arch_corrupt = read_archive_events(self.orchd_dir)
         Ka = len(arch)
         for entry in arch_corrupt:
@@ -176,23 +178,8 @@ class FilesystemBackend(StorageBackend):
         return events, corrupt
 
     def event_count(self) -> int:
-        """逻辑事件总数 = 归档解析成功数 + 活跃文件行数（task-ledger-archive-compact）。
-
-        compact 只搬运不删除逻辑事件，故总数在压实前后不变； doctor 的
-        checkpoint_consistency 与 H4 计数器沿用本口径，无需改动。
-
-        契约（task-counter-cache-reconcile D1）：本后端**无持久计数缓存**——
-        每次调用即实体重算，返回值恒为真值；端口默认
-        ``recalibrate_event_count() is None`` 即此语义（无缓存可纠）。
-        """
-        from orchd.storage import archive_event_count
-
-        count = archive_event_count(self.orchd_dir)
-        if self.ledger_path.exists():
-            with open(self.ledger_path, "r", encoding="utf-8") as f:
-                for _ in f:
-                    count += 1
-        return count
+        """Count admitted events after parsing and cross-segment identity dedup."""
+        return len(self.read_events())
 
     def replace_active_events(self, events: list[dict[str, Any]]) -> None:
         """全量重写活跃文件（task-ledger-archive-compact，compact 专用）。

@@ -9,7 +9,11 @@ from typing import Any
 from orchd.errors import ErrorCode, OrchdError, WARNING_CODES
 from orchd.schema_policy import required_task_fields
 from orchd.spec.quality import validate_quality
-from orchd.spec.sources import validate_source
+from orchd.spec.sources import (
+    NEW_TASK_SOURCE_MISSING_MESSAGE,
+    new_task_source_missing,
+    validate_source,
+)
 from orchd.spec.structure import Master, validate_structure
 from orchd.spec.verify_cmd import _basetemp_platform_issues
 from orchd.spec.verify_preview import preview_verify_command
@@ -94,14 +98,16 @@ def _diagnose_card(
 
     # 0a) 资源 fail-closed：schema 缺失时不得把 FileNotFoundError 升级成 E999；
     #     deps.json 缺失时不得静默跳过依赖边诊断（两边都给 block 级诊断）。
-    from orchd.spec.schema import _SCHEMA_DIR
+    from orchd.spec.schema import _resolve_schema_path
 
-    schema_file = Path(_SCHEMA_DIR) / "_master.schema.json"
+    schema_file = Path(_resolve_schema_path())
     if not schema_file.is_file():
         diags.append(_diag(
             "E001", "block", f"缺 schema 文件：{schema_file}",
             task=task_id or None,
-            hint="恢复 schema/_master.schema.json（或重跑 release/install.py）后重试",
+            hint=("引擎 v3 schema 缺失：请重新安装 orchd 1.7 资源"
+                  "（schema/v3/_master.schema.json）后重试；"
+                  "1.7 只接受 schema_version=3"),
         ))
         return extras
     deps_file = Path(project_root) / ".orchd" / "shared" / "deps.json"
@@ -193,6 +199,14 @@ def _diagnose_card(
                            task=task_id or None,
                            hint="补齐 Layer A 语义核后重跑 draft check"))
         return extras
+
+    if new_task_source_missing(card):
+        diags.append(_diag(
+            "E025", "block", NEW_TASK_SOURCE_MISSING_MESSAGE,
+            task=task_id or None,
+            hint=("补齐 source（idea:<ref> / roadmap:<ref> 或外部来源 "
+                  "debug:manual）后重跑 draft check"),
+        ))
 
     # 3) 结构 / 质量 / source（在 patched master 上按 $.tasks[last] 过滤）
     patched = _patched_master(master, card)

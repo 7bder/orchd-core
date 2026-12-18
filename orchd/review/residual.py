@@ -10,6 +10,24 @@ from orchd.line_ctx import resolve_task_branch_for
 from orchd.line_ctx import resolve_trunk_for
 
 
+def _current_task_worktree(task_id: str) -> Path | None:
+    """当前 cwd 若正是 task/<id> 的工作树则返回其根，否则 None。"""
+    try:
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            text=True, encoding="utf-8", errors="replace", timeout=10,
+        ).strip()
+        if branch != f"task/{task_id}":
+            return None
+        top = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            text=True, encoding="utf-8", errors="replace", timeout=10,
+        ).strip()
+        return Path(top) if top else None
+    except Exception:
+        return None
+
+
 def _merge_diagnostic_action(task_id: str, diag: dict[str, Any]) -> str:
     """merge 非冲突失败的可执行指引（task-merge-failure-diagnostic）。
 
@@ -20,6 +38,25 @@ def _merge_diagnostic_action(task_id: str, diag: dict[str, Any]) -> str:
     kind = (diag or {}).get("kind", "unknown")
     hint = (diag or {}).get("hint", "")
     excerpt = (diag or {}).get("stderr_excerpt", "")
+    if kind in {"approved_not_fast_forward", "reviewed_commit_missing"}:
+        wt = _current_task_worktree(task_id)
+        wt_line = (
+            f"在任务 worktree {wt} 内执行 orchd git merge main（受管通道）并将改动提交"
+            if wt else "在任务 worktree 内执行 orchd git merge main（受管通道）并将改动提交"
+        )
+        return (
+            "已批准的代码没有直接合入：任务保持 in_review，主分支未更新。\n"
+            f"【诊断】{hint}\n"
+            "【修复步骤】\n"
+            f"  1. {wt_line}\n"
+            "  2. 任务分支合入 main 后已前进：必须由 reviewer 重新审查最终提交，"
+            "不能复用旧 APPROVED；且只有原评审会话本人可撤回其 REVIEW_CLAIMED（E034），"
+            "其他 agent 不能代撤\n"
+            "  3. 原 reviewer 撤回 REVIEW_CLAIMED 后重新认领并审查最终提交，"
+            "再提交 code APPROVED 重试合并\n"
+            f"【放弃本次审查】\n"
+            f"  orchd retract --task {task_id} --type REVIEW_CLAIMED --reason '需重新审查'\n"
+        )
     head = (
         "git merge 未执行（非冲突失败，诊断已透出）：任务保持 in_review，"
         "未标记完成、未回收任务 worktree。"

@@ -238,7 +238,9 @@ def _classify_merge_failure(stderr: str) -> dict[str, Any]:
     }
 
 
-def try_git_merge(project_root: Path, task_id: str) -> dict[str, Any] | None:
+def try_git_merge(
+    project_root: Path, task_id: str, *, approved_commit: str | None = None
+) -> dict[str, Any] | None:
     """best-effort 将任务分支合并到主工作树的 main（task-14-merge-main-tree）。
 
     始终在**主工作树**内执行（``git rev-parse --git-common-dir`` 定位；flat 单会话
@@ -257,6 +259,46 @@ def try_git_merge(project_root: Path, task_id: str) -> dict[str, Any] | None:
     branch = resolve_task_branch_for(project_root, task_id)
     try:
         workdir = main_worktree_root(project_root)
+        reviewed = approved_commit
+        if reviewed is not None:
+            # A verdict is about an immutable commit, never the branch's
+            # current tip.  Resolve the recorded object and only ever move the
+            # trunk onto exactly that object.
+            resolved = subprocess.run(
+                ["git", "-C", str(workdir), "rev-parse", "--verify",
+                 f"{reviewed}^{{commit}}"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=10,
+            )
+            if resolved.returncode != 0:
+                return {
+                    "conflict": False,
+                    "merge_diagnostic": {
+                        "kind": "reviewed_commit_missing",
+                        "stage": "precheck",
+                        "reviewed_sha": reviewed,
+                        "hint": "已批准提交不存在，需回到原审查对象重新确认",
+                    },
+                }
+            reviewed = (resolved.stdout or "").strip()
+            ancestor = subprocess.run(
+                ["git", "-C", str(workdir), "merge-base", "--is-ancestor",
+                 trunk, reviewed],
+                capture_output=True, timeout=10,
+            )
+            if ancestor.returncode != 0:
+                return {
+                    "conflict": False,
+                    "merge_diagnostic": {
+                        "kind": "approved_not_fast_forward",
+                        "stage": "reviewed_tree_check",
+                        "reviewed_sha": reviewed,
+                        "trunk": trunk,
+                        "hint": (
+                            "主分支已前进，直接合并会产生未经审查的集成版本；"
+                            "先把主分支合入任务分支，再重新认领并审查最终提交"
+                        ),
+                    },
+                }
         _clean_stale_index_lock(workdir)
         # task-debug-worktree-merge-hint：先纯读预检 untracked 交集——命中就**不**
         # checkout/merge，直接返回与失败同形的诊断（AC3：git 无副作用）。
@@ -270,7 +312,7 @@ def try_git_merge(project_root: Path, task_id: str) -> dict[str, Any] | None:
         _head_is_trunk = (
             _hb.returncode == 0 and (_hb.stdout or "").strip() == trunk
         )
-        if _head_is_trunk:
+        if _head_is_trunk and reviewed is None:
             _pre = _precheck_untracked_collision(workdir, trunk, branch)
             if _pre is not None:
                 return {
@@ -286,8 +328,14 @@ def try_git_merge(project_root: Path, task_id: str) -> dict[str, Any] | None:
         )
         if checkout.returncode != 0:
             return None
+        merge_target = reviewed if reviewed is not None else branch
+        merge_args = (
+            ["git", "-C", str(workdir), "merge", "--ff-only", merge_target]
+            if reviewed is not None
+            else ["git", "-C", str(workdir), "merge", merge_target]
+        )
         result = subprocess.run(
-            ["git", "-C", str(workdir), "merge", branch],
+            merge_args,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -313,7 +361,7 @@ def try_git_merge(project_root: Path, task_id: str) -> dict[str, Any] | None:
                     **_classify_merge_failure(err),
                 },
             }
-        return {"conflict": False}
+        return {"conflict": False, **({"reviewed_commit": reviewed} if reviewed else {})}
     except subprocess.TimeoutExpired:
         # B2（task-gate-cleanup-batch）：merge 超时同样残留 MERGE_HEAD（与冲突
         # 同源）——先 abort 再返回可诊断的 None（调用方 review 报 merge_env_error

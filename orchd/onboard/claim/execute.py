@@ -172,11 +172,12 @@ def _claim_setup_worktree(
                 task_def.get(EXEMPT_FILES_FIELD), degraded_guards,
                 hook_install=hook_install, hook_mod=_gitops.hook.install)
         # pass13 §11-9 甲案：旧布局经验库迁移接进 claim 的「工作树就绪」段。此前
-        # ``migrate_lessons_to_runtime`` **零生产调用者**（全仓只命中 doctor.py 的提示
+        # ``migrate_lessons_to_runtime`` **零生产调用者**（全仓只命中 doctor 的 checks_runtime 提示
         # 文本与 tests），container 重定向后旧布局 lessons*.jsonl 成孤儿 ⇒ lookup 恒 0、
         # guidance 注入空转。函数本体已具备安全前提：幂等（目标已存在不覆盖、保留行序）、
         # 只在账本根重定向生效时扫描（flat 返回 reason=flat_no_redirect 零操作）、持
         # lessons.lock 且拿不到锁 reason=lock_busy 绝不清阻塞——故可放热路径。
+        # 1.7 起 migrate.py 仅承载 lessons 运行时搬迁。
         # fail-open：迁移异常一律经 degraded_guards 留痕（与同段 bind_task_wt /
         # master_suppression 同形），绝不因观测性动作阻塞认领，也不得静默吞掉。
         try:

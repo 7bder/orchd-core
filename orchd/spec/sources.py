@@ -11,8 +11,20 @@ from pathlib import Path
 from typing import Any
 
 from orchd.contracts.events import TERMINAL_STATUSES
+from orchd.contracts.task_schema import SOURCE_FIELD
 from orchd.errors import ErrorCode
 from orchd.spec.structure import Master, ValidationError
+
+NEW_TASK_SOURCE_MISSING_MESSAGE = (
+    "新增任务缺 source 字段，拒绝注册（须声明来源 "
+    "idea:<ref> 或 roadmap:<ref>，存量任务豁免）"
+)
+
+
+def new_task_source_missing(task: dict[str, Any]) -> bool:
+    """新增任务 source 硬门判据：缺字段、非字符串、空串/纯空白均判缺失。"""
+    source = task.get(SOURCE_FIELD)
+    return not (isinstance(source, str) and source.strip())
 
 
 def _validate_additional_sources(

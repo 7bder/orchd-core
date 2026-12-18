@@ -135,6 +135,26 @@ def _review_submit_precheck(
         _task_branch_tip(project_root, task_id) or get_head_commit(project_root)
     ) if project_root else None
     baseline_drift = bool(baseline_sha and current_sha and baseline_sha != current_sha)
+    if baseline_drift:
+        assert baseline_sha is not None and current_sha is not None
+        # A verdict about one tree must not silently become a verdict about a
+        # newer tree.  The reviewer has to release/reclaim so the recorded
+        # baseline and the submitted commit are the same object again.
+        raise OrchdError(
+            ErrorCode.E007,
+            f"review_baseline_drift: task branch moved after review claim "
+            f"({baseline_sha[:12]} → {current_sha[:12]}); reclaim and review the new version",
+            [{
+                "reason": "review_baseline_drift",
+                "task_id": task_id,
+                "baseline_sha": baseline_sha,
+                "current_sha": current_sha,
+                "hint": (
+                    "撤回本次 REVIEW_CLAIMED 后重新认领审查；必须审查当前版本，"
+                    "不能用旧结论为分支后续提交背书"
+                ),
+            }],
+        )
 
     # task-review-comments-gate-and-stale-timeout（A）：CHANGES_REQUESTED
     # 必须附意见，否则返工任务取到 review_comments=[]，实现者看不到打回原因。

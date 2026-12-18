@@ -15,6 +15,8 @@
 - 已存在时：无 --update/--force → 非零退出并明确提示；--update 就地升级（保留宿主
   shared/、_master.json、IDEAS/ROADMAP、ledger/checkpoint、session 锁）；
   --force 覆盖安装（重建 .orchd/，覆盖全部）；
+- 任务 schema：1.7 只接受 v3；宿主 ``_master.json`` 缺席或 v3 正常，v1/v2 或非法
+  版本在任何写盘之前非零拒绝且不改写宿主 master（不自动迁移、不补 definition_archive）；
 - --agent：仅输出最终 JSON（installed/mode/host/orchd_dir/next），无交互提示。
 - --client-pointers：默认关闭；开启时才写宿主根四个 agent 客户端一行指针文件
   （C-CLIENT-POINTERS@1），关闭时宿主根不新增任何文件。
@@ -215,12 +217,35 @@ def load_package_plan(root: Path | None = None) -> dict:
     if missing:
         _warn(f"package-plan 缺键 {missing}，这些键回退 deprecated 常量：{path}")
     plan.update({key: data[key] for key in plan if data.get(key)})
+    _validate_package_plan(plan)
     return plan
 
 
 def _plan_entries(plan: dict, key: str) -> list[tuple[str, str]]:
     """``[{src, dst}]`` → ``[(src, dst)]``（资源目录与单文件共用一种登记形态）。"""
     return [(str(entry["src"]), str(entry["dst"])) for entry in plan.get(key) or []]
+
+
+def _safe_relative(value: str) -> Path:
+    """Return a relative plan path or refuse absolute/UNC/drive/upward forms."""
+    raw = value.replace("\\", "/")
+    if (not raw or raw.startswith("/") or Path(value).is_absolute()
+            or (len(raw) >= 2 and raw[1] == ":")
+            or ".." in raw.split("/")):
+        raise RuntimeError(f"安装计划包含不安全相对路径：{value!r}")
+    return Path(raw)
+
+
+def _validate_package_plan(plan: dict) -> None:
+    """Validate every src/dst before an install or update writes anything."""
+    root = RESOURCE_ROOT.resolve()
+    for key in ("resource_dirs", "resource_files"):
+        for src_name, dst_name in _plan_entries(plan, key):
+            _safe_relative(src_name)
+            _safe_relative(dst_name)
+            source = (RESOURCE_ROOT / src_name).resolve()
+            if not source.is_relative_to(root):
+                raise RuntimeError(f"安装计划源路径越出发布资源：{src_name!r}")
 
 
 def _plan_names(plan: dict, key: str) -> list[str]:
@@ -433,10 +458,17 @@ def _sync_tree(src: Path, dst: Path) -> None:
     if not src.is_dir():
         return
     dst.mkdir(parents=True, exist_ok=True)
+    source_root = src.resolve()
+    target_root = dst.resolve()
     for path in src.rglob("*"):
         if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
             continue
+        resolved_source = path.resolve()
+        if not resolved_source.is_relative_to(source_root):
+            raise RuntimeError(f"安装资源经符号链接越出发布目录：{path}")
         target = dst / path.relative_to(src)
+        if not target.resolve().is_relative_to(target_root):
+            raise RuntimeError(f"安装目标经符号链接越出目标目录：{target}")
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file() and target.read_bytes() == path.read_bytes():
             continue
@@ -491,7 +523,7 @@ def _check_engine_inventory(host: Path, orchd: Path) -> dict:
         return {"checked": False, "reason": "not_a_git_repo"}
     missing: list[str] = []
     for rel in ("orchd/__init__.py", "scripts/file_census.py",
-                "schema/_master.schema.json"):
+                "schema/v3/_master.schema.json"):
         if not (orchd / rel).is_file():
             missing.append(f".orchd/{rel}")
     templates = orchd / "templates"
@@ -512,6 +544,22 @@ def _check_engine_inventory(host: Path, orchd: Path) -> dict:
             "warning": "engine_assets_missing", "hint": hint}
 
 
+def _copy_asset(src: Path, dst: Path) -> None:
+    """逐文件拷贝资产；源与目标解析为同一文件时跳过（main 自托管布局源==宿主）。
+
+    RESOURCE_ROOT == host 根时，SKILL.md / 外置 skill 文档 / __main__.py /
+    shared/package-plan.json 的候选源就是 .orchd/ 下已被写好的同一文件：
+    shutil.copy2 对同文件在 Windows 抛 WinError 32、POSIX 抛 SameFileError。
+    同路径无需拷贝，直接跳过；不同路径保持原 copy2 语义。
+    """
+    try:
+        if src.resolve() == dst.resolve():
+            return
+    except OSError:
+        pass
+    shutil.copy2(src, dst)
+
+
 def _copy_generated_docs(orchd: Path, plan: dict) -> list[str]:
     """把预生成契约文档快照放进 ``<host>/.orchd/docs/_generated/``（名单见计划）。"""
     src = RESOURCE_ROOT / "docs" / "_generated"
@@ -519,7 +567,7 @@ def _copy_generated_docs(orchd: Path, plan: dict) -> list[str]:
     dst.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     for name in _plan_names(plan, "generated_doc_files"):
-        shutil.copy2(src / name, dst / name)
+        _copy_asset(src / name, dst / name)
         copied.append(name)
     return copied
 
@@ -542,33 +590,38 @@ def _assemble_assets(orchd: Path, plan: dict | None = None) -> None:
             continue
         target = orchd / dst_name
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_path, target)
+        _copy_asset(src_path, target)
     # schema / templates / rules 资源
     for src_name, dst_name in _plan_entries(plan, "resource_dirs"):
-        _sync_tree(_resolve(src_name), orchd / dst_name)
+        target = _contained_path(orchd, dst_name)
+        if target is None:
+            raise RuntimeError(f"安装目标越出 .orchd：{dst_name!r}")
+        _sync_tree(_resolve(src_name), target)
     # docs/ 单文档（计划里的 dst 即安装后相对路径）
     for src_name, dst_name in _plan_entries(plan, "resource_files"):
-        target = orchd / dst_name
+        target = _contained_path(orchd, dst_name)
+        if target is None:
+            raise RuntimeError(f"安装目标越出 .orchd：{dst_name!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(RESOURCE_ROOT / src_name, target)
+        _copy_asset(RESOURCE_ROOT / src_name, target)
     # 契约文档预生成快照（宿主 docs check 只读校验）
     _copy_generated_docs(orchd, plan)
     # 打包配置（.gitignore 为源码根形态，随后由 _write_orchd_gitignore 规范为
     # .orchd/ 相对规则——拷贝保持包一致性，覆写修正布局错位）
     for name in _plan_names(plan, "packaging_files"):
-        shutil.copy2(RESOURCE_ROOT / name, orchd / name)
+        _copy_asset(RESOURCE_ROOT / name, orchd / name)
     # SKILL + 外置 SKILL 文档 + 零根入口。外置文档缺失只告警不中断：安装器要兼容
     # 部分源码布局/测试桩；「必须随包」由发布门（同步脚本 required 校验 + 宿主实跑
     # 闭包门）阻断，不在安装期把旧宿主升级一并打死。
-    shutil.copy2(_find_first(SKILL_CANDIDATES), orchd / "SKILL.md")
+    _copy_asset(_find_first(SKILL_CANDIDATES), orchd / "SKILL.md")
     for name in _plan_names(plan, "skill_files"):
         try:
             source = _find_first_skill(name)
         except FileNotFoundError:
             _warn(f"外置 SKILL 文档缺失，本次跳过（发布门会拦截）：{name}")
             continue
-        shutil.copy2(source, orchd / name)
-    shutil.copy2(_find_first(LAUNCHER_CANDIDATES), orchd / "__main__.py")
+        _copy_asset(source, orchd / name)
+    _copy_asset(_find_first(LAUNCHER_CANDIDATES), orchd / "__main__.py")
     # planned 真源随包落宿主 shared/（缺失时降级为不拷贝：老源树无 .orchd/shared 布局）
     plan_source = RESOURCE_ROOT / PACKAGE_PLAN_RELPATH
     if not plan_source.is_file():
@@ -576,7 +629,7 @@ def _assemble_assets(orchd: Path, plan: dict | None = None) -> None:
     if plan_source.is_file():
         target = orchd / PACKAGE_PLAN_SHARED_RELPATH
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(plan_source, target)
+        _copy_asset(plan_source, target)
 
     _clean_pycache(orchd)
     # 文本资产统一 LF 落盘（task-installer-eol-ownership）：源树/分发副本可能带
@@ -839,18 +892,10 @@ def _parse_core_arrays(script_text: str) -> dict[str, list[str]]:
 
 
 def _engine_version_for_report() -> str:
-    """引擎版本（清单报告追溯用；脚本形态优先读发行版 VERSION 收据）。
+    """引擎版本（清单报告追溯用；1.7 优先读发行源 VERSION 收据）。
 
-    安装器以脚本执行时 ``sys.path[0]`` 为 release/，``import orchd`` 不可用——
-    依次尝试 pip 元数据 → 源码根/``.orchd`` 的 VERSION 收据 → dev 标记，不抛异常。
+    依次尝试源码根/``.orchd`` 的 VERSION 收据 → pip 元数据 → dev 标记，不抛异常。
     """
-    try:
-        from orchd import __version__
-
-        if __version__ and __version__ != "0.0.0.dev0":
-            return str(__version__)
-    except Exception:  # noqa: BLE001 - 脚本形态不可 import，继续读收据
-        pass
     for candidate in (RESOURCE_ROOT / "VERSION", RESOURCE_ROOT / ".orchd" / "VERSION"):
         try:
             text = candidate.read_text(encoding="utf-8").strip()
@@ -1488,15 +1533,17 @@ def _next_step_text(orchd: Path, mode: str) -> str:
     )
 
 
-def _upgrade_host_schema(orchd: Path) -> dict:
-    """把宿主 ``.orchd/_master.json`` 前移到最新 schema（安装收口，幂等）。
+def _check_host_schema(orchd: Path) -> dict:
+    """只读检查宿主 ``.orchd/_master.json`` 的 schema_version（1.7 只接受 v3）。
 
-    release/install.py 在宿主侧独立运行（**不得 import orchd 包**），故此处按
-    ``orchd.migrate`` 的迁移契约就地执行最小子集：版本号前移到 v3 并恒建
-    ``definition_archive`` 空骨架（与 ``migrate_master_data`` 同语义）。返回
+    release/install.py 在宿主侧独立运行（**不得 import orchd 包**），且 1.7 明确
+    不自动迁移旧任务格式：本函数**不写盘**，``_master.json`` 逐字节不变。返回
     ``{status, path, from, to, latest, changed}``，status ∈
-    ``{"absent", "up_to_date", "upgraded", "ahead", "failed"}``——失败显式透出
-    （``error`` 字段），绝不静默让宿主停留在旧版本。
+    ``{"absent", "up_to_date", "unsupported", "invalid"}``：
+    - 无 master（``absent``）或 ``schema_version == 3``（``up_to_date``）→ 正常；
+    - 整数但非 3（v1/v2/未来版本）→ ``unsupported``；
+    - 缺失、非整数（含 bool/字符串）、不可读或非对象 → ``invalid``。
+    非正常状态由 ``_install`` 在写宿主数据之前转成 RuntimeError（非零退出）。
     """
     master = orchd / "_master.json"
     latest = 3
@@ -1504,34 +1551,24 @@ def _upgrade_host_schema(orchd: Path) -> dict:
     if not master.is_file():
         return {**base, "status": "absent", "from": None, "to": None}
     try:
-        text = master.read_text(encoding="utf-8")
-        data = json.loads(text)
+        data = json.loads(master.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return {**base, "status": "failed", "from": None, "to": None,
+        return {**base, "status": "invalid", "from": None, "to": None,
                 "error": f"master 不可读：{exc}"}
     if not isinstance(data, dict):
-        return {**base, "status": "failed", "from": None, "to": None,
+        return {**base, "status": "invalid", "from": None, "to": None,
                 "error": "master 顶层不是 JSON 对象"}
-    current = data.get("schema_version", 1)
+    if "schema_version" not in data:
+        return {**base, "status": "invalid", "from": None, "to": None,
+                "error": "master 缺少 schema_version"}
+    current = data.get("schema_version")
     if not isinstance(current, int) or isinstance(current, bool):
-        return {**base, "status": "failed", "from": current, "to": None,
+        return {**base, "status": "invalid", "from": current, "to": None,
                 "error": f"schema_version 非整数：{current!r}"}
-    if current > latest:
-        return {**base, "status": "ahead", "from": current, "to": latest}
     if current == latest:
         return {**base, "status": "up_to_date", "from": current, "to": current}
-
-    data["schema_version"] = latest
-    data.setdefault("definition_archive", {})
-    indent = _json_indent_unit(text)
-    try:
-        _write_text_lf(
-            master, json.dumps(data, ensure_ascii=False, indent=indent) + "\n")
-    except OSError as exc:
-        return {**base, "status": "failed", "from": current, "to": latest,
-                "error": f"master 写回失败：{exc}"}
-    return {**base, "status": "upgraded", "from": current, "to": latest,
-            "changed": True}
+    return {**base, "status": "unsupported", "from": current, "to": latest,
+            "error": f"schema_version={current} 不受支持（只接受 {latest}）"}
 
 
 def _install(
@@ -1543,6 +1580,17 @@ def _install(
     不新增任何客户端指针文件，也不创建其父目录。
     """
     orchd = host / ".orchd"
+    # 1.7 只接受 v3：在任何写盘（备份 / 资产组装 / 骨架 / 清单）之前只读检查宿主
+    # master；旧版本或非法版本直接拒绝，绝不改写宿主 _master.json。
+    schema_check = _check_host_schema(orchd)
+    if schema_check["status"] in ("unsupported", "invalid"):
+        detail = schema_check.get("error") or (
+            f"schema_version={schema_check.get('from')!r}")
+        raise RuntimeError(
+            f"宿主 .orchd/_master.json 不可用：{detail}。"
+            "1.7 只接受 v3；旧数据应停服归档并用 v3 初始化。"
+            "安装器不会迁移或改写旧 master，.orchd/_master.json 保持原样未改动。"
+        )
     modified: list[str] = []
     overwritten_host_files: list[str] = []
     host_extra_files: list[str] = []
@@ -1592,7 +1640,6 @@ def _install(
     # 注意：ROADMAP.md 落到宿主项目根（host/），IDEAS.md 仍在 .orchd/
     # roadmap 为 ROADMAP 处置记录（旧布局迁移 / 保留 / 模板）——结构化透出，无静默分支
     skeleton, roadmap = _mk_skeleton(orchd, host)
-    schema_upgrade = _upgrade_host_schema(orchd)
     surfaces_policy = _ensure_snapshot_surface_policy(orchd)
     gitignore = _write_orchd_gitignore(orchd)
     version = _write_engine_version(orchd)
@@ -1634,7 +1681,7 @@ def _install(
         "hooks_path": hooks_path,
         "skeleton": skeleton,
         "roadmap": roadmap,
-        "schema": schema_upgrade,
+        "schema": schema_check,
         "surfaces_policy": surfaces_policy,
         "gitignore": gitignore,
         "version": version,
@@ -1650,15 +1697,6 @@ def _install(
 
 
 SNAPSHOT_POLICY_HOST = Path("shared") / "surfaces.json"
-
-
-def _json_indent_unit(text: str) -> str:
-    """尽量沿用宿主 surfaces.json 的缩进单位；无法判定时退回两空格。"""
-    for line in text.splitlines():
-        match = re.match(r'^([ \t]+)"', line)
-        if match:
-            return match.group(1)
-    return "  "
 
 
 def _ensure_snapshot_surface_policy(orchd: Path) -> dict:
@@ -1834,13 +1872,18 @@ def _roadmap_disposition(host: Path) -> tuple[str, dict]:
 
 
 def _resolve_engine_version() -> str:
-    """解析引擎源码版本（task-installer-hygiene，F1：版本可自证）。
+    """解析引擎源码版本（1.7 单一版本源：发行源 VERSION 优先）。
 
-    三级回退（best-effort，永不抛异常）：已安装分发元数据 →
-    源码 git tag（``git describe --tags --always`` 于 RESOURCE_ROOT）→
-    ``0.0.0.dev0``。调用方落盘为 ``.orchd/VERSION``（安装收据），
-    ``--version`` 经该文件回退（见 orchd/cli/parser.py）。
+    回退顺序（best-effort，永不抛异常）：RESOURCE_ROOT/VERSION（单一可写版本源）→
+    已安装分发元数据 → 源码 git tag（``git describe --tags --always`` 诊断回退）→
+    ``0.0.0.dev0``。调用方落盘为 ``.orchd/VERSION``（安装收据）。
     """
+    try:
+        text = (RESOURCE_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except OSError:
+        pass
     try:
         import importlib.metadata as _md
 
@@ -2211,16 +2254,6 @@ def main(argv: list[str] | None = None) -> int:
                     if f["host_behavior"] != "full"]
         if degraded:
             print(f"    特性行为汇总：degraded/unsupported = {_shorten_list(degraded)}")
-        schema = result.get("schema") or {}
-        schema_status = schema.get("status")
-        if schema_status == "upgraded":
-            print(f"    宿主 master schema：v{schema.get('from')} → v{schema.get('to')}")
-        elif schema_status == "failed":
-            print(f"    警告：宿主 master schema 未升级（{schema.get('error')}）；"
-                  "请运行 `python .orchd/__main__.py upgrade`")
-        elif schema_status == "ahead":
-            print(f"    警告：宿主 master schema v{schema.get('from')} 高于安装包支持的 "
-                  f"v{schema.get('to')}；请升级 orchd 发布包")
         pointers = result.get("client_pointers") or {}
         if pointers.get("enabled"):
             kept = [rel for rel, status in pointers.get("files", {}).items()

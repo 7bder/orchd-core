@@ -112,7 +112,7 @@ def check_payload(
 def _schema_missing() -> Path | None:
     from orchd.spec import schema as _schema_module
 
-    path = Path(_schema_module._SCHEMA_DIR) / "_master.schema.json"
+    path = Path(_schema_module._resolve_schema_path())
     return None if path.is_file() else path
 
 
@@ -121,7 +121,9 @@ def _schema_missing_diag(diags: list[dict]) -> Path | None:
     if missing is not None:
         diags.append(_diag(
             "E001", "block", f"file not found: {missing}",
-            hint=("引擎 schema 缺失：恢复 schema/_master.schema.json 后重试；"
+            hint=("引擎 v3 schema 缺失：请重新安装 orchd 1.7 资源"
+                  "（schema/v3/_master.schema.json）后重试；"
+                  "1.7 只接受 schema_version=3；"
                   "draft 诊断对资源缺失 fail-closed（E001），不升级为 E999")))
     return missing
 

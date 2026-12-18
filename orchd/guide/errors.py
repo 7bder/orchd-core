@@ -99,7 +99,7 @@ _ERROR_GUIDANCE_TABLE: tuple[tuple[str, str, tuple[str, ...], str, str, str], ..
     (ErrorCode.E041.name, "同 source 串行门：同 source 已有在手（claimed/done/in_review）任务——串行包逐张推进，等待其在手兄弟任务终态（completed）或由其 retract 释放后再重试 claim；用 status 查看兄弟任务进度；伞收口卡须待兄弟卡全部终态（rules/intake.md serial-package 节）", ("rules/intake.md",), f"{_ENTRY_CMD} status", "suggest", "await-external"),
     # task-deps-hard-gate：依赖边硬门（注册期与 done 期同在 A 通道阻断）。同任务声明
     # .orchd/shared/deps.json 即登记意图，边随该任务提交；未声明则不放行。
-    (ErrorCode.E042.name, "依赖边未登记（deps.json）：把该边登记进 .orchd/shared/deps.json（顶层 import 归 hard、函数内延迟 import 归 delayed）并随本任务提交——注册期与 done 期均阻断，未登记不放行", ("rules/intake.md",), f"{_ENTRY_CMD} amend --task <id> --files-to-edit .orchd/shared/deps.json", "suggest", "exec-command"),
+    (ErrorCode.E042.name, "依赖边未登记（deps.json）：注册期走 amend --task <id> --files-to-edit .orchd/shared/deps.json；done 期在任务 worktree 运行 deps sync --point task --apply 生成 deps.d 增量后重跑 done——未登记不放行", ("rules/intake.md",), f"{_ENTRY_CMD} deps sync --point task --apply", "suggest", "exec-command"),
     # E043 分发闭包/宿主等价用例缺失（task-closure-host-parity 已并入 main，但缺指引行导致
     # tests/test_guide.py 契约红；本卡 verify 含 test_guide.py，必须补齐）：done 前置阻断。
     (ErrorCode.E043.name, "分发闭包不完整 / 宿主等价用例缺失：先看 package closure 缺口清单，补齐闭包条目或该能力的宿主等价用例后重跑 done", ("rules/verify.md",), f"{_ENTRY_CMD} package closure --check", "suggest", "exec-command"),
@@ -491,6 +491,20 @@ def _extract_validation_hint(code: str, message: str) -> str:
     return ""
 
 
+def _e039_guidance_override(detail: Any) -> dict[str, Any] | None:
+    """E039 landing_precheck 场景化覆盖：使用落地面生成的修复命令。"""
+    if not isinstance(detail, dict) or detail.get("rule") != "landing_precheck":
+        return None
+    command = detail.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    return {
+        "command": command,
+        "read": ("rules/surfaces.md",),
+        "exit_type": "exec-command",
+    }
+
+
 def attach_error_guidance(
     resp: dict[str, Any],
     code: str,
@@ -520,6 +534,17 @@ def attach_error_guidance(
             guidance["hint"] = detail["hint"]
             guidance["recovery"] = detail["hint"]
             break
+    if code == "E039":
+        for detail in error_details:
+            override = _e039_guidance_override(detail)
+            if override is not None:
+                read_paths = override.pop("read", None)
+                guidance.update(override)
+                if read_paths:
+                    guidance["read"] = list(read_paths)
+                    guidance["rules"] = attach_rule_summaries(
+                        guidance, base_dir)["rules"]
+                break
     # invalid_usage 分流（task-e007-invalid-usage-split）：argparse 封套不得套
     # 状态机模板（占位符外漏 + 指错 rules/session.md）。reason 词汇沿 E007 reason
     # 字段（task-e007-reason-field），此处只认 invalid_usage，其余 reason 不动；

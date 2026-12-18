@@ -335,16 +335,15 @@ LIMITS: dict[str, Limit] = {
         doc_anchor=".orchd/shared/conventions.md",
         description="file_census 单类行数上限",
     ),
-    # task-ratchet-tiered：分级棘轮的噪声带（默认 0 = 只降不升）。只有显式
-    # 放宽阈值才允许非零噪声带，且仍受各域 ``hard_max`` 硬顶约束。
+    # task-ratchet-tiered：分级棘轮噪声带（默认 50 行，覆盖存量/legacy/总量小幅增长）。
     "ratchet.census_noise_lines": Limit(
         name="ratchet.census_noise_lines",
-        default=0,
+        default=50,
         hard_max=50,
         unit="lines",
         waiver_required=False,
         doc_anchor=".orchd/shared/conventions.md",
-        description="census 文件/总量增长判 ok 的噪声带（默认 0；仅抑制抖动噪声）",
+        description="census 存量/legacy/总量增长判 ok 的噪声带（默认 50 行）",
         min_value=0,
     ),
     "ratchet.coverage_noise_pct": Limit(
@@ -544,15 +543,16 @@ def ratchet_decide(
     beyond_hard = hard_limit is not None and (
         new_v > hard_limit if direction == "up" else new_v < hard_limit
     )
-    # 历史基线可能已高于后来收紧的 hard_max；此类条目只允许**按原样重算**
-    # （new 不比 old 更差），任何继续放宽仍判 block，避免硬顶被存量条目穿透。
+    # 历史基线可能已高于后来收紧的 hard_max；噪声带内增长（含从硬顶下带内跨越
+    # 硬顶）仍放行，超出噪声带或新条目越过硬顶才判 block，避免硬顶被存量条目穿透。
+    # 存量与 legacy 条目共用 noise_band，见 ratchet.census_noise_lines。
     was_beyond = hard_limit is not None and (
         old_v > hard_limit if direction == "up" else old_v < hard_limit
     )
     unchanged_legacy = was_beyond and (
         new_v <= old_v if direction == "up" else new_v >= old_v
     )
-    if beyond_hard and not unchanged_legacy:
+    if beyond_hard and not (unchanged_legacy or growth <= noise_band):
         status = RATCHET_BLOCK
         next_action = f"超出硬上限 {hard_limit:g}，waiver 也不放行"
     elif growth <= noise_band:

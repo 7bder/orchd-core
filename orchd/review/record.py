@@ -130,6 +130,13 @@ def _review_submit_record(
         event["review_type"] = review_type
     if comments:
         event["comments"] = comments
+    # Pin the verdict to the exact commit and tree the reviewer inspected.
+    # Commit SHA identifies the tree as well; keeping both explicit makes the
+    # merge precondition and later audits unambiguous.
+    if baseline_sha:
+        event["baseline_sha"] = baseline_sha
+    if current_sha:
+        event["reviewed_sha"] = current_sha
 
     result: dict[str, Any] = {
         "submitted": True,
@@ -137,6 +144,8 @@ def _review_submit_record(
         "review_type": review_type,
         "verdict": verdict,
     }
+    if current_sha:
+        result["reviewed_sha"] = current_sha
     if is_self_review:
         # 与 claim 的 self_review_notice 呼应：非阻断提示，便于调用方即时知情
         result["is_self_review"] = True

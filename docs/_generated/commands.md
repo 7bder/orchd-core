@@ -30,7 +30,6 @@
 - line-sync
 - master-archive
 - merge-ack
-- migrate
 - milestone-check
 - package
 - policy
@@ -48,6 +47,5 @@
 - storage-rollback
 - surfaces
 - sync
-- upgrade
 - validate
 - watchdog

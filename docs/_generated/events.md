@@ -23,7 +23,7 @@
 ## DONE
 
 - required: （无）
-- optional: attempt_count, changes_description, concerns, verify
+- optional: attempt_count, changes_description, claim_event_id, concerns, verify
 
 ## FORCE_STATUS
 
@@ -43,17 +43,17 @@
 ## REVIEW_CLAIMED
 
 - required: （无）
-- optional: baseline_sha, is_self_review, review_type
+- optional: attempt_id, baseline_sha, is_self_review, review_ready_event_id, review_type
 
 ## REVIEW_READY
 
 - required: （无）
-- optional: review_type
+- optional: attempt_id, review_type
 
 ## REVIEW_SUBMITTED
 
 - required: verdict
-- optional: comments, is_self_review, merge_pending, merge_warning, review_points, review_type, rework_scope
+- optional: attempt_id, baseline_sha, comments, is_self_review, merge_pending, merge_warning, review_claim_event_id, review_points, review_ready_event_id, review_type, reviewed_sha, rework_scope
 
 ## WAIVER_GRANTED
 

@@ -5,10 +5,10 @@
 ``schema_policy.py`` / 摄入与展示层共用。本模块只登记字段名字符串：不复制 schema 规则、不解析 JSON、
 不做校验、不导入任何 ``orchd`` 内部模块（叶子域）。
 
-**唯一真源**：字段集仍以 ``schema/_master.schema.json`` 的
+**唯一真源**：字段集仍以 ``schema/v3/_master.schema.json`` 的
 ``properties.tasks.items.properties`` 为准；本模块是它的**常量镜像**，测试直读
-v1/v2/v3 三份 schema JSON 对拍。schema 增删字段时对拍测试即红，禁止手写副本静默
-漂移。
+v3 schema JSON 对拍。schema 增删字段时对拍测试即红，禁止手写副本静默
+漂移。orchd 1.7 只接受 v3，v1/v2 schema 已删除。
 
 **值契约（零行为变更）**：常量值逐字等于字段名。本卡
 （task-convergence-schema-keys）只建基座与锁定测试，**不改 schema 文件与既有
@@ -54,7 +54,7 @@ DESIGN_TIER_COMPUTED_FIELD = "design_tier_computed"
 DESIGN_TIER_EFFECTIVE_FIELD = "design_tier_effective"
 DESIGN_EXCEPTION_FIELD = "design_exception"
 
-# 全量任务字段集（覆盖上方全部 *_FIELD 常量；与三份 schema JSON 直读对拍）
+# 全量任务字段集（覆盖上方全部 *_FIELD 常量；与 v3 schema JSON 直读对拍）
 TASK_FIELDS = frozenset({
     ACCEPTANCE_CRITERIA_FIELD,
     ADDITIONAL_SOURCES_FIELD,

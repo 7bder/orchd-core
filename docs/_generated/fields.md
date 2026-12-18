@@ -1,12 +1,12 @@
 # 字段表（生成物，勿手改）
 
-- 真源唯一 = `schema/_master.schema.json`；可达 property 79 处（properties / $defs / items 递归）
+- 真源唯一 = `schema/v3/_master.schema.json`；可达 property 83 处（properties / $defs / items 递归）
 - `x-amendable: true` = amend 声明域白名单（`orchd/schema_policy.py::amendable_fields` 同源）；`x-terminal-attachable: true` = 终态可附加字段集
 - 重新生成：`python scripts/gen_contract_docs.py --write docs/_generated`
 
 | 字段路径 | 类型 | required | enum | default | 描述 | x-amendable | x-terminal-attachable |
 |---|---|---|---|---|---|---|---|
-| `schema_version` | enum | required | [1] | - | Schema 版本号。演进时递增，orchd validate 据此判断兼容性。当前仅 v1；新增版本须同步落地 schema/v{N}/ 目录。 | - | - |
+| `schema_version` | enum | required | [3] | - | Schema 版本号。orchd 1.7 只接受 schema_version=3：v3 顶层 required 含 definition_archive（master.tasks 语义由「全部任务定义」收窄为「活跃任务定义」，终态定义移入归档文件）。1.7 不提供任务 schema 迁移或版本回退；schema_version 缺失、非整数或非 3 一律结构校验失败，旧数据应停服归档后用 v3 重新初始化。 | - | - |
 | `project` | object | required | - | - | - | - | - |
 | `project.name` | string | required | - | - | 项目名称。 | - | - |
 | `project.brief` | string | required | - | - | 一句话项目描述。 | - | - |
@@ -18,7 +18,7 @@
 | `modules[].name` | string | required | - | - | 模块显示名称。 | - | - |
 | `modules[].role` | string | required | - | - | 模块在整个项目中的定位。 | - | - |
 | `modules[].estimated_hours` | number | optional | - | 0 | 模块预估总工时。 | - | - |
-| `tasks` | array | required | - | - | - | - | - |
+| `tasks` | array | required | - | - | 活跃任务定义；空项目允许为空数组（init 生成零任务骨架，首个任务由后续 intake/amend 注册）。 | - | - |
 | `tasks[].kind` | enum | optional | ["design","implementation"] | implementation | 任务类型：design=设计卡（交付设计文档与 card map），implementation=实现卡（缺省）。见 design/design-binding-design.md 5.1。 | false | false |
 | `tasks[].design_id` | string | optional | - | - | 设计文档 id（文件名去 .md）；仅设计卡使用，对应任务 id task-<design_id>。 | false | false |
 | `tasks[].design_refs` | array | optional | - | - | 实现卡到设计文档的关联真源；文档 cards 与 files_to_read 均为派生视图。 | false | false |
@@ -85,3 +85,7 @@
 | `config.allow_auto_claim` | boolean | optional | - | false | 是否允许无人值守自动认领（--auto-claim）。默认 false：未显式授权时 request --auto-claim 被拒绝（reason auto_claim_disabled）。仅当用户明确在 _master.json 配置为 true 时，agent 才可调用 --auto-claim 连续领任务。 | - | - |
 | `config.guidance_stderr` | boolean | optional | - | true | 是否在 stderr 打印 guidance 人类可读提示块。默认 true：命令 JSON 响应后附带"下一步"提示块（不污染 stdout 纯 JSON 契约）。设为 false 时引擎跳过提示块打印，stdout 仍保持纯 JSON。 | - | - |
 | `config.enforce_self_review_block` | boolean | optional | - | false | 已废弃/忽略（deprecated、ignored）：保留该键仅为兼容旧 config 的 schema 校验，引擎不再读取该值——自审恒被 E016 阻断（claim 与 submit 双侧），无 config 开关、无降级档；设为 false 不会放行自审，设为 true 也无额外作用。审查独立性由会话 lineage 硬门保证（kind=reviewer + parent_session_id=该任务最后一次 DONE 的会话 id）。 | - | - |
+| `definition_archive` | object | required | - | - | 终态任务定义归档清单（schema v3 起 required）。空对象 {} 表示尚无归档；非空时 path/count/sha256 三者须同场且与归档文件逐项相符（fail-closed）。归档位置只由 path 解析（相对项目根），引擎不另设默认值。 | - | - |
+| `definition_archive.path` | string | optional | - | - | 归档文件相对项目根的路径（如 .orchd/_master-archive.json）。 | - | - |
+| `definition_archive.count` | integer | optional | - | - | 归档内任务定义条目数，须与文件实际条目数相等。 | - | - |
+| `definition_archive.sha256` | string | optional | - | - | 归档条目（规范化 JSON）的 sha256，任何内容改动即失配。 | - | - |

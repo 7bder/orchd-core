@@ -101,13 +101,11 @@ def build_review_freeze(events: list[dict[str, Any]]) -> dict[str, dict[str, Any
         and ev.get("type") == EVENT_RETRACT
         and ev.get("target_event_id")
     }
+    from orchd.ledger.causal import filter_effective_events
+
+    effective = filter_effective_events(events, retracted)
     last_relevant: dict[str, dict[str, Any]] = {}
-    for ev in events:
-        if not isinstance(ev, dict):
-            continue
-        eid = ev.get("event_id")
-        if eid and str(eid) in retracted:
-            continue
+    for ev in effective:
         tid = ev.get("task_id")
         if not tid or ev.get("type") not in _REVIEW_FREEZE_EVENT_TYPES:
             continue
@@ -340,7 +338,12 @@ class _StoreApplyMixin:
                 target_eid = event.get("target_event_id", "")
                 if target_eid:
                     retracted.add(target_eid)
-        self._apply_events(all_events, tasks, retracted, handle_retract=False)
+        # withdrawal is inherited through review dependencies, not by writing
+        # RETRACT records in the name of other authors.
+        from orchd.ledger.causal import filter_effective_events
+
+        effective = filter_effective_events(all_events, retracted)
+        self._apply_events(effective, tasks, retracted, handle_retract=False)
 
     def _apply_event(self, event: dict[str, Any], ts: TaskState) -> None:
         """应用单个非 RETRACT 事件到任务状态（原地修改 ``ts``）。

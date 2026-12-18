@@ -1,29 +1,29 @@
-"""master schema 版本检查（doctor 仓库面，task-schema-upgrade-gate）。
+"""master schema 版本检查（doctor 仓库面，orchd 1.7 v3-only）。
 
-只读检查：宿主/CI 的 ``.orchd/_master.json`` 是否停留在旧 schema（引擎已支持
-v3 而 master 仍是 v1/v2）。落后记为 ``warn``（非阻断，不翻 ``repo_ok``），
-但提示里带精确升级命令，避免「能跑就一直不升」的静默停留；master 版本**高于**
-引擎支持版本时记 ``fail``（引擎无法正确读写更新的 master，必须升级引擎）。
+只读检查：宿主/CI 的 ``.orchd/_master.json`` 的 ``schema_version`` 是否为
+orchd 1.7 唯一接受的整数 ``3``（``bool`` 不算整数）。结果只区分三种状态：
 
-版本真源复用 ``orchd.migrate``（``LATEST_SCHEMA_VERSION`` 与
-``master_schema_report``），本模块不复制版本常量。
+- v3 可用：``ok``；
+- ``_master.json`` 缺席：非编排仓，跳过（``ok``）；
+- v3 之外或缺失/不可解析：``fail``（不提供自动升级或版本回退，也不拼接任何
+  已删除的迁移/升级命令；旧数据应停服归档后用 v3 重新初始化）。
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from orchd.doctor.runtime import _make_check
 
 CHECK_NAME = "master_schema_version"
-_FALLBACK_COMMAND = "python .orchd/__main__.py upgrade"
+_ACCEPTED_SCHEMA_VERSION = 3
 
 
 def _check_master_schema_version(project_root: Path) -> list[dict[str, str]]:
-    """检查 master schema 版本与引擎支持版本的关系（只读）。"""
+    """检查 master schema 版本是否为 v3（只读，不写盘、不建议已删除命令）。"""
     root = Path(project_root)
     try:
-        from orchd.migrate import master_schema_report
         from orchd.worktree import resolve_master_path_from_dir
     except Exception as exc:  # noqa: BLE001 - 检测不可用必须显式失败
         return [_make_check(
@@ -44,26 +44,26 @@ def _check_master_schema_version(project_root: Path) -> list[dict[str, str]]:
             "未发现 .orchd/_master.json（非编排仓），schema 版本检查跳过")]
 
     try:
-        report = master_schema_report(master_path)
+        data = json.loads(master_path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         return [_make_check(
             CHECK_NAME, "fail",
             f"检测不可用（{type(exc).__name__}: {exc}）：master 不可解析，"
             "schema 版本无法判定")]
 
-    current = report["current"]
-    latest = report["latest"]
-    if report.get("ahead"):
+    version = data.get("schema_version") if isinstance(data, dict) else None
+    if (
+        not isinstance(version, bool)
+        and isinstance(version, int)
+        and version == _ACCEPTED_SCHEMA_VERSION
+    ):
         return [_make_check(
-            CHECK_NAME, "fail",
-            f"master schema v{current} 高于引擎支持的 v{latest}"
-            f"（{master_path}）：请升级 orchd 引擎后重试；继续使用旧引擎可能写坏 master")]
-    if report.get("behind"):
-        return [_make_check(
-            CHECK_NAME, "warn",
-            f"master schema v{current} 落后引擎支持的 v{latest}"
-            f"（{master_path}）：运行 `{_FALLBACK_COMMAND}` 前移"
-            "（--check 只报告不写盘）")]
+            CHECK_NAME, "ok",
+            f"master schema_version={version}（{master_path}）："
+            "orchd 1.7 只接受 v3，校验通过")]
     return [_make_check(
-        CHECK_NAME, "ok",
-        f"master schema v{current} 与引擎支持的 v{latest} 一致")]
+        CHECK_NAME, "fail",
+        f"master schema_version={version!r}（{master_path}）不可用："
+        f"orchd 1.7 只接受 schema_version={_ACCEPTED_SCHEMA_VERSION}，"
+        "不提供任务 schema 迁移或版本回退；"
+        "旧数据应停服归档（整体移出运行目录并备份）后用 v3 重新初始化")]

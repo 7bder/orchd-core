@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://orchd.dev/schema/v2/_master.schema.json",
+  "$id": "https://orchd.dev/schema/v3/_master.schema.json",
   "title": "Orchd Master Project Specification",
   "description": "Orchd 项目完整规格，由 BOOTSTRAP agent 生成，orchd validate 校验。",
   "type": "object",
@@ -8,16 +8,16 @@
     "schema_version",
     "project",
     "modules",
-    "tasks"
+    "tasks",
+    "definition_archive"
   ],
   "properties": {
     "schema_version": {
       "type": "integer",
       "enum": [
-        1,
-        2
+        3
       ],
-      "description": "Schema v2 with v1-compatible content; rollback retreats to 1."
+      "description": "Schema 版本号。orchd 1.7 只接受 schema_version=3：v3 顶层 required 含 definition_archive（master.tasks 语义由「全部任务定义」收窄为「活跃任务定义」，终态定义移入归档文件）。1.7 不提供任务 schema 迁移或版本回退；schema_version 缺失、非整数或非 3 一律结构校验失败，旧数据应停服归档后用 v3 重新初始化。"
     },
     "project": {
       "type": "object",
@@ -109,7 +109,8 @@
     },
     "tasks": {
       "type": "array",
-      "minItems": 1,
+      "description": "活跃任务定义；空项目允许为空数组（init 生成零任务骨架，首个任务由后续 intake/amend 注册）。",
+      "minItems": 0,
       "uniqueItems": true,
       "items": {
         "type": "object",
@@ -178,25 +179,64 @@
             "x-terminal-attachable": false
           },
           "design_note": {
-            "type": "object",
-            "required": ["problem", "decision", "alternatives", "rollback"],
-            "additionalProperties": false,
-            "properties": {
-              "problem": {"type": "string", "minLength": 1, "maxLength": 800},
-              "decision": {"type": "string", "minLength": 1, "maxLength": 800},
-              "alternatives": {
-                "anyOf": [
-                  {"type": "string", "minLength": 1, "maxLength": 800},
-                  {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
-                ],
-                "description": "考虑过但没选的方案及原因；四段式内联设计的 alternatives 段。"
-              },
-              "rollback": {"type": "string", "minLength": 1, "maxLength": 800}
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 560,
+                  "description": "v2 六行码块：C/W/R/B/F/U；; 分条，— 分因。"
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "problem",
+                    "decision",
+                    "alternatives",
+                    "rollback"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "problem": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 800
+                    },
+                    "decision": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 800
+                    },
+                    "alternatives": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 800
+                        },
+                        {
+                          "type": "array",
+                          "minItems": 1,
+                          "items": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        }
+                      ],
+                      "description": "v1 四段式 alternatives（仅存量只读兼容）。"
+                    },
+                    "rollback": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 800
+                    }
+                  },
+                  "description": "v1 四段对象：存量只读兼容，写入通道已拒绝。"
+                }
+              ],
+              "description": "实现卡的卡内设计载体：v2 六行为新写唯一形态；v1 对象仅存量只读。",
+              "x-amendable": false,
+              "x-terminal-attachable": false
             },
-            "description": "L1 实现卡的四段式内联设计（5.3）；L2/L3 不得用它替代设计文档。",
-            "x-amendable": false,
-            "x-terminal-attachable": false
-          },
           "risk_flags": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
@@ -712,6 +752,27 @@
         }
       },
       "additionalProperties": false
+    },
+    "definition_archive": {
+      "type": "object",
+      "description": "终态任务定义归档清单（schema v3 起 required）。空对象 {} 表示尚无归档；非空时 path/count/sha256 三者须同场且与归档文件逐项相符（fail-closed）。归档位置只由 path 解析（相对项目根），引擎不另设默认值。",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "归档文件相对项目根的路径（如 .orchd/_master-archive.json）。"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "归档内任务定义条目数，须与文件实际条目数相等。"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "归档条目（规范化 JSON）的 sha256，任何内容改动即失配。"
+        }
+      }
     }
   },
   "$comment": "JSON Schema 职责边界：本文件只校验结构层（字段类型、必选/可选、枚举值、数组长度）。以下跨引用约束由 orchd validate 的代码实现（spec.py），不属于 JSON Schema 表达范围：\n  1. DAG 无环（拓扑排序检测）\n  2. depends_on 引用的 task_id 存在\n  3. task_id 全局唯一\n  4. task.module 指向已定义的 module_id\n  5. files_to_edit 路径格式合法\n实现时对照 docs/system-design.md §3.4 逐条编写 pytest。"

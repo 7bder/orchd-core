@@ -4,7 +4,7 @@
 > 跨线文档**不得**含版本号与排期（一律指 ROADMAP）；本文件描述的是两条线共享的内核语义与契约。
   拆解指南 — 教 BOOTSTRAP agent 将需求文档分解为合法的 _master.json。
   读者：执行 BOOTSTRAP 的外部 AI agent。变更频率：低。
-  关联文档：system-design.md §3（入口链路）、schema/_master.schema.json（结构约束）、
+  关联文档：system-design.md §3（入口链路）、schema/v3/_master.schema.json（结构约束，1.7 仅 v3）、
            implementation-design.md §8（完整示例）。
   消费方式：orchd bootstrap 内联输出，agent 无需额外读取本文件。
 -->

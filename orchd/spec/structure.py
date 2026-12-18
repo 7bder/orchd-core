@@ -90,6 +90,18 @@ def load_master(path: Path | str) -> Master:
     return load_registry(path)
 
 
+def _iter_task_dicts(master: Master) -> list[tuple[int, dict[str, Any]]]:
+    """安全遍历 tasks 中的对象任务；非数组 tasks / 非对象条目由 schema 报 E003。"""
+    raw_tasks = master.raw.get("tasks") if isinstance(master.raw, dict) else None
+    if not isinstance(raw_tasks, list):
+        return []
+    return [
+        (index, task)
+        for index, task in enumerate(raw_tasks)
+        if isinstance(task, dict)
+    ]
+
+
 def _check_declared_path_control_chars(master: Master) -> list[ValidationError]:
     """声明路径控制字符检查（加法式，validate_structure 子步骤）。
 
@@ -99,10 +111,13 @@ def _check_declared_path_control_chars(master: Master) -> list[ValidationError]:
     缺库降级路径下仍执行（见 validate_structure）。
     """
     errors: list[ValidationError] = []
-    for i, t in enumerate(master.tasks):
+    for i, t in _iter_task_dicts(master):
         tid = t.get("id", "")
         for decl_field in ("files_to_edit", "exempt_files"):
-            for j, p in enumerate(t.get(decl_field) or []):
+            declared = t.get(decl_field)
+            if not isinstance(declared, list):
+                continue
+            for j, p in enumerate(declared):
                 if not isinstance(p, str):
                     continue
                 for ch in ("\n", "\r", "\x00"):
@@ -145,7 +160,7 @@ def _check_task_phase(master: Master) -> list[ValidationError]:
     ``inspect.getsource`` 断言源码不含评审侧标识符（防后续漂移复用）。
     """
     errors: list[ValidationError] = []
-    for i, task in enumerate(master.tasks):
+    for i, task in _iter_task_dicts(master):
         task_phase = task.get("phase")
         if task_phase is None:
             continue
@@ -453,8 +468,43 @@ def _check_design_fields(master: Master) -> list[ValidationError]:
     """
     return [
         error
-        for index, task in enumerate(master.tasks)
+        for index, task in _iter_task_dicts(master)
         for error in _design_errors_for_task(task, index)
+    ]
+
+
+#: orchd 1.7 唯一接受的任务 schema 版本（design D1：v3 单基线，无 v1/v2/未来版本）。
+_ACCEPTED_SCHEMA_VERSION = 3
+
+
+def _check_schema_version(master: Master) -> list[ValidationError]:
+    """显式版本门（在调用 jsonschema 之前执行，缺依赖降级路径同样生效）。
+
+    ``schema_version`` 必须是整数且等于 3（``bool`` 不算整数）。缺失、``"3"``、
+    1、2、4、``true``、``null`` 等一律返回 E003（path ``$.schema_version``），
+    不输出任何迁移/升级提示：orchd 1.7 只接受 v3，不提供任务 schema 迁移或版本
+    回退，旧数据须停服归档后用 v3 重新初始化。
+    """
+    raw = master.raw if isinstance(master.raw, dict) else {}
+    missing = "schema_version" not in raw
+    version = raw.get("schema_version")
+    if (
+        not isinstance(version, bool)
+        and isinstance(version, int)
+        and version == _ACCEPTED_SCHEMA_VERSION
+    ):
+        return []
+    actual = f"{version!r} (missing)" if missing else repr(version)
+    return [
+        ValidationError(
+            code=ErrorCode.E003,
+            path="$.schema_version",
+            message=(
+                f"unsupported schema_version: {actual}; "
+                f"orchd 1.7 accepts only schema_version="
+                f"{_ACCEPTED_SCHEMA_VERSION}"
+            ),
+        )
     ]
 
 
@@ -464,11 +514,12 @@ def validate_structure(
 ) -> list[ValidationError]:
     """基于 JSON Schema（Draft 2020-12）做结构校验（字段类型、必选/可选、枚举值）。
 
-    根据 _master.json 中的 ``schema_version`` 字段决定加载哪个版本的 schema：
-    优先查找 ``schema/v{version}/_master.schema.json``，不存在时回退到默认 schema。
-    未知版本（当前支持 1..3，与 orchd/migrate.py 双边锁定）直接返回 E003，
-    不静默回退（fail-closed，W1-③版本闸门）。
-    返回 E003 错误列表；合法时返回空列表。
+    只看 v3：orchd 1.7 只接受 ``schema_version=3``（整数，``bool`` 不算整数），
+    版本门在调用 jsonschema **之前**执行（见 :func:`_check_schema_version`），
+    缺失、``"3"``、1、2、4、``true``、``null`` 一律返回 E003（path
+    ``$.schema_version``），不输出迁移/升级提示（fail-closed，D1）。
+    schema 只从 v3 路径加载（包内 v3 优先，否则源码树 v3），无任何顶层/v2
+    回退。返回 E003 错误列表；合法时返回空列表。
 
     加法式检查（task-pass9-hook-path-injection，pass9 评审 F1）：声明路径
     （files_to_edit / exempt_files）控制字符检查——L3 pre-commit 钩子对声明
@@ -485,27 +536,17 @@ def validate_structure(
     路径均挂载；E044-E059 的错误码枚举已由 task-design-gates 落地，本层统一
     以 E003 + §13 语义标签结构化拒绝。
 
-    缺依赖降级（task-spec-lazy-import-degrade）：jsonschema 缺失时跳过
-    schema 校验（控制字符检查仍执行），返回其错误列表（通常为空）；
-    如传入 ``degraded_guards`` 列表则追加 :func:`spec_degraded_guard`
-    条目（既有 degraded_guards 通道，E030，不新造字段）。依赖齐备时
-    行为与此前逐字一致（E003 错误码零变化）。
+    缺依赖降级（task-spec-lazy-import-degrade）：版本门先行（降级路径同样
+    拒绝非 v3）后再尝试构建校验器；jsonschema 缺失时跳过 schema 校验（控制
+    字符检查仍执行），返回其错误列表（通常为空）；如传入 ``degraded_guards``
+    列表则追加 :func:`spec_degraded_guard` 条目（既有 degraded_guards 通道，
+    E030，不新造字段）。依赖齐备时行为与此前逐字一致（E003 错误码零变化）。
     """
-    version = master.raw.get("schema_version", 1)
-    if not isinstance(version, int) or version not in (1, 2, 3):
-        return [
-            ValidationError(
-                code=ErrorCode.E003,
-                path="$.schema_version",
-                message=(
-                    f"unsupported schema_version: {version!r} "
-                    f"(supported 1..3; "
-                    f"run `orchd migrate` or upgrade engine)"
-                ),
-            )
-        ]
+    version_errors = _check_schema_version(master)
+    if version_errors:
+        return version_errors
     try:
-        validator = _build_validator(version)
+        validator = _build_validator(_ACCEPTED_SCHEMA_VERSION)
     except ImportError:
         if degraded_guards is not None:
             degraded_guards.append(spec_degraded_guard())
@@ -515,6 +556,7 @@ def validate_structure(
             + _check_design_fields(master)
         )
     errors: list[ValidationError] = []
+    raw_tasks = master.raw.get("tasks") if isinstance(master.raw, dict) else None
     for err in sorted(validator.iter_errors(master.raw),
                       key=lambda e: list(e.absolute_path)):
         json_path = "$" + "".join(f"[{p}]" if isinstance(p, int) else f".{p}"
@@ -524,8 +566,11 @@ def validate_structure(
         for i, p in enumerate(err.absolute_path):
             if isinstance(p, int) and i + 1 < len(err.absolute_path):
                 next_p = err.absolute_path[i + 1]
-                if isinstance(next_p, str) and p < len(master.tasks):
-                    tid = master.tasks[p].get("id")
+                if (isinstance(next_p, str)
+                        and isinstance(raw_tasks, list)
+                        and p < len(raw_tasks)
+                        and isinstance(raw_tasks[p], dict)):
+                    tid = raw_tasks[p].get("id")
                     break
         message = f"task '{tid}': {err.message}" if tid else err.message
         errors.append(

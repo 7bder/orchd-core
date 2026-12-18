@@ -123,7 +123,7 @@ def _init_guide_routing_best_effort() -> None:
 
     - 找到 .orchd 且含 rules/ → 加载宿主规则路由；
     - .orchd 缺失 → 空降级（bootstrap 形态，输出本就无 read）；
-    - rules/ 缺失 → 跳过（保留既有缓存；fixture 极简项目）；
+    - rules/ 缺失 → 已有缓存保留（fixture 极简项目与 legacy 并存）；缓存未初始化时写空降级缓存；
     - front-matter 损坏（ValueError 点名文件）→ 直接抛出（fail-closed：
       坏元数据静默丢路由比崩更糟，文件名行号随异常给出）。
     其他异常 → 空降级（启动优先；结构问题由合入门禁拦截）。

@@ -27,7 +27,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import orchd.design.meta as design_meta
-from orchd.design.policy import TIER_ORDER, effective_tier, is_valid_exception
+from orchd.design.policy import (
+    TIER_ORDER,
+    effective_tier,
+    is_valid_exception,
+    load_policy,
+)
 from orchd.lockfile import ExclusiveFileLock
 
 NOTE_SECTIONS = ("problem", "decision", "alternatives", "rollback")
@@ -645,6 +650,118 @@ def apply_tier_fields(
     }
 
 
+def _shortcircuit_approval_record(
+    result: dict[str, Any] | None, approval: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """把设计自动批准结果并入 done 响应；失败写降级留痕，不改调用结果。"""
+    if result is not None and approval is not None:
+        result["design_auto_approval"] = approval
+        if approval.get("status") == "failed":
+            guards = result.setdefault("degraded_guards", [])
+            if isinstance(guards, list):
+                guards.append({
+                    "guard": "review_shortcircuit",
+                    "code": "E030",
+                    "severity": "warning",
+                    "status": "failed",
+                    "reason": "design_approval_error",
+                    "hint": (
+                        "熔断已完成并合入，但设计卡 approved 写入失败；请人工补齐 "
+                        "design approve 后再展开依赖该设计的实现卡"
+                    ),
+                    "context": {"command": "done"},
+                    "details": [{
+                        "reason": "design_approval_error",
+                        "error": str(approval.get("error") or ""),
+                    }],
+                })
+    return approval
+
+
+def approve_design_after_shortcircuit(
+    orchd_dir: Any,
+    task_def: Mapping[str, Any],
+    task_id: str,
+    agent_id: str,
+    decision: Mapping[str, Any],
+    audit_comments: str,
+    *,
+    main_root: Any = None,
+    result: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """熔断收口后为设计卡补写 approved meta（不再另起 reviewer 会话）。
+
+    设计卡的 ``review_shortcircuit`` 免审通过会写作者指纹的 APPROVED，但
+    ``design approve`` 只接受非作者 reviewer，实现卡 claim 因而一直 E046。
+    本函数只在短路的 merge 成功后调用：仅处理 ``kind=design`` 的任务，
+    写 meta 不改正文；重复调用幂等，已由真实 reviewer 批准的设计不覆盖。
+    失败不抛异常，返回 ``status=failed`` 供 done 响应留痕。
+    """
+    if str(task_def.get("kind") or "") != "design" and not task_def.get("design_id"):
+        return None
+    design_id = str(task_def.get("design_id") or "")
+    if not design_id:
+        preview = task_id[len("task-"):] if task_id.startswith("task-") else task_id
+        design_id = preview
+    try:
+        from datetime import datetime, timezone
+
+        from orchd.design.check import resolve_document_path
+        from orchd.gitops import ensure_committed
+
+        root = Path(main_root) if main_root is not None else Path(orchd_dir).parent
+        policy = load_policy(root / ".orchd")
+        path = resolve_document_path(root, design_id, policy)
+        if not path.is_file():
+            raise FileNotFoundError(f"design document missing: {path}")
+        text = path.read_text(encoding="utf-8")
+        meta = design_meta.parse_meta(text)
+        if meta.get("status") == "approved":
+            return _shortcircuit_approval_record(result, {
+                "status": "already_approved",
+                "performed": False,
+                "design_id": design_id,
+                "path": str(path),
+                "approval_source": meta.get("approval_source"),
+                "approved_by_fingerprint": meta.get("approved_by_fingerprint"),
+            })
+
+        meta["status"] = "approved"
+        # 熔断 APPROVED 事件的作者就是实现者；显式留 approval_source，避免
+        # 把它误读成普通 reviewer 批准。
+        meta["approved_by_fingerprint"] = agent_id
+        meta["approved_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        meta["approval_source"] = "review_shortcircuit"
+        meta["approval_evidence"] = audit_comments
+        write_document(path, design_meta.replace_meta(text, meta), force=True)
+        commit = ensure_committed(
+            root, [str(path)],
+            f"docs(design): approve {design_id} (review_shortcircuit)",
+        )
+        if commit.get("reason") in ("commit_failed", "commit_timeout"):
+            raise OSError(f"design approval commit failed: {commit.get('message') or commit}")
+        return _shortcircuit_approval_record(result, {
+            "status": "approved",
+            "performed": True,
+            "design_id": design_id,
+            "path": str(path),
+            "approval_source": "review_shortcircuit",
+            "approved_by_fingerprint": agent_id,
+            "source_event_id": decision.get("source_event_id"),
+            "changes_requested_count": decision.get("changes_requested_count"),
+            "max_attempts": decision.get("max_attempts"),
+            "commit": commit,
+        })
+    except Exception as exc:  # noqa: BLE001 - merge 已完成，失败交给 done 降级留痕
+        return _shortcircuit_approval_record(result, {
+            "status": "failed",
+            "performed": False,
+            "design_id": design_id,
+            "reason": "design_approval_error",
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+
+
 __all__ = [
     "DESIGN_WRITABLE_STATUSES",
     "design_write_allowed",
@@ -655,6 +772,7 @@ __all__ = [
     "NOTE_SECTIONS",
     "SyncResult",
     "apply_tier_fields",
+    "approve_design_after_shortcircuit",
     "build_exception",
     "build_note",
     "design_lock_path",

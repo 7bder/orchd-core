@@ -140,6 +140,16 @@ class _StoreWriteMixin:
                     current.status if current else STATUS_PENDING,
                     target,
                 )
+            if task_id and event.get("type") in {
+                "DONE", "REVIEW_READY", "REVIEW_CLAIMED", "REVIEW_SUBMITTED",
+            }:
+                # Bind the event to the review cycle it actually belongs to.
+                # The lock makes the nearest-predecessor lookup stable; doing
+                # this before persistence also lets audit show why an older
+                # approval stopped applying to a later attempt.
+                from orchd.ledger.causal import bind_event_to_attempt
+
+                bind_event_to_attempt(self._read_ledger_lines(1), event)
             self.backend.append_event(event)
         finally:
             if not held:
@@ -274,6 +284,16 @@ class _StoreWriteMixin:
         dry_run: bool,
         min_prefix_ratio: float | None = None,
     ) -> dict[str, Any]:
+        if getattr(self.backend, "name", "") == "sqlite":
+            # SQLite owns one complete event table.  Moving a prefix into the
+            # legacy archive would make it disappear from that canonical view.
+            return {
+                "moved_events": 0, "archived_tasks": [],
+                "logical_lines": self.backend.event_count(), "dry_run": dry_run,
+                "journal_recovered": False, "active_before": {"lines": 0, "bytes": 0},
+                "active_after": {"lines": 0, "bytes": 0}, "checkpoint_lines": 0,
+                "status": "skipped", "reason": "native_sqlite",
+            }
         from orchd.storage import (
             compact_journal_path,
             read_archive_events,

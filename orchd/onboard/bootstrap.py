@@ -61,7 +61,7 @@ def bootstrap(project_root: Path | None = None) -> dict[str, Any]:
         project_root = _find_project_root()
     resource_root = _resolve_resource_root(project_root)
 
-    schema_path = resource_root / "schema" / "_master.schema.json"
+    schema_path = resource_root / "schema" / "v3" / "_master.schema.json"
     prompt_path = resource_root / "templates" / "architect.md"
     guide_path = resource_root / "docs" / "decomposition-guide.md"
 
@@ -69,7 +69,8 @@ def bootstrap(project_root: Path | None = None) -> dict[str, Any]:
         raise OrchdError(
             ErrorCode.E001,
             f"file not found: {schema_path}",
-            [{"path": str(schema_path), MESSAGE_KEY: "schema 文件缺失"}],
+            [{"path": str(schema_path),
+              MESSAGE_KEY: "schema 文件缺失（orchd 1.7 只携带 v3 schema：schema/v3/_master.schema.json）"}],
         )
     if not prompt_path.exists():
         raise OrchdError(
@@ -90,7 +91,7 @@ def bootstrap(project_root: Path | None = None) -> dict[str, Any]:
         "schema": schema_text,
         "prompt": prompt_text,
         "guide": guide_text,
-        "next_step": "请根据以上 schema、prompt 和 guide 对项目进行任务分解，输出符合 _master.schema.json 的 JSON。",
+        "next_step": "请根据以上 schema、prompt 和 guide 对项目进行任务分解，输出符合 schema/v3/_master.schema.json（schema_version=3，含 definition_archive）的 JSON。",
     }
 
 

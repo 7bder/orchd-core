@@ -1,157 +1,23 @@
-"""Schema 迁移通道（W1-③，停服核心）。
+"""lessons 运行时搬迁（模块名保留；**不是任务 schema 迁移入口**）。
 
-版本前移：``schema_version`` 1 → 2 → 3。v2 与 v1 同构（目录即版本标记）；
-**v3 是破坏性变更**——顶层 ``required`` 增 ``definition_archive``，master 的
-``tasks`` 语义由「全部任务定义」收窄为「活跃任务定义」（终态定义移入归档，
-见 ``orchd/definition_archive.py``）。故 1/2 → 3 的迁移**恒设** ``definition_archive``
-空骨架 ``{}``：该键是「定义归档在场」的唯一机读锚，允许缺席会让回读正确性
-静默依赖隐式约定。反向（target < 3）移除该键；若它不是空骨架则 fail-closed
-拒绝——回退不能静默丢弃归档指针。
+orchd 1.7 只接受 ``schema_version=3``（design/orchd-v17-v3-baseline-design.md D1/D2）：
+任务 schema 迁移 API（版本常量 / 迁移函数 / 版本报告）与 CLI 迁移入口
+（``orchd migrate`` / ``orchd upgrade``）均已删除，不导入、不升级、不回退 v1/v2
+任务定义；旧 master 只由结构校验给出明确 E003 失败。
 
-幂等可重放；未知版本拒绝；账本零触碰（本通道只动 master 文件本身，归档内容
-的搬迁属 :mod:`orchd.definition_archive` 的写入通道，回滚 = retreat 回 1）。
+保留本模块名（不删模块）是为了不改变 ``.orchd/shared/deps.json`` 的模块边与
+依赖图生成输入。本模块只承载与任务 schema 无关的 lessons 运行时搬迁：
+container 布局下账本根经 ``resolve_store_dir`` 重定向到共享运行时根，flat 时代
+写在 ``<main>/.orchd`` 下的 lessons 两文件是旧布局孤儿，由
+:func:`migrate_lessons_to_runtime` 幂等迁入运行时根。
 
-本模块仅依赖标准库（刻意不 import orchd 子模块，避免新增依赖边；
-版本号与 spec.py 门禁字面量一致，由契约测试双边锁定）。
+本模块顶层仅依赖标准库（orchd 侧依赖一律函数内惰性导入）。
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
-
-LATEST_SCHEMA_VERSION = 3
-EARLIEST_SCHEMA_VERSION = 1
-
-#: v3 起 master 顶层必须携带的归档清单键（与 definition_archive.ARCHIVE_KEY 同源；
-#: 本模块刻意不 import 该模块以保持「仅标准库」约束，一致性由契约测试锁定）。
-DEFINITION_ARCHIVE_KEY = "definition_archive"
-
-#: 归档清单的最小「在场且非空」形态判据（``path`` 在场或有条目）。
-_SCHEMA_V3 = 3
-
-
-class SchemaVersionError(Exception):
-    """未知 schema_version（版本闸门拒绝）。"""
-
-
-def is_empty_archive_skeleton(value: Any) -> bool:
-    """``definition_archive`` 是否为「空骨架」（缺席 / ``{}``）。
-
-    判据与 :func:`orchd.definition_archive.resolve_archive_path` 的「无归档」口径
-    **同源**（两者都只把缺席与空对象算空；本模块不 import 该模块以保持「仅标准库」
-    约束，一致性由契约测试锁定）。``{"count": 0}`` / ``{"path": ""}`` 这类 schema
-    合法但缺可用 ``path`` 的形态一律视为**非空指针**：回退 fail-closed 拒绝，否则
-    同一 master 会在 ``migrate --retreat``（静默删键）与 ``master-archive``
-    （抛 ``ArchiveMalformedError``）下语义分裂。
-
-    空骨架表示「尚无归档内容」，可安全回退（删除该键）；非空（或形态可疑）表示
-    归档指针可能在场，删除即静默丢失历史定义 → 调用方须 fail-closed 拒绝。
-    """
-    return value is None or value == {}
-
-
-def master_schema_report(path: Path | str) -> dict[str, Any]:
-    """只读：master schema 版本与引擎支持版本的关系（upgrade --check / doctor 共用）。
-
-    返回 ``{path, exists, current, latest, behind, ahead, up_to_date}``。
-    文件缺失时 ``exists=False`` 且 ``current=None``；文件不可读/不可解析时异常上抛
-    （检测故障不得伪装成「已最新」——doctor 侧把异常记为检测不可用 fail）。
-    ``schema_version`` 缺席按 v1 计（与 ``migrate_master_file`` 的回读口径一致）。
-    """
-    p = Path(path)
-    if not p.is_file():
-        return {
-            "path": str(p),
-            "exists": False,
-            "current": None,
-            "latest": LATEST_SCHEMA_VERSION,
-            "behind": False,
-            "ahead": False,
-            "up_to_date": False,
-        }
-    data = json.loads(p.read_text(encoding="utf-8"))
-    version = data.get("schema_version", EARLIEST_SCHEMA_VERSION)
-    if not isinstance(version, int) or isinstance(version, bool):
-        raise SchemaVersionError(f"schema_version 非整数：{version!r}")
-    return {
-        "path": str(p),
-        "exists": True,
-        "current": version,
-        "latest": LATEST_SCHEMA_VERSION,
-        "behind": version < LATEST_SCHEMA_VERSION,
-        "ahead": version > LATEST_SCHEMA_VERSION,
-        "up_to_date": version == LATEST_SCHEMA_VERSION,
-    }
-
-
-def migrate_master_data(
-    data: dict[str, Any], target: int = LATEST_SCHEMA_VERSION
-) -> tuple[dict[str, Any], bool]:
-    """迁移单个 master 字典到目标版本。幂等，可 retreat。
-
-    Args:
-        data: master 字典（不被修改）。
-        target: 目标版本，须在支持区间内（默认最新）。
-
-    Returns:
-        (迁移后字典, 是否发生变更)。输入字典不被修改。
-
-    Raises:
-        SchemaVersionError: 未知版本；或 target < 3 而 ``definition_archive``
-            为非空骨架（回退会静默丢弃归档指针，fail-closed）。
-    """
-    version = data.get("schema_version", 1)
-    for value in (version, target):
-        if not isinstance(value, int) or not (
-            EARLIEST_SCHEMA_VERSION <= value <= LATEST_SCHEMA_VERSION
-        ):
-            raise SchemaVersionError(
-                f"unsupported schema_version: {value!r} "
-                f"(supported {EARLIEST_SCHEMA_VERSION}"
-                f"..{LATEST_SCHEMA_VERSION})"
-            )
-    if version == target:
-        return data, False
-    migrated = dict(data)
-    migrated["schema_version"] = target
-    if target >= _SCHEMA_V3:
-        # 恒设空骨架；已有值（含非空清单）一律不覆盖——迁移不搬运数据。
-        migrated.setdefault(DEFINITION_ARCHIVE_KEY, {})
-    elif DEFINITION_ARCHIVE_KEY in migrated:
-        if not is_empty_archive_skeleton(migrated[DEFINITION_ARCHIVE_KEY]):
-            raise SchemaVersionError(
-                "definition_archive 非空，拒绝回退到 v2 及以下："
-                "会静默丢弃归档指针（先清空归档或保留 v3）"
-            )
-        del migrated[DEFINITION_ARCHIVE_KEY]
-    return migrated, True
-
-
-def migrate_master_file(
-    path: Path | str, dry_run: bool = False, retreat: bool = False
-) -> dict[str, Any]:
-    """迁移磁盘上的 _master.json 文件。返回执行摘要。"""
-    path = Path(path)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    target = EARLIEST_SCHEMA_VERSION if retreat else LATEST_SCHEMA_VERSION
-    migrated, changed = migrate_master_data(data, target=target)
-    if changed and not dry_run:
-        from orchd.ledger import _write_text_atomic
-
-        _write_text_atomic(
-            path,
-            json.dumps(migrated, ensure_ascii=False, indent=2) + "\n",
-        )
-    return {
-        "path": str(path),
-        "from_version": data.get("schema_version", 1),
-        "to_version": migrated.get("schema_version", 1),
-        "changed": changed,
-        "dry_run": dry_run,
-    }
-
 
 # ---------------------------------------------------------------------------
 # lessons 运行时迁移（task-lessons-runtime-migrate-observe）

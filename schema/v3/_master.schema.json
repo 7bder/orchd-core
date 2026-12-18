@@ -15,11 +15,9 @@
     "schema_version": {
       "type": "integer",
       "enum": [
-        1,
-        2,
         3
       ],
-      "description": "Schema 版本号。v1/v2 与 v3 的差异：v3 顶层 required 增 definition_archive（master.tasks 语义由「全部任务定义」收窄为「活跃任务定义」，终态定义移入归档文件）；故 v3 是破坏性变更，旧引擎直读 v3 master 会因缺 required 键失败（回滚须走 orchd migrate --retreat）。"
+      "description": "Schema 版本号。orchd 1.7 只接受 schema_version=3：v3 顶层 required 含 definition_archive（master.tasks 语义由「全部任务定义」收窄为「活跃任务定义」，终态定义移入归档文件）。1.7 不提供任务 schema 迁移或版本回退；schema_version 缺失、非整数或非 3 一律结构校验失败，旧数据应停服归档后用 v3 重新初始化。"
     },
     "project": {
       "type": "object",
@@ -111,7 +109,8 @@
     },
     "tasks": {
       "type": "array",
-      "minItems": 1,
+      "description": "活跃任务定义；空项目允许为空数组（init 生成零任务骨架，首个任务由后续 intake/amend 注册）。",
+      "minItems": 0,
       "uniqueItems": true,
       "items": {
         "type": "object",

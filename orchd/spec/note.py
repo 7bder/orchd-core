@@ -32,6 +32,14 @@ TOTAL_MAX_CHARS = 560
 _LINE_RE = re.compile(r"^([CWRBFU]):\s*(.+)$")
 _DASHES = ("—", "--", "－")
 _BOILERPLATE_UNDO = frozenset({"revert", "回滚", "回退", "回退提交", "revert 本卡提交"})
+NOTE_TEMPLATE = (
+    "C: 一句话决定\n"
+    "W: 触发条件或失败模式\n"
+    "R: 选项A — 选它会导致的具体后果; 选项B — 选它会导致的具体后果\n"
+    "B: 不做什么; 不碰什么\n"
+    "F: 什么可观测证据会推翻它\n"
+    "U: 可执行的回退动作"
+)
 
 
 class NoteFormatError(ValueError):
@@ -40,8 +48,8 @@ class NoteFormatError(ValueError):
     def __init__(self, line: int, message: str) -> None:
         self.line = line
         self.message = message
-        super().__init__(f"design_note 第 {line} 行：{message}" if line else
-                         f"design_note：{message}")
+        body = f"design_note 第 {line} 行：{message}" if line else f"design_note：{message}"
+        super().__init__(f"{body}\n模板：\n{NOTE_TEMPLATE}")
 
 
 @dataclass(frozen=True)

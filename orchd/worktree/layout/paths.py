@@ -6,28 +6,15 @@
 from __future__ import annotations
 
 from orchd.contracts.task_schema import (
-    ACCEPTANCE_CRITERIA_FIELD,
     BRIEF_FIELD,
-    DEPENDS_ON_FIELD,
-    DIFFICULTY_FIELD,
-    ESTIMATED_HOURS_FIELD,
-    FILES_TO_EDIT_FIELD,
-    FILES_TO_READ_FIELD,
     ID_FIELD,
-    IMPORTANCE_FIELD,
-    MODULE_FIELD,
     NAME_FIELD,
-    REQUIRES_FIELD,
-    REVIEWERS_FIELD,
     SOURCE_FIELD,
 )
 
 
 import json
-import os
-import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -277,9 +264,9 @@ def resolve_declaration_source(
 
 
 def _default_master(main_worktree: Path) -> dict[str, Any]:
-    """生成 container 新项目的默认 master（通过 schema 的最小合法项目）。"""
+    """生成 container 新项目的默认 master（最小合法空项目：起始模块 + 0 任务）。"""
     return {
-        "schema_version": 1,
+        "schema_version": 3,
         "project": {
             NAME_FIELD: "New Orchd Project",
             BRIEF_FIELD: "A new orchd-managed project (container layout).",
@@ -291,21 +278,6 @@ def _default_master(main_worktree: Path) -> dict[str, Any]:
                 "role": "Engine core module",
             }
         ],
-        "tasks": [
-            {
-                ID_FIELD: "task-sample",
-                NAME_FIELD: "Sample Task",
-                BRIEF_FIELD: "Sample task created by orchd init.",
-                MODULE_FIELD: "mod-core",
-                DEPENDS_ON_FIELD: [],
-                ESTIMATED_HOURS_FIELD: 1,
-                IMPORTANCE_FIELD: "high",
-                DIFFICULTY_FIELD: "low",
-                REQUIRES_FIELD: ["python"],
-                ACCEPTANCE_CRITERIA_FIELD: ["sample"],
-                FILES_TO_READ_FIELD: [],
-                FILES_TO_EDIT_FIELD: ["README.md"],
-                REVIEWERS_FIELD: ["reviewer-1"],
-            }
-        ],
+        "tasks": [],
+        "definition_archive": {},
     }

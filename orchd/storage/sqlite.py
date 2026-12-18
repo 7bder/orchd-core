@@ -53,6 +53,8 @@ _RECALIB_LAST_KEY = "count_recalib_last"
 
 #: 迁移跳过的源文件撕裂行留痕（meta 表键，task-readonly-no-migrate）。
 _IMPORT_SKIPPED_KEY = "import_skipped"
+_SEQUENCE_KEY = "sequence_version"
+_CANONICAL_SEQUENCE = "2"
 
 #: 迁移备份后缀（见上）。
 _MIGRATED_BACKUP_SUFFIX = ".pre-sqlite-bak"
@@ -218,90 +220,145 @@ class SqliteBackend(StorageBackend):
     def read_events(
         self, from_line: int = 1, to_line: int | None = None
     ) -> list[dict[str, Any]]:
-        """读取事件（``from_line`` / ``to_line`` 为 1-based **逻辑行号**）。
+        """Read the canonical sequence stored in this database.
 
-        逻辑行 = 共享归档文件事件 + 本表去除归档重复后的行（按 rowid 序）。
-        不依赖 rowid 稠密假设（replace_active 重建后 AUTOINCREMENT 不回绕 /
-        崩溃残留均不改变映射规则；窗口按位置（``OFFSET``）取，与文件后端
-        ``_read_active_range`` 的物理切片同口径，读后去重）。
-        崩溃残留重叠按 event_id 去重（归档优先）。
-
-        增量（task-sqlite-robustness-batch）：表段按 ``ORDER BY rowid
-        LIMIT/OFFSET`` 取，不再全表 SELECT——``to_line`` 落在归档段时免
-        events 表扫描；``from_line`` 越过归档段时按位置跳行（与文件端"跳过
-        前 from-1 行再解析"同成本承诺）。
+        The SQLite table is the whole ledger.  The archive file is a backup
+        left by migration/rollback and never contributes a second copy.
+        Positioning happens exactly once on stored rows.
         """
-        from orchd.storage import read_archive_events
-
-        # 迁移期跳过的源文件撕裂行常驻（内存 + meta 持久化双源；read_events
-        # 每次重建 corrupt_lines，此处回填，doctor 经 DR-14 通道持续可见，
-        # 跨进程不丢失，直至源文件被处理）。
         self.corrupt_lines = list(getattr(self, "_import_skipped", []))
-        arch, arch_corrupt = read_archive_events(self.orchd_dir)
-        for entry in arch_corrupt:
-            self.corrupt_lines.append(entry)
-        if self._db_present():
-            # 懒建库：库未物化时无持久化跳过行可回填（不建库、不抛错）。
-            try:
-                with self._connected() as _conn:
-                    _row = _conn.execute(
-                        "SELECT v FROM meta WHERE k = ?",
-                        (_IMPORT_SKIPPED_KEY,)).fetchone()
-                if _row is not None:
-                    _persisted = json.loads(_row[0])
-                    if isinstance(_persisted, list):
-                        _seen = {
-                            (e.get("line"), e.get("message"))
-                            for e in self.corrupt_lines
-                            if isinstance(e, dict)
-                        }
-                        for e in _persisted:
-                            if (isinstance(e, dict)
-                                    and (e.get("line"), e.get("message"))
-                                    not in _seen):
-                                self.corrupt_lines.append(e)
-            except Exception:
-                pass  # 旧库无该键 / 库不可读：best-effort，不阻断读
-        ka = len(arch)
-        s = max(0, from_line - 1)
-        if to_line is not None and to_line <= ka:
-            return arch[s:to_line]
-        arch_ids = {e.get("event_id", "") for e in arch if e.get("event_id")}
+        if to_line is not None and to_line < from_line:
+            return []
         if not self._db_present():
-            # 懒建库：库未物化（从未写入）→ 活跃段为空，只有归档段可见。
-            return arch[s:]
-        # 位置窗口（与文件端物理切片同口径，读后去重；禁 WHERE rowid BETWEEN——
-        # replace_active 后 rowid 不回绕，值切片隐含稠密假设，spec 返工项）。
-        a = max(1, from_line - ka)
+            return []
         try:
             with self._connected() as conn:
-                if to_line is None:
-                    rows = conn.execute(
-                        "SELECT payload FROM events ORDER BY rowid "
-                        "LIMIT -1 OFFSET ?", (a - 1,)).fetchall()
-                else:
-                    limit = max(0, to_line - ka - (a - 1))
-                    rows = conn.execute(
-                        "SELECT payload FROM events ORDER BY rowid "
-                        "LIMIT ? OFFSET ?", (limit, a - 1)).fetchall()
+                row = conn.execute(
+                    "SELECT v FROM meta WHERE k = ?", (_IMPORT_SKIPPED_KEY,)
+                ).fetchone()
+                if row is not None:
+                    persisted = json.loads(row[0])
+                    if isinstance(persisted, list):
+                        self.corrupt_lines.extend(
+                            entry for entry in persisted if isinstance(entry, dict)
+                        )
+                if not self._has_canonical_sequence(conn):
+                    legacy = self._read_legacy_dual(conn)
+                    if legacy is not None:
+                        return legacy[from_line - 1:to_line]
+                offset = max(0, from_line - 1)
+                limit = -1 if to_line is None else max(0, to_line - offset)
+                rows = conn.execute(
+                    "SELECT payload FROM events ORDER BY rowid LIMIT ? OFFSET ?",
+                    (limit, offset),
+                ).fetchall()
         except sqlite3.OperationalError as exc:
             if "no such table" not in str(exc).lower():
                 raise
-            return arch[s:]  # 崩溃残留的空库（无表）：按空活跃段处理
-        active: list[dict[str, Any]] = []
+            return []
+        out: list[dict[str, Any]] = []
         for (payload,) in rows:
             try:
-                ev = json.loads(payload)
+                event = json.loads(payload)
             except (json.JSONDecodeError, TypeError):
                 continue
-            if not isinstance(ev, dict):
+            if isinstance(event, dict):
+                out.append(event)
+        return out
+
+    @staticmethod
+    def _has_canonical_sequence(conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT v FROM meta WHERE k = ?", (_SEQUENCE_KEY,)
+        ).fetchone()
+        return bool(row and row[0] == _CANONICAL_SEQUENCE)
+
+    def _read_legacy_dual(
+        self, conn: sqlite3.Connection
+    ) -> list[dict[str, Any]] | None:
+        """Read pre-v2 databases before the one-time table consolidation."""
+        from orchd.storage import read_archive_events
+
+        arch, _ = read_archive_events(self.orchd_dir)
+        if not arch:
+            return None
+        rows = conn.execute(
+            "SELECT payload FROM events ORDER BY rowid"
+        ).fetchall()
+        table: list[dict[str, Any]] = []
+        for (payload,) in rows:
+            try:
+                event = json.loads(payload)
+            except (json.JSONDecodeError, TypeError):
                 continue
-            if ev.get("event_id") in arch_ids:
+            if isinstance(event, dict):
+                table.append(event)
+        table_ids = {e.get("event_id") for e in table}
+        if all(e.get("event_id") in table_ids for e in arch):
+            return None  # table already owns the complete sequence
+        out: list[dict[str, Any]] = []
+        seen: set[object] = set()
+        for event in [*arch, *table]:
+            eid = event.get("event_id")
+            if eid and eid in seen:
                 continue
-            active.append(ev)
-        if from_line <= ka:
-            return arch[s:] + active
-        return active
+            if eid:
+                seen.add(eid)
+            out.append(event)
+        return out
+
+    def ensure_canonical_sequence(self) -> bool:
+        """One-time writable consolidation of legacy archive + table layouts.
+
+        Returns True when the database was changed.  A database imported by
+        older code can either hold the whole sequence (archive duplicated) or
+        only the compacted suffix (archive is the prefix).  Both become one
+        physical table here, before any canonical read/count is trusted.
+        """
+        if self.readonly or not self._db_present():
+            return False
+        from orchd.storage import read_archive_events
+
+        with self._connected() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._has_canonical_sequence(conn):
+                return False
+            arch, _ = read_archive_events(self.orchd_dir)
+            rows = conn.execute(
+                "SELECT payload FROM events ORDER BY rowid"
+            ).fetchall()
+            table: list[dict[str, Any]] = []
+            for (payload,) in rows:
+                try:
+                    event = json.loads(payload)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(event, dict):
+                    table.append(event)
+            merged: list[dict[str, Any]] = []
+            seen: set[object] = set()
+            for event in [*arch, *table]:
+                eid = event.get("event_id")
+                if eid and eid in seen:
+                    continue
+                if eid:
+                    seen.add(eid)
+                merged.append(event)
+            conn.execute("DELETE FROM events")
+            for event in merged:
+                conn.execute(
+                    "INSERT INTO events (payload) VALUES (?)",
+                    (json.dumps(event, ensure_ascii=False, separators=(",", ":")),))
+            for key, value in (
+                (_COUNT_KEY, str(len(merged))),
+                (_SEQUENCE_KEY, _CANONICAL_SEQUENCE),
+            ):
+                conn.execute(
+                    "INSERT INTO meta (k, v) VALUES (?, ?) "
+                    "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    (key, value),
+                )
+        return True
 
     def event_count(self) -> int:
         """逻辑事件总数（O(1)：读 meta 计数器——**加速缓存，非权威**，D1）。
@@ -317,6 +374,10 @@ class SqliteBackend(StorageBackend):
             return len(self.read_events())
         try:
             with self._connected() as conn:
+                if not self._has_canonical_sequence(conn):
+                    legacy = self._read_legacy_dual(conn)
+                    if legacy is not None:
+                        return len(legacy)
                 row = conn.execute(
                     "SELECT v FROM meta WHERE k = ?", (_COUNT_KEY,)).fetchone()
         except sqlite3.OperationalError as exc:
@@ -331,25 +392,14 @@ class SqliteBackend(StorageBackend):
             return len(self.read_events())
 
     def _count_truth(self, conn: sqlite3.Connection) -> int:
-        """实体重算真值：归档解析成功数 + 活跃表物理行数（与缓存口径同源）。
-
-        归档读失败按 0 计（与 replace/import 写回口径一致——三处维护点与
-        真值重算共用同一条「arch_n + active」公式，杜绝口径分叉）。
-        """
-        from orchd.storage import read_archive_events
-
-        try:
-            arch, _ = read_archive_events(self.orchd_dir)
-            arch_n = len(arch)
-        except Exception:
-            arch_n = 0
+        """实体重算真值：只数 SQLite 自己的已接纳事件行。"""
         try:
             (n,) = conn.execute("SELECT COUNT(*) FROM events").fetchone()
         except sqlite3.OperationalError as exc:
             if "no such table" not in str(exc).lower():
                 raise
             n = 0  # 崩溃残留的空库（无 events 表）：活跃段视作 0 行
-        return arch_n + int(n)
+        return int(n)
 
     def recalibrate_event_count(self) -> dict[str, Any] | None:
         """计数缓存接触即纠（task-counter-cache-reconcile D2）。
@@ -435,12 +485,10 @@ class SqliteBackend(StorageBackend):
         return out
 
     def replace_active_events(self, events: list[dict[str, Any]]) -> None:
-        """全量重写活跃事件表（task-ledger-archive-compact，compact 专用）。
+        """Replace the complete SQLite sequence (explicit import only).
 
-        清空后按序重插，rowid 从 1 重排（稠密），计数器同步。调用方（Store
-        compact 流程）须已持 store 锁。
-
-        懒建库：写路径先物化库与表（安全顺序），再从空表重建。
+        SQLite compaction is a no-op, so this method must never receive a
+        partial tail.  The caller holds the store lock.
         """
         self._ensure_schema()
         with self._connected() as conn:
@@ -449,19 +497,15 @@ class SqliteBackend(StorageBackend):
                 conn.execute(
                     "INSERT INTO events (payload) VALUES (?)",
                     (json.dumps(ev, ensure_ascii=False, separators=(",", ":")),))
-            # N2（计数器口径对齐）：逻辑总数 = 归档文件数 + 本次重插活跃数，
-            # 与 import_jsonl 口径一致。读失败按 0 计，不阻断 compact。
-            from orchd.storage import read_archive_events
-
-            try:
-                _arch, _ = read_archive_events(self.orchd_dir)
-                _arch_n = len(_arch)
-            except Exception:
-                _arch_n = 0
             conn.execute(
                 "INSERT INTO meta (k, v) VALUES (?, ?) "
                 "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                (_COUNT_KEY, str(_arch_n + len(events))),
+                (_COUNT_KEY, str(len(events))),
+            )
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?, ?) "
+                "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (_SEQUENCE_KEY, _CANONICAL_SEQUENCE),
             )
         self.replace_generation += 1
 
@@ -653,6 +697,11 @@ class SqliteBackend(StorageBackend):
             "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             (_COUNT_KEY, str(count)),
         )
+        conn.execute(
+            "INSERT INTO meta (k, v) VALUES (?, ?) "
+            "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            (_SEQUENCE_KEY, _CANONICAL_SEQUENCE),
+        )
         if skipped:
             conn.execute(
                 "INSERT INTO meta (k, v) VALUES (?, ?) "
@@ -742,4 +791,18 @@ class SqliteBackend(StorageBackend):
                 self.checkpoint_path,
                 json.dumps(cp, ensure_ascii=False, indent=2) + "\n",
             )
+        from orchd.storage import archive_path
+
+        archive = archive_path(self.orchd_dir)
+        if archive.is_file():
+            # The exported active file already contains the complete logical
+            # sequence.  Keep the old archive as a backup, not as a second
+            # logical prefix that the file backend would prepend again.
+            backup = archive.with_name(archive.name + ".pre-file-bak")
+            serial = 1
+            while backup.exists():
+                backup = archive.with_name(f"{archive.name}.pre-file-bak.{serial}")
+                serial += 1
+            _atomic_replace(archive, backup)
+            _fsync_dir(archive.parent)
         return len(events)

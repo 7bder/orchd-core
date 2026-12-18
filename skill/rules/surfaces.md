@@ -104,7 +104,9 @@ python .orchd/__main__.py done --task <id> --changes "..." \
 - 片段落盘路径：`<dir>/<task_id>.<category>.md`（默认 `changelog.d/<task_id>.<category>.md`，宿主可改 `dir`）；
   内容由引擎渲染为单行 `- <task_id>：<summary>`，`summary` 不得含中文分号 `；`、渲染后整行 ≤150 字符。
 - 一个任务在同一个 fragments 面只能有一条片段：重复交同内容幂等（`created=false`），
-  换分类或换内容直接 E007；不要手写、手改、手删片段文件。
+  换分类或换内容直接 E007；不要手写、手改、手删片段文件。同任务返工重跑 done 若摘要变化触发
+  `changelog_collision`，可显式使用 `done --changelog-collision replace` 重写既有片段（或 `append`
+  追加）；默认 `error` 保留用于防止静默覆盖人工编辑。
 - 片段在 `_done_precheck` 之前写入，因此落地预检（E039）能看见本任务片段；
   done 失败会回滚本次新建的片段（同一分支上已有片段保留）。自托管仓库（引擎仓库自身）的
   pre-commit scope 不认片段路径时，唯一逃生口是在主工作树执行

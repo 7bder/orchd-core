@@ -139,6 +139,40 @@ def _staged_paths(project_root: Path, paths: list[str]) -> set[str]:
     return {p for p in (proc.stdout or "").split("\0") if p}
 
 
+def _canonical_committable_path(
+    project_root: Path, path: str, tracked: set[str] | None
+) -> str:
+    """把声明路径对齐到磁盘目录项 / git 索引中的真实大小写（Windows 大小写不敏感）。
+
+    逐级按目录项匹配：精确同名优先，否则唯一 casefold 命中；目录缺失（删除态）
+    时回落到索引内唯一 casefold 命中。多义或无命中原样返回，交给既有 ghost 判定。
+    """
+    rel = _rel_path(project_root, path)
+    current = project_root.resolve()
+    parts: list[str] = []
+    for part in Path(rel).parts:
+        if part in ("", "."):
+            continue
+        try:
+            names = [entry.name for entry in current.iterdir()]
+        except OSError:
+            names = []
+        exact = [name for name in names if name == part]
+        hits = exact or [name for name in names if name.casefold() == part.casefold()]
+        if len(hits) != 1:
+            parts = []
+            break
+        parts.append(hits[0])
+        current = current / hits[0]
+    else:
+        return "/".join(parts)
+    if tracked:
+        folded = [name for name in tracked if name.casefold() == rel.casefold()]
+        if len(folded) == 1:
+            return folded[0]
+    return rel
+
+
 def _filter_committable_paths(project_root: Path, paths: list[str]) -> list[str]:
     """按声明路径状态过滤可提交路径（task-engine-defect-fix-unified-u2）。
 
@@ -168,10 +202,13 @@ def _filter_committable_paths(project_root: Path, paths: list[str]) -> list[str]
     )
 
     tracked = git_tracked_files(project_root)
-    staged = _staged_paths(project_root, paths)
+    canonical = list(dict.fromkeys(
+        _canonical_committable_path(project_root, p, tracked) for p in paths
+    ))
+    staged = _staged_paths(project_root, canonical)
     existing_paths: list[str] = [
         p
-        for p in paths
+        for p in canonical
         if (_rel_path(project_root, p) in staged
             or path_state(p, project_root, tracked_files=tracked) != PATH_STATE_GHOST)
     ]

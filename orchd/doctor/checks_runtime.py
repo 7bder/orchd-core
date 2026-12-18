@@ -324,7 +324,7 @@ def _check_lessons_runtime(project_root: Path) -> list[dict[str, str]]:
     hint = (
         f"lessons 经验回灌已启用但{state}：{', '.join(legacy)}"
         f" 仍在 {orchd_dir}；迁移已由引擎在 claim 的工作树就绪段自动执行"
-        "（orchd/onboard/claim.py → orchd/migrate.py，幂等、持 lessons 锁、"
+        "（orchd/onboard/claim/execute.py → orchd/migrate.py，幂等、持 lessons 锁、"
         "拿不到锁 reason=lock_busy 不清阻塞），下次 claim 后本项自愈；"
         "需立即执行可运行 python -c \"from orchd.migrate import "
         "migrate_lessons_to_runtime; migrate_lessons_to_runtime('.orchd')\"；"
@@ -370,9 +370,10 @@ def _check_checkpoint_consistency(project_root: Path) -> list[dict[str, str]]:
     try:
         from orchd.ledger import _STORAGE_BACKEND_ENV, resolve_backend_kind, resolve_store_dir
         from orchd.storage import sqlite_db_path
+        from orchd.storage.mode import read_storage_mode
 
         store_dir = resolve_store_dir(orchd_dir)
-        backend_kind = resolve_backend_kind()
+        backend_kind = read_storage_mode(store_dir) or resolve_backend_kind()
         if backend_kind == "sqlite" and sqlite_db_path(store_dir).is_file():
             return _check_checkpoint_consistency_sqlite(orchd_dir, store_dir)
         if backend_kind != "file" and backend_kind != "sqlite":
@@ -415,12 +416,14 @@ def _check_migration_consistency(project_root: Path) -> list[dict[str, str]]:
     try:
         from orchd.ledger import Store, resolve_backend_kind, resolve_store_dir
         from orchd.storage import sqlite_db_path
+        from orchd.storage.mode import read_storage_mode
         from orchd.storage.sqlite import DB_ABSENT_NOTE
 
-        if resolve_backend_kind() != "sqlite":
+        _store_dir = resolve_store_dir(orchd_dir)
+        if (read_storage_mode(_store_dir) or resolve_backend_kind()) != "sqlite":
             return [_make_check("migration_consistency", "ok",
                                 "file 后端：活名文件属正常载体")]
-        store_dir = resolve_store_dir(orchd_dir)
+        store_dir = _store_dir
         if not sqlite_db_path(store_dir).is_file():
             return [
                 _make_check(
@@ -704,9 +707,10 @@ def _check_event_schema(project_root: Path) -> list[dict[str, str]]:
     try:
         from orchd.ledger import _STORAGE_BACKEND_ENV, resolve_backend_kind, resolve_store_dir
         from orchd.storage import sqlite_db_path
+        from orchd.storage.mode import read_storage_mode
 
         store_dir = resolve_store_dir(orchd_dir)
-        backend_kind = resolve_backend_kind()
+        backend_kind = read_storage_mode(store_dir) or resolve_backend_kind()
         if backend_kind == "sqlite" and sqlite_db_path(store_dir).is_file():
             return _check_event_schema_sqlite(orchd_dir, store_dir)
         if backend_kind != "file" and backend_kind != "sqlite":

@@ -46,6 +46,7 @@ guide:
 
 ## code APPROVED 的 merge 前置语义
 - 引擎先执行 git merge，成功才写完成事件（任务 completed）。merge 冲突 → 任务**停留 in_review**（完成事件不落地，`merged: false` + `conflict_files`），由实现者（或人工）在 task 分支执行 `orchd git merge main`（受管通道，任务分支放行）解决冲突并提交后，同一 reviewer 再次提交 code APPROVED 重试 → merge 成功 → completed。
+- 若主分支前进导致 `approved_not_fast_forward`（或 `review_baseline_drift`）：任务分支合入 main 后，原 reviewer 可用 `orchd review --task <id> --reclaim` 单步撤回自有 REVIEW_CLAIMED 并以当前分支 tip 重写审查基线（账本留 RETRACT + 新 REVIEW_CLAIMED；仅属主可用，跨 agent 仍受 E034 保护）；重基线后仍须本人检查最终提交并重新提交 code APPROVED，不能复用旧结论。
 - **completed 语义**：= 实现 + 双阶段审查 + merge 入 main 全部完成；merge 未成功的任务不是 completed（仍为 in_review）。
 
 ## 文档类单阶段（Q2 分级，2026-08-06；白名单收紧 2026-08-13）

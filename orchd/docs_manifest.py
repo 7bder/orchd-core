@@ -29,6 +29,7 @@ __all__ = (
     "edges",
     "generator_for",
     "generators_map",
+    "is_docs_done_managed",
     "matches_changed",
     "matches_sources",
     "merge_entries",
@@ -83,7 +84,7 @@ DOC_ARTIFACTS: tuple[DocArtifact, ...] = (
     ),
     DocArtifact(
         "fields", "file", "docs/_generated/fields.md",
-        "gen_fields_md", ("schema/_master.schema.json",),
+        "gen_fields_md", ("schema/v3/_master.schema.json",),
         ("merge",), "hard", "host-optional",
     ),
     DocArtifact(
@@ -143,7 +144,9 @@ DOC_ARTIFACTS: tuple[DocArtifact, ...] = (
     DocArtifact(
         "drift-matrix", "file", "docs/contract-drift-matrix.md",
         "gen_drift_matrix_md", ("orchd/docs_manifest.py",),
-        ("done",), "hard", "host-optional",
+        # 1.7：整文件生成物由 merge 点 materialize 单写（同 docs/_generated 快照；
+        # 任务分支不整文件声明该 snapshot/generated 面，done 不比对）。
+        ("merge",), "hard", "host-optional",
     ),
     # P8（task-efficiency-metrics-report）：效率对照报表——当前值 / 目标值 / 达标 + 未达标
     # 暂停结论行。当前值只来自 facts 投影（唯一事实生产入口），阈值表在
@@ -235,6 +238,12 @@ def done_sync_document_paths() -> tuple[str, ...]:
     return tuple(sorted({
         str(entry.artifact) for entry in done_entries() if entry.kind == "block"
     }))
+
+
+def is_docs_done_managed(path: object) -> bool:
+    """路径是否命中 docs done 受管产物（反斜杠归一 + casefold；准入/守卫同口径）。"""
+    key = str(path or "").strip().replace("\\", "/").casefold().strip("/")
+    return key in {p.replace("\\", "/").casefold() for p in done_sync_document_paths()}
 
 
 def merge_entries() -> tuple[DocArtifact, ...]:
@@ -511,7 +520,7 @@ DRIFT_MATRIX: dict[str, object] = {
         {"domain": '命令面', "source": '`orchd/cli/parser.py` 注册面 + 子命令组注册函数', "assertions": '`tests/contract/_checkers.py` 命令面类 + `tests/test_docs.py::test_command_table_matches_argparse_help`', "gates": 'CI test job'},  # noqa: E501
         {"domain": '阈值/默认', "source": '代码常量（claim 600s / review 300s / retract 300s / conflict warn / enforce false）', "assertions": '`tests/test_docs.py::test_behavior_defaults_consistent_between_docs_and_engine` + `_checkers.py` 阈值类', "gates": 'CI test job'},  # noqa: E501
         {"domain": '状态表', "source": '`_apply_event` 状态机 + guidance step/next_action 词表', "assertions": '`_checkers.py` 状态表类 + rules/review.md 三查', "gates": 'spec+code 双阶段审查'},  # noqa: E501
-        {"domain": '字段表', "source": '`schema/_master.schema.json` 任务属性的 `x-amendable` / `x-terminal-attachable` 注解，经 `orchd/schema_policy.py` 派生、`orchd/split/` 消费（W1-④ 已删手写副本集合）', "assertions": '`tests/contract/test_schema_annotations.py` 注解↔派生对拍 + `test_schema_cutover.py` 副本不得再定义 + `test_schema_policy_parity.py` 结构不变量 + `tests/test_docs_drift_batch.py` 幻影符号反向扫描（文档回指旧副本即红）', "gates": 'CI test job + amend E007'},  # noqa: E501
+        {"domain": '字段表', "source": '`schema/v3/_master.schema.json` 任务属性的 `x-amendable` / `x-terminal-attachable` 注解，经 `orchd/schema_policy.py` 派生、`orchd/split/` 消费（W1-④ 已删手写副本集合）', "assertions": '`tests/contract/test_schema_annotations.py` 注解↔派生对拍 + `test_schema_cutover.py` 副本不得再定义 + `test_schema_policy_parity.py` 结构不变量 + `tests/test_docs_drift_batch.py` 幻影符号反向扫描（文档回指旧副本即红）', "gates": 'CI test job + amend E007'},  # noqa: E501
         {"domain": '事件表', "source": '`contracts/events.py`（W2-①②已落）', "assertions": '`tests/contract/test_event_contracts.py` + append fail-closed 校验 + replay 等价性', "gates": 'CI test job'},  # noqa: E501
         {"domain": '生成物新鲜度', "source": '`scripts/gen_contract_docs.py`（P1 已落）', "assertions": '`tests/contract/test_generated_docs.py` regen零差异 + CI freshness步骤（regen diff）', "gates": 'CI test job'},  # noqa: E501
         {"domain": '依赖方向', "source": '机读依赖图（P3-①已落：conventions.md 即真源）', "assertions": '`tests/contract/test_dependency_direction.py` AST 断言', "gates": 'CI test job'},  # noqa: E501
@@ -519,7 +528,7 @@ DRIFT_MATRIX: dict[str, object] = {
         {"domain": '契约门禁接线', "source": '`.githooks/pre-push` 契约段', "assertions": '`tests/contract/test_prepush_contract_segment.py` 存在性 + CI test job 全量', "gates": 'pre-push 契约段（P2-①）'},  # noqa: E501
         {"domain": '脚本常驻性', "source": '`scripts/verify_*.py` 30 个', "assertions": '`tests/contract/test_verify_triage.py` triage 全覆盖（7 CI / 7 测试执行 / 16 历史引用）', "gates": 'CI test job（P2-②）'},  # noqa: E501
         {"domain": '状态机声明化', "source": '`contracts.TRANSITION_TABLE`（W2-③已落）', "assertions": '`tests/contract/test_statemachine_table.py` 表↔派生一致 + 生成表新鲜度', "gates": 'CI test job'},  # noqa: E501
-        {"domain": '兼容快照', "source": '基线快照（P4-①已落）', "assertions": '`tests/contract/test_compat_gate.py` 加法过/破坏拦', "gates": 'CI test job'},  # noqa: E501
+        {"domain": '兼容快照', "source": '基线快照（P4-①已落；1.7 v3 单基线，schema_version 只接受 3）', "assertions": '`tests/contract/test_compat_gate.py` 加法过/破坏拦', "gates": 'CI test job'},  # noqa: E501
         {"domain": '状态机不变量', "source": '状态机语义（P4-②已落）', "assertions": '`tests/contract/test_invariants_state_machine.py` 确定性种子模型', "gates": 'CI test job'},  # noqa: E501
         {"domain": '治理', "source": 'ADR + 兼容策略（P5-①已落）', "assertions": '`tests/contract/test_governance_docs.py` 存在性互链', "gates": 'CI test job'},  # noqa: E501
         {"domain": '漂移巡检', "source": '生成物 + 登记表（P5-②已落）', "assertions": 'doctor `contract_drift` 节 + `test_doctor_drift.py` 三锁', "gates": 'doctor + CI test job'},  # noqa: E501

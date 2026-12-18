@@ -9,6 +9,7 @@
   3. workflow  — request / claim / done / review
   4. query     — pool / status / watchdog / doctor
   5. misc      — ideas-archive / layout-migrate / full-regression / intake / roadmap-land
+                 / master-archive / storage-rollback / storage-recutover
   6. ideas     — idea 二级子命令组
   7. session   — session 二级子命令组
   8. lessons   — lesson 二级子命令组

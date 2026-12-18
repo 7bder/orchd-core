@@ -257,9 +257,10 @@ def init_routing(
 
     - ``orchd_dir`` 为 None → 空降级缓存（bootstrap 无 .orchd 形态；read_for
       全返 []，与既有空列表输出一致）。
-    - ``rules/`` 缺失 → 跳过（保留既有缓存；fixture 极简项目与 legacy 并存，
-      不降级覆盖）。
-    - 同目录重复初始化直接返回（幂等；review_submit 的防御性重入零开销）。
+    - ``rules/`` 缺失 → 已有缓存保留（fixture 极简项目与 legacy 并存，不降级覆盖）；
+      缓存尚未初始化时写入空降级缓存，避免新项目后续 read_for fail-closed。
+    - 同目录非空缓存重复初始化直接返回（幂等；review_submit 的防御性重入零开销）；
+      空缓存不短路，允许同进程后续补建 ``rules/`` 后重扫。
 
     Returns:
         ``{"situations": n, "templates": m}`` 摘要。
@@ -273,12 +274,16 @@ def init_routing(
     proj = Path(os.fspath(project_root)) if project_root is not None else orchd.parent
     key = (str(orchd.resolve()) if orchd.exists() else str(orchd),
            str(proj.resolve()) if proj.exists() else str(proj))
-    if _ROUTING_CACHE is not None and _ROUTING_CACHE.get("dirs") == key:
-        cached = _ROUTING_CACHE
+    cached = _ROUTING_CACHE
+    if (cached is not None and cached.get("dirs") == key
+            and not cached.get("empty")):
         return {"situations": len(cached.get("situations", {})),
                 "templates": len(cached.get("templates", []))}
     rules_dir = orchd / "rules"
     if not rules_dir.is_dir():
+        if _ROUTING_CACHE is None:
+            _ROUTING_CACHE = {"empty": True, "dirs": key, "situations": {},
+                              "templates": []}
         return {"situations": 0, "templates": 0}
     situations: dict[str, list[tuple[int, str]]] = {}
     for base, prefix in [(rules_dir, "rules"), (orchd / "shared", "shared")]:

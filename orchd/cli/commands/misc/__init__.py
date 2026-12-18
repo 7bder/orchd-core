@@ -9,7 +9,6 @@
     - _cmd_layout_migrate: layout-migrate 命令（flat → container 布局迁移）
     - _cmd_intake: intake 命令（提交摄入产物并校验状态合法性）
     - _cmd_roadmap_land: roadmap-land 命令（ROADMAP 规划章节 → IDEAS study 落地）
-    - _cmd_migrate: migrate 命令（W1-③ schema 版本前移；v3 起恒建 definition_archive 空骨架）
 
   3a 阶段说明（历史叙述，W6-C7 加注）：本模块是 misc 域的目标落点。当时 cli.py（legacy）
   仍保留同名函数为运行时主实现（兼容层透传 / monkeypatch 打点依赖），本模块随 3a 收尾
@@ -36,8 +35,6 @@ from .storage import (
     _recutover_backup_live_files,
     _cmd_storage_recutover,
     _cmd_storage_rollback,
-    _cmd_migrate,
-    _cmd_upgrade,
     _cmd_layout_migrate,
 )
 from .commands import (
@@ -62,8 +59,6 @@ __all__ = [
     "_recutover_backup_live_files",
     "_cmd_storage_recutover",
     "_cmd_storage_rollback",
-    "_cmd_migrate",
-    "_cmd_upgrade",
     "_cmd_layout_migrate",
     "_cmd_intake",
     "_cmd_roadmap_land",

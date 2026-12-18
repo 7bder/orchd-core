@@ -3,7 +3,6 @@ from __future__ import annotations
 from orchd.contracts.task_schema import (
     FILES_TO_EDIT_FIELD,
     ID_FIELD,
-    SOURCE_FIELD,
 )
 from orchd.contracts.events import (
     STATUS_CLAIMED,
@@ -12,7 +11,12 @@ from orchd.contracts.events import (
 )
 from orchd.errors import ErrorCode, OrchdError
 from orchd.ledger import TaskState
-from orchd.spec import Master, validate_source
+from orchd.spec import (
+    NEW_TASK_SOURCE_MISSING_MESSAGE,
+    Master,
+    new_task_source_missing,
+    validate_source,
+)
 from pathlib import Path
 from typing import Any
 import re
@@ -87,18 +91,12 @@ def _amend_route_tasks(
             # 终态为准：completed/cancelled 跳过 source 硬要求（与 validate_source
             # 的 P2-2 豁免同源）。
             _terminal_drifted = status in TERMINAL_STATUSES
-            source = task.get(SOURCE_FIELD)
-            if not _terminal_drifted and (
-                    not source or not isinstance(source, str)
-                    or not source.strip()):
+            if not _terminal_drifted and new_task_source_missing(task):
                 sources_missing.append(tid)
                 source_errors.append({
                     "task_id": tid,
                     "status": "new",
-                    "message": (
-                        "新增任务缺 source 字段，拒绝注册（须声明来源 "
-                        "idea:<ref> 或 roadmap:<ref>，存量任务豁免）"
-                    ),
+                    "message": NEW_TASK_SOURCE_MISSING_MESSAGE,
                 })
             # 新增任务：与在池 pending/claimed 任务（含同批次新任务）的
             # files_to_edit 冲突降级为 warning（不阻断注册）。冲突硬边界

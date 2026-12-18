@@ -32,6 +32,7 @@ from .phase import (
 from .resume import (
     _fallback_next_action, _hook_runtime_degraded_guards,
     _parse_uncommitted_status, _resume_next_action, _task_event_facts,
+    _task_updated_at_map,
 )
 
 from .text import (
@@ -471,6 +472,7 @@ def status(
         return {"task": detail}
 
     task_statuses: list[dict[str, Any]] = []
+    updated_at_by_task = _task_updated_at_map(store)
     counts = {
         STATUS_PENDING: 0, STATUS_CLAIMED: 0, STATUS_DONE: 0,
         STATUS_IN_REVIEW: 0, STATUS_COMPLETED: 0, STATUS_CANCELLED: 0,
@@ -492,6 +494,7 @@ def status(
             MODULE_FIELD: task.get(MODULE_FIELD, ""),
             "attempt_count": ts.attempt_count if ts else 0,
             SOURCE_FIELD: task.get(SOURCE_FIELD),
+            "updated_at": updated_at_by_task.get(tid),
         }
         if ts and ts.claimed_by:
             entry["claimed_by"] = ts.claimed_by

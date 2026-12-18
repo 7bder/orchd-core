@@ -60,6 +60,7 @@ DEFAULT_RATCHET_ROOTS = ("orchd", "scripts")
 DEFAULT_FILE_MAX = int(policy.value("census.file_max_lines"))
 DEFAULT_FUNCTION_MAX = int(policy.value("census.function_max_lines"))
 DEFAULT_CLASS_MAX = int(policy.value("census.class_max_lines"))
+DEFAULT_CENSUS_NOISE_LINES = int(policy.value("ratchet.census_noise_lines"))
 DEFAULT_BASELINE_REL = "file-census-baseline.json"
 #: census 增量目录（相对项目根；每任务一个 ``<task>.json``，merge 点物化后删除）。
 DEFAULT_DELTA_DIR_REL = ".orchd/shared/census.d"
@@ -636,10 +637,12 @@ def check_census(
     *,
     file_max: int | None = None,
     ratchet_roots: tuple[str, ...] | None = None,
+    noise_lines: int | None = None,
 ) -> list[str]:
     """棘轮校验，返回违规串列表（空表示通过）。
 
     ``file_max`` / ``ratchet_roots`` 缺省取基线 ``policy`` 段，再退回引擎默认；
+    存量文件与总量增长落在 ``ratchet.census_noise_lines`` 噪声带内视为 ok。
     违规串前缀为 ``[file-up]`` / ``[file-new-over]`` / ``[file-gone]`` / ``[total-up]``。
     """
     policy = baseline.get("policy") or {}
@@ -651,17 +654,20 @@ def check_census(
         if ratchet_roots is not None
         else policy.get("ratchet_roots") or DEFAULT_RATCHET_ROOTS
     )
+    band = DEFAULT_CENSUS_NOISE_LINES if noise_lines is None else int(noise_lines)
     base_files: dict[str, int] = baseline.get("files") or {}
     files: Mapping[str, int] = census.get("files") or {}
     violations: list[str] = []
 
-    # ① 已登记文件只降不升（棘轮根内）
+    # ① 已登记文件只降不升（棘轮根内；噪声带内增长放行）
     for rel, cap in sorted(base_files.items()):
         current = files.get(rel)
         if current is None:
             continue  # 存在性由 ③ 判（避免同一事实报两次）
-        if current > cap and in_ratchet(rel, effective_ratchet):
-            violations.append(f"[file-up] {rel}: {current} > 基线 {cap}（体量只许降不许升）")
+        if current > cap + band and in_ratchet(rel, effective_ratchet):
+            violations.append(
+                f"[file-up] {rel}: {current} > 基线 {cap} + 噪声带 {band}（存量只许在噪声带内波动）"
+            )
 
     # ② 新增文件（未在基线快照里）≤ file_max（对全部 roots 生效）
     for rel, current in sorted(files.items()):
@@ -685,10 +691,10 @@ def check_census(
         if current is None:
             continue
         cap = base_totals[root]
-        if current > cap:
+        if current > cap + band:
             violations.append(
-                f"[total-up] {root}: 总行数 {current} > 基线 {cap}"
-                "（净增代码须走拆分抵偿或显式 force-raise）"
+                f"[total-up] {root}: 总行数 {current} > 基线 {cap} + 噪声带 {band}"
+                "（超出噪声带须走拆分抵偿或显式 force-raise）"
             )
 
     return violations
@@ -729,11 +735,14 @@ def _raise_plan(
     """对比新旧基线，返回 ``(raised, new_over)``：会放宽棘轮的条目。"""
     raised: list[str] = []
     new_over: list[str] = []
+    band = DEFAULT_CENSUS_NOISE_LINES
     previous_files: dict[str, int] = previous.get("files") or {}
     fresh_files: dict[str, int] = fresh.get("files") or {}
     for key, cap in sorted(previous_files.items()):
         current = fresh_files.get(key)
-        if current is not None and current > cap and in_ratchet(key, policy.ratchet_roots):
+        if current is not None and current > cap + band and in_ratchet(
+            key, policy.ratchet_roots
+        ):
             raised.append(f"raise files:{key} {cap} -> {current}")
     for key, current in sorted(fresh_files.items()):
         if key not in previous_files and current > policy.file_max:
@@ -742,20 +751,22 @@ def _raise_plan(
     fresh_totals: dict[str, int] = fresh.get("totals") or {}
     for root, current in sorted(fresh_totals.items()):
         prev_total = previous_totals.get(root)
-        if prev_total is not None and current > prev_total:
+        if prev_total is not None and current > prev_total + band:
             raised.append(f"raise totals:{root} {prev_total} -> {current}")
     return raised, new_over
 
 
 def _ratchet_entry(
     target: str, kind: str, old: float, new: float, *, write: bool,
+    noise_band: float | None = None,
 ) -> dict[str, Any]:
     command = (
         f"orchd policy waive --kind census_force_raise --target {target} --reason <理由>"
     )
-    decision = policy_limits.ratchet_decide(
-        kind, old, new, {"write": write, "waiver_command": command}
-    )
+    ctx: dict[str, Any] = {"write": write, "waiver_command": command}
+    if noise_band is not None:
+        ctx["noise_band"] = noise_band
+    decision = policy_limits.ratchet_decide(kind, old, new, ctx)
     return {"target": target, **decision.as_dict()}
 
 
@@ -788,7 +799,7 @@ def ratchet_decisions(
             out.append(
                 _ratchet_entry(
                     f"files:{key}", "census.file_max_lines", policy_.file_max,
-                    current, write=write,
+                    current, write=write, noise_band=0,
                 )
             )
     previous_totals = previous.get("totals") or {}

@@ -156,16 +156,16 @@ FEATURES: tuple[Feature, ...] = (
     ),
     Feature(
         id="migration",
-        title="schema 迁移与归档（migrate/upgrade、存储回滚、终态定义归档）",
+        title="定义归档、存储回滚与旧 lessons 搬迁",
         engine_modules=("migrate", "definition_archive"),
-        cli_commands=("migrate", "upgrade", "storage-rollback", "storage-recutover",
+        cli_commands=("storage-rollback", "storage-recutover",
                       "ledger-compact", "master-archive", "layout-migrate"),
         host_artifacts=("schema/",),
         host_behavior="degraded",
         host_reason=("layout-migrate 面向多 worktree 容器布局（引擎仓并行开发），"
                      "宿主单树布局无需迁移"),
-        host_alternative="upgrade",
-        acceptance=("tests/test_migrate*.py", "tests/test_storage*.py"),
+        host_alternative="master-archive",
+        acceptance=("tests/test_storage*.py",),
     ),
     Feature(
         id="guards",
@@ -335,6 +335,11 @@ ENGINE_ONLY_MODULES: dict[str, str] = {
     "subproc": "子进程封装，内部基座", "metrics": "派生度量内核（input_digest/compute），内部基座",
     "red_items": "红测项扫描（repo 内 pytest 收集），仅被 doctor/ops 诊断消费",
     "register_telemetry": "注册期遥测采样（本地计数器），无宿主可操作面",
+    "shared_entries_coverage": "shared_entries 拆出的 plan 覆盖率计算叶域，内部基座",
+    "surfaces_entries": "surfaces 拆出的条目/路径身份叶域，内部基座",
+    "surfaces_fragments": "surfaces 拆出的片段渲染/校验/写盘叶域，内部基座",
+    "surfaces_refresh": "surfaces 拆出的 SurfaceSpec 与刷新条目叶域，内部基座",
+    "surfaces_validate": "surfaces 拆出的注册表加载/校验叶域，内部基座",
 }
 
 #: engine_only 命令声明：非宿主可操作特性的命令（name → 理由）。当前全部顶层
@@ -409,14 +414,10 @@ def discover_modules(root: Path | None = None) -> tuple[str, ...]:
         elif path.is_file() and path.suffix == ".py":
             units.add(path.stem)
     return tuple(sorted(units))
-
-
 def _live_command_names() -> tuple[str, ...]:
     """现网命令宇宙：cli.manifest 登记的顶层命令（延迟导入破环）。"""
     from orchd.cli.manifest import command_names
     return command_names()
-
-
 def _coverage_issues(live: Sequence[str], mapped: Sequence[str],
                      engine_only: Sequence[str]) -> tuple[list[str], list[str]]:
     """双向对账：未登记（宇宙有名、清单无映射）与 stale（清单有名、宇宙已无）。"""
@@ -424,16 +425,12 @@ def _coverage_issues(live: Sequence[str], mapped: Sequence[str],
     unmapped = sorted(live_set - mapped_set - only_set)
     unknown = sorted((mapped_set | only_set) - live_set)
     return unmapped, unknown
-
-
 def check(modules: Sequence[str] | None = None,
           commands: Sequence[str] | None = None) -> dict:
     """特性清单全覆盖门禁（``features check`` 与未来 validate 面共用的纯函数）。
-
     Args:
         modules: 模块宇宙注入（测试造「新增未登记模块」用）；缺省取现网发现值。
         commands: 命令宇宙注入；缺省取 ``orchd.cli.manifest`` 登记表。
-
     Returns:
         ``{"ok", "manifest_version", "counts", "declared_degraded", "unmapped_modules",
         "unknown_modules", "unmapped_commands", "unknown_commands", "schema_issues"}``；
@@ -495,8 +492,6 @@ def check(modules: Sequence[str] | None = None,
         "unknown_commands": unknown_commands,
         "schema_issues": schema_issues,
     }
-
-
 def list_payload() -> dict:
     """``features list`` 载荷：稳定 id 全量特性 + engine_only 声明。"""
     return {

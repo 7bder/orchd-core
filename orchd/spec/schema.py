@@ -1,14 +1,17 @@
-"""orchd/spec/schema.py — schema 解析 / 加载 / 校验器 / 缺依赖降级域（W4-S1 拆分，纯搬移）。
+"""orchd/spec/schema.py — v3 任务 schema 解析 / 加载 / 校验器 / 缺依赖降级域。
 
-来源：``orchd/spec.py`` 起点 84e1a085 的 L33-34（TYPE_CHECKING 惰性标注）、L36-41
-（目录布局注释 + 两条常量）、L200-261（5 个函数），拆分记录见 §4.5.1。
+orchd 1.7 硬切 v3（design/orchd-v17-v3-baseline-design.md D1）：任务 schema 只接受
+``schema_version=3``，源码树与安装包只携带 ``schema/v3/_master.schema.json``。
+顶层旧 master schema 与 v2 版本目录已删除，加载器**不保留**任何
+"没有版本目录就回退顶层文件"的分支——缺失即结构化 E001（fail-closed），不得静默
+降低约束。
 
-**唯一非逐字处（落点修正）**：``_SCHEMA_DIR`` 的**推导方式**与拆分前不同（解析值相同）——
-W4-S1 曾按「本文件在第几层」回退（``parents[2]``），W7-A 改为 ``orchd.__file__`` 锚点：
-包根与本文件所在层级**解耦**，文件在包内再搬深/搬浅都不会静默错根（C8 实锤：
-``parent.parent.parent`` 型深度推导拆包后少算一层 ⇒ 运行期 ``No module named 'orchd'``）。
-``tests/test_spec_pkg.py`` 断言其与旧口径解析到同一 ``<repo>/schema``；
-``tests/test_w7_depth_paths.py`` 断言本模块不得再出现深度链。
+schema 相关文件布局（仅 v3）：
+  <项目根>/schema/v3/_master.schema.json          ← 源码树 v3
+  <包根>/resources/schema/v3/_master.schema.json  ← 打包/安装态 v3（存在时优先）
+
+路径锚点为 ``orchd.__file__``（包根），与本文件所在层级解耦（W7-A）：文件在包内
+再搬深/搬浅都不会静默错根。
 
 依赖方向：schema.py → errors.py（不新增其它边）。
 """
@@ -26,25 +29,38 @@ from orchd.errors import ErrorCode, OrchdError
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查，运行时惰性导入
     import jsonschema
 
-# schema 相关文件的目录布局：
-#   <项目根>/schema/                    ← _SCHEMA_DIR（默认 schema 根目录）
-#   <项目根>/schema/_master.schema.json ← _DEFAULT_SCHEMA_PATH（无版本号时的回退 schema）
-#   <项目根>/schema/v{N}/               ← 版本化 schema 子目录（按 schema_version 加载）
+#: orchd 1.7 唯一接受的任务 schema 版本。
+_SCHEMA_VERSION = 3
+
 # W7-A：锚点为 ``orchd.__file__``（包根），与本文件所在层级无关——不再按层级回退。
-_SCHEMA_DIR = Path(orchd.__file__).resolve().parent.parent / "schema"
-_DEFAULT_SCHEMA_PATH = _SCHEMA_DIR / "_master.schema.json"
+_PACKAGE_DIR = Path(orchd.__file__).resolve().parent
+_REPO_SCHEMA_DIR = _PACKAGE_DIR.parent / "schema"
+_PACKAGED_SCHEMA_DIR = _PACKAGE_DIR / "resources" / "schema"
+#: 选定 schema 根目录：包内 v3 资源存在时优先包内，否则源码树（其下只认 ``v3/``）。
+_SCHEMA_DIR = (
+    _PACKAGED_SCHEMA_DIR
+    if (_PACKAGED_SCHEMA_DIR / f"v{_SCHEMA_VERSION}" / "_master.schema.json").is_file()
+    else _REPO_SCHEMA_DIR
+)
 
 
-def _resolve_schema_path(version: int) -> Path:
-    """根据版本号加载对应版本的 schema 文件。
+def _resolve_schema_path(version: int = _SCHEMA_VERSION) -> Path:
+    """解析任务 schema 路径：1.7 只解析 v3，无任何顶层/v2 回退。
 
-    优先查找 schema/v{version}/_master.schema.json，
-    如果不存在则回退到 schema/_master.schema.json。
+    包内 ``resources/schema/v3/_master.schema.json`` 存在时优先，否则返回源码树
+    ``schema/v3/_master.schema.json``；两者都缺失时仍返回候选路径，由
+    :func:`_read_schema_file` 给出结构化 E001（fail-closed）。
+
+    Raises:
+        OrchdError E003: ``version`` 不是 orchd 1.7 唯一接受的整数 3。
     """
-    version_path = _SCHEMA_DIR / f"v{version}" / "_master.schema.json"
-    if version_path.exists():
-        return version_path
-    return _DEFAULT_SCHEMA_PATH
+    if isinstance(version, bool) or version != _SCHEMA_VERSION:
+        raise OrchdError(
+            ErrorCode.E003,
+            f"unsupported schema_version: {version!r}; "
+            f"orchd 1.7 accepts only schema_version={_SCHEMA_VERSION}",
+        )
+    return _SCHEMA_DIR / f"v{_SCHEMA_VERSION}" / "_master.schema.json"
 
 
 def _read_schema_file(schema_path: Path) -> dict[str, Any]:
@@ -59,32 +75,34 @@ def _read_schema_file(schema_path: Path) -> dict[str, Any]:
             f"file not found: {schema_path}",
             [{
                 "path": str(schema_path),
-                "hint": ("引擎 schema 缺失：恢复 schema/_master.schema.json "
-                         "（或重跑 release/install.py）后重试"),
+                "hint": ("引擎 v3 schema 缺失：请重新安装 orchd 1.7 资源"
+                         "（schema/v3/_master.schema.json）后重试；"
+                         "1.7 只接受 schema_version=3，不回退旧版 schema"),
             }],
         )
     return json.loads(schema_path.read_text(encoding="utf-8"))
 
 
-@lru_cache(maxsize=8)
-def _load_schema(version: int) -> dict[str, Any]:
-    """按版本缓存 schema 内容（P2b：避免每次 validate_structure 重复 json.loads）。"""
+@lru_cache(maxsize=1)
+def _load_schema(version: int = _SCHEMA_VERSION) -> dict[str, Any]:
+    """加载并缓存 v3 schema 内容（缓存只针对 v3；其它版本拒绝）。"""
     return _read_schema_file(_resolve_schema_path(version))
 
 
-@lru_cache(maxsize=1)
 def load_default_schema() -> dict[str, Any]:
-    """加载无版本回退 schema（``schema/_master.schema.json``）。
+    """加载默认（也是唯一）任务 schema：等价于读取 v3。
 
     ``schema_policy`` 派生字段集时使用，与 ``validate_structure`` 共用同一
-    fail-closed 读取路径（缺文件 → E001，不再是裸 FileNotFoundError）。
+    fail-closed v3 读取路径（缺文件 → E001）。
     """
-    return _read_schema_file(_DEFAULT_SCHEMA_PATH)
+    return _load_schema(_SCHEMA_VERSION)
 
 
-@lru_cache(maxsize=8)
-def _build_validator(version: int) -> jsonschema.Draft202012Validator:
-    """按版本缓存 Draft202012Validator（P2b：避免重复构建校验器）。
+@lru_cache(maxsize=1)
+def _build_validator(
+    version: int = _SCHEMA_VERSION,
+) -> jsonschema.Draft202012Validator:
+    """构建并缓存 v3 Draft202012Validator（jsonschema 惰性导入）。
 
     jsonschema 惰性导入（task-spec-lazy-import-degrade）：顶层不再硬依赖，
     缺库时此处抛 ImportError，由 validate_structure 降级处理；模块本身

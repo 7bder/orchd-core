@@ -204,7 +204,22 @@ def _amend_route_state_matrix(
                                 p, project_root,
                                 tracked_files=_tracked) == PATH_STATE_GHOST
                         }
-                    rejected = sorted(removed - ghost_removed)
+                    # task-amend-docs-adopt-admission：命中 snapshot 禁写集的声明
+                    # 在任务分支本不可落地，允许 claimed 态直接撤回（免 retract 往返）；
+                    # 普通已存在/已实现路径仍只增不删。
+                    from orchd.surfaces import (
+                        is_snapshot_blocked,
+                        snapshot_blocked_paths,
+                    )
+
+                    _blocked = snapshot_blocked_paths(project_root)
+                    blocked_removed = {
+                        p for p in removed
+                        if is_snapshot_blocked(p, _blocked)
+                    }
+                    rejected = sorted(
+                        removed - ghost_removed - blocked_removed
+                    )
                     if rejected:
                         errors.append({
                             "task_id": tid,
@@ -212,8 +227,8 @@ def _amend_route_state_matrix(
                             "message": (
                                 "claimed task files_to_edit 只增不删："
                                 f"禁止删除已存在/已实现的声明文件 {rejected}，"
-                                "仅允许添加遗漏连带文件或移除 ghost"
-                                "（磁盘不存在且未被 git 跟踪）路径"
+                                "仅允许添加遗漏连带文件、移除 ghost"
+                                "（磁盘不存在且未被 git 跟踪）或 snapshot 禁写声明路径"
                             ),
                             "hint": (
                                 "出路（task-amend-patch-write-after-validate）："

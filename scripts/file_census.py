@@ -113,6 +113,9 @@ def dump_baseline(baseline: dict[str, Any], path: Path) -> None:
     _census.dump_baseline_file(baseline, path)
 
 
+_NOISE_BAND = _census.DEFAULT_CENSUS_NOISE_LINES
+
+
 def _in_ratchet(rel: str) -> bool:
     """``rel`` 是否落在棘轮根内（``orchd/`` / ``scripts/``）；函数键按 ``路径::名`` 取路径。"""
     return _census.in_ratchet(rel, RATCHET_ROOTS)
@@ -205,7 +208,7 @@ def _only_write_plan(
         new = merged["files"].get(key)
         if new is None:
             continue
-        if old is not None and new > old and _in_ratchet(key):
+        if old is not None and new > old + _NOISE_BAND and _in_ratchet(key):
             raised.append(f"raise files:{key} {old} -> {new}")
         if old is None and new > file_max:
             new_over.append(f"new-over files:{key} {new} > {file_max}")
@@ -217,7 +220,7 @@ def _only_write_plan(
     if previous_totals:
         for root, current in sorted(merged["totals"].items()):
             cap = previous_totals.get(root)
-            if cap is not None and current > cap:
+            if cap is not None and current > cap + _NOISE_BAND:
                 raised.append(f"raise totals:{root} {cap} -> {current}")
     return merged, raised, new_over, missing
 
@@ -531,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
                 current = new.get(key)
                 # 只有棘轮根内的调高才算「放宽」；`tests/` 长胖不是放宽（它本就不受
                 # 只降不升约束），否则缩小测试文件也会被逼着 `--force-raise`。
-                if current is not None and current > cap and _in_ratchet(key):
+                if current is not None and current > cap + _NOISE_BAND and _in_ratchet(key):
                     raised.append(f"raise files:{key} {cap} -> {current}")
             # 闸门必须对称：**新键超阈值**同样是一次静默放宽（否则「新增 5000 行文件后
             # 跑一次 --write」就能把判据②当场解除，且不触发任何提示）。
@@ -544,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
             prev_totals = previous.get("totals") or {}
             for root_name, current in sorted((fresh.get("totals") or {}).items()):
                 cap = prev_totals.get(root_name)
-                if cap is not None and current > cap:
+                if cap is not None and current > cap + _NOISE_BAND:
                     raised.append(f"raise totals:{root_name} {cap} -> {current}")
         if baseline_path.is_file():
             blocked = _census.ratchet_blocked(

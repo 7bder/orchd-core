@@ -180,9 +180,10 @@ def _init_review_routing(project_root: Path | None) -> None:
     """为 review 收尾 guidance 初始化路由；容器 worktree 缺 rules 时用 canonical。
 
     任务 worktree 的 ``.orchd/`` 可能只有 sparse 副本、没有 ``rules/``。此时
-    直接 ``init_routing(local)`` 会空返回且不填缓存，后续 completion guidance
-    的 ``read_for`` 会 fail-closed。优先用 canonical 主工作树 ``.orchd``（规则
-    真源）；本地有 ``rules/`` 时保持原行为。任何失败静默（guidance 仍会安全回退）。
+    ``init_routing(local)`` 只会写入空降级缓存，无法加载 canonical 主工作树的
+    规则真源（且 completion guidance 的 ``read_for`` 将读不到规则）。优先用 canonical
+    主工作树 ``.orchd``（规则真源）；本地有 ``rules/`` 时保持原行为。任何失败静默
+    （guidance 仍会安全回退）。
     """
     if project_root is None:
         return
@@ -269,6 +270,7 @@ def _shortcircuit_record(
     task_id: str,
     decision: dict[str, Any],
     comments: str | None,
+    reviewed_sha: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """构造熔断 APPROVED 事件与响应块（不写 ``review_type`` = unified 收口语义）。
 
@@ -285,6 +287,8 @@ def _shortcircuit_record(
     event["shortcircuit_max_attempts"] = decision["max_attempts"]
     if comments:
         event["comments"] = comments
+    if reviewed_sha:
+        event["reviewed_sha"] = reviewed_sha
     short = {
         "changes_requested_count": decision["changes_requested_count"],
         "max_attempts": decision["max_attempts"],
@@ -298,6 +302,8 @@ def _shortcircuit_record(
         "verdict": "APPROVED",
         "shortcircuit": short,
     }
+    if reviewed_sha:
+        result["reviewed_sha"] = reviewed_sha
     return result, event
 
 
@@ -410,11 +416,21 @@ def _review_submit_impl(
             pre = _shortcircuit_precheck(
                 store=store, task_id=task_id, task_def=task_def, verdict=verdict,
             )
+            reviewed_sha = None
+            if project_root:
+                from orchd.gitops import get_head_commit
+                from orchd.worktree import task_branch_head
+
+                reviewed_sha = (
+                    task_branch_head(project_root, task_id)
+                    or get_head_commit(project_root)
+                )
             result, pending_code_event = _shortcircuit_record(
                 agent_id=agent_id,
                 task_id=task_id,
                 decision=pre["decision"],
                 comments=comments,
+                reviewed_sha=reviewed_sha,
             )
             if pre["integrity_warnings"]:
                 result["integrity_warnings"] = pre["integrity_warnings"]

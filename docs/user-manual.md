@@ -53,7 +53,7 @@ python .orchd/__main__.py --version
 ### 1.3 安装校验
 
 ```bash
-python .orchd/__main__.py --version   # 版本号来自 setuptools-scm（最近 git tag 推导）
+python .orchd/__main__.py --version   # 版本单一来源：仓库根 VERSION（自托管副本读 .orchd/VERSION，wheel 读包元数据）
 python .orchd/__main__.py status      # 空项目首次可先 bootstrap/init 后再看
 ```
 
@@ -276,8 +276,6 @@ flowchart TD
 | `facts` | --task --refresh | 只读 | 否 | L0 事实层派生投影（只读；--refresh 重算缓存） |
 | `ledger` | repair | 写 | 是 | 账本维护：ledger repair 单行 schema 修复/隔离 |
 | `ledger-compact` | --dry-run | 写 | 是 | 终态事件归档 |
-| `migrate` | --dry-run | 写 | 是 | schema 版本前移 |
-| `upgrade` | --path --check | 写 | 是 | 一站式 schema 升级（migrate+validate+doctor） |
 | `master-archive` | - | 写 | 是 | 终态任务定义归档 |
 | `storage-rollback` | - | 写 | 是 | sqlite→file 回滚 |
 | `storage-recutover` | --dry-run | 写 | 是 | 回滚残留并账 |
@@ -285,13 +283,13 @@ flowchart TD
 | `ideas-archive` | - | 写 | 是 | 归档已完结 IDEAS |
 | `idea` | append close confirm propose | 写 | 是 | 灵感写入门禁 |
 | `ideas` | list | 只读 | 否 | IDEAS 台账只读盘点 |
-| `session` | start current end | 写 | 是 | 会话生命周期 |
+| `session` | start current heartbeat end | 写 | 是 | 会话生命周期 |
 | `lesson` | add archive list report resolve review show stage | 写 | 是 | 经验回灌 |
 | `sync` | --push --pull --compact --status --remote | 写 | 是 | 账本跨设备同步 |
 | `line-sync` | - | 写 | 是 | 跨线回移通道 |
 | `check` | - | 只读 | 否 | 静态门禁 ruff + mypy |
 | `release` | plan run status | 写 | 是 | 发版受管通道 |
-| `guards` | list check init | 写 | 否 | 宿主 guard 配置与检查 |
+| `guards` | list check init baseline | 写 | 否 | 宿主 guard 配置与检查 |
 | `deps` | init check sync | 写 | 否 | 依赖图真源 |
 | `docs` | list check write sync | 写 | 是 | 契约文档产物清单与生成 |
 | `package` | closure | 只读 | 否 | 分发闭包静态推导与三类缺口检查（C-CLOSURE@1） |
@@ -524,20 +522,13 @@ python .orchd/__main__.py master-archive [--path <master>] [--archive-path <rel>
 ```
 
 - 把 master 中已终态（completed/cancelled）的任务**定义**摘入归档文件，并在 master 顶层写入 `definition_archive` 清单 `{path, count, sha256}`；归档位置只由清单 `path` 解析（相对项目根），引擎不另设默认值。与 `ledger-compact`（终态任务**事件**归档）对称：一侧治事件体积，一侧治定义体积。
-- 前置：master 须已 `migrate` 到 schema v3；账本状态不可重建（缺载体/空载体）时**拒绝执行**并给修复指引——把不可用静默当「无终态任务」会让全部终态定义留在 master 且清单写成空。
+- 前置：master 须为 `schema_version=3`（1.7 只接受 v3，无 v1/v2 兼容或迁移；旧数据需先停服归档再用 v3 初始化）；账本状态不可重建（缺载体/空载体）时**拒绝执行**并给修复指引——把不可用静默当「无终态任务」会让全部终态定义留在 master 且清单写成空。
 - 幂等（重复执行不重复追加、既有条目逐字保留）、原子（写归档 → 重写 master 两次原子替换，失败回滚归档）、自复验（重读两文件 + 重算摘要 + 断言 master 中不再含终态定义）。`--dry-run` 只算计划，零落盘。
-- 回读面（`pool` / `status` / `show` / `request` 与 `depends_on` 引用解析合并归档）见后续接续卡；`orchd migrate --retreat` 在 `definition_archive` 非空时 fail-closed 拒绝回退。
+- 回读面（`pool` / `status` / `show` / `request` 与 `depends_on` 引用解析合并归档）见后续接续卡；1.7 不提供 schema 版本回退或迁移命令。
 
-#### `migrate` — schema 版本前移（停服迁移通道）
+#### `migrate` — 已删除（1.7）
 
-```
-python .orchd/__main__.py migrate [--path <master>] [--dry-run] [--retreat]
-```
-
-- 版本前移：`schema_version` 1 → 2 → 3。**v3 是破坏性变更**——master 顶层 `required` 增 `definition_archive`，`tasks` 语义收窄为「活跃任务定义」（终态定义由 `master-archive` 移入归档）。
-- **v3 迁移恒建 definition_archive 空骨架**（master 顶层 `definition_archive` 取 `{}`）：该键是「定义归档在场」的唯一机读锚，缺席会让回读正确性依赖隐式约定；已有值（含非空清单）一律不覆盖，迁移不搬运归档内容。
-- **账本零触碰**：本通道只改 master 文件本身；归档内容的搬迁属 `master-archive` 的写入通道。
-- `--retreat`（target < 3）会移除该键；若它不是空骨架则 fail-closed 拒绝（回退不能静默丢弃归档指针）。`--dry-run` 只算计划、零落盘。
+> 1.7 已删除该命令（`upgrade` 同样删除）；调用按未知命令返回 `E007 invalid_usage`，不写盘。任务定义只接受 `schema_version=3`；旧任务与旧运行数据不导入，应停服归档旧数据后用 v3 初始化空 master 与空账本。事件信封版本 `v` 未变。
 
 #### `context-digest` — 必读面指纹（跳过重读判据）
 
@@ -630,7 +621,9 @@ python .orchd/__main__.py surfaces assemble [name] [--dry-run] [--keep-fragments
   `--dry-run` 不写盘，`--keep-fragments` 保留片段。
 - 任务侧写 CHANGELOG 一律用 `done --changelog-category/--changelog-summary`（或通用
   `--surface-entry '{"surface":"changelog",...}'`）交片段，不再把 `CHANGELOG.md` 写进
-  `files_to_edit`；发版 `release run` 在 full-regression 前有只读 `surface-check`。详见
+  `files_to_edit`；发版 `release run` 在 full-regression 前有只读 `surface-check`。同任务返工
+  重跑 done 时若片段摘要变化触发 `changelog_collision`，使用 `done --changelog-collision replace`
+  （或 `append`）；默认 `error` 用于防止静默覆盖人工编辑。详见
   [`.orchd/rules/surfaces.md`](../.orchd/rules/surfaces.md)。
 - generated 面刷新（如 `file-census-baseline.json`）：任务内用
   `amend --task <id> --refresh-surface <面名> --reason "<...>"` 声明（仅 pending/claimed，

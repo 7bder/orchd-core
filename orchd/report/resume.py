@@ -60,6 +60,34 @@ def _hook_runtime_degraded_guards(
         ),
     }]
 
+def _latest_event_timestamps(events: list[Any]) -> dict[str, Any]:
+    """从账本事件流提取每个任务最后一条有效 ``timestamp``。
+
+    与单任务 ``updated_at`` 共用同一口径：按账本顺序覆盖（不以时间大小排序），
+    不筛事件类型、不排除 RETRACT，原样保留 timestamp 字符串；无有效时间不写入。
+    """
+    latest: dict[str, Any] = {}
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        tid = ev.get("task_id")
+        ts = ev.get("timestamp")
+        if tid and ts:
+            latest[tid] = ts
+    return latest
+
+
+def _task_updated_at_map(store: Store) -> dict[str, Any]:
+    """批量读取 ``task_id → 最后一条有效事件 timestamp``（只读，单次全量扫描）。"""
+    if not store.ledger_exists():
+        return {}
+    try:
+        events = store._read_ledger_lines(from_line=1)
+    except Exception:
+        return {}
+    return _latest_event_timestamps(events)
+
+
 def _task_event_facts(store: Store, task_id: str) -> dict[str, Any]:
     """从账本事件派生单任务时间面（task-cont-show-resume，只读、不落盘）。
 
@@ -84,13 +112,12 @@ def _task_event_facts(store: Store, task_id: str) -> dict[str, Any]:
         events = store._read_ledger_lines(from_line=1)
     except Exception:
         return facts
+    facts["updated_at"] = _latest_event_timestamps(events).get(task_id)
     for ev in events:
         if not isinstance(ev, dict) or ev.get("task_id") != task_id:
             continue
         etype = ev.get("type") or ""
         ts = ev.get("timestamp")
-        if ts:
-            facts["updated_at"] = ts
         if etype == "CLAIMED":
             facts["claimed_at"] = ts
         elif etype == "REVIEW_CLAIMED":

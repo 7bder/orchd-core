@@ -27,8 +27,11 @@
 依赖方向：顶层仅标准库；``orchd`` 侧依赖一律**函数内惰性导入**（``orchd.ledger``
 的 ``_write_text_atomic`` / ``Store`` / ``ledger_status_available`` /
 ``resolve_store_dir`` 与 ``orchd.errors`` 的 ``ErrorCode`` / ``OrchdError``），
-不 import 其他引擎业务子模块（与 ``orchd/migrate.py`` 同约束）。``Store`` 只以
-``readonly=True`` 用于重建终态集合，本模块不写账本。
+不 import 其他引擎业务子模块。``Store`` 只以 ``readonly=True`` 用于重建终态集合，
+本模块不写账本。
+
+orchd 1.7 只接受 ``schema_version=3``：本通道不再提供任何迁移/升级建议，
+低版本 master 直接以不可用状态拒绝（旧数据应停服归档后用 v3 重新初始化）。
 """
 
 from __future__ import annotations
@@ -413,8 +416,9 @@ def run_master_archive(
     """写入通道：把终态任务定义从 master 摘入归档（幂等、原子、自复验）。
 
     步骤（任一前置不满足即 fail-closed 拒绝，绝不部分执行）：
-    ① master 须为 schema v3 及以上（``definition_archive`` 是 v3 的 required 成员；
-       低版本请先跑 ``orchd migrate``——迁移与数据搬迁职责分离，见卡面决断）；
+    ① master 须为 schema v3（``definition_archive`` 是 v3 的 required 成员；
+       orchd 1.7 只接受 ``schema_version=3``，不提供任务 schema 迁移/升级——
+       低版本或非法版本直接以不可用状态拒绝，旧数据应停服归档后用 v3 重新初始化）；
     ② 账本**状态可重建**才执行（复用 ``ledger.ledger_status_available`` 单一真源：
        空载体 / 缺载体一律拒绝——把「不可用」静默当 0 条会让终态定义**反向**全部
        留在 master 且清单写成空，是本通道最危险的失败模式）；
@@ -446,19 +450,29 @@ def run_master_archive(
 
     target = Path(master_path)
     master = _load_master_dict(target)
-    version = master.get("schema_version", 1)
-    if not isinstance(version, int) or version < ARCHIVE_SCHEMA_VERSION:
-        upgrade_command = f"python .orchd/__main__.py upgrade --path {target}"
+    version = master.get("schema_version")
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != ARCHIVE_SCHEMA_VERSION
+    ):
         raise OrchdError(
             ErrorCode.E007,
             f"master_archive_requires_v{ARCHIVE_SCHEMA_VERSION}: "
             f"当前 schema_version={version!r}",
             [{
-                "kind": "requires_upgrade",
+                "kind": "unsupported_schema_version",
+                "status": "unsupported",
                 "current_version": version,
                 "required_version": ARCHIVE_SCHEMA_VERSION,
-                "command": upgrade_command,
-                "hint": f"先执行 {upgrade_command} 前移到 v{ARCHIVE_SCHEMA_VERSION} 再归档",
+                "path": str(target),
+                "recovery": "manual",
+                "hint": (
+                    f"orchd 1.7 只接受 schema_version={ARCHIVE_SCHEMA_VERSION}，"
+                    "不提供任务 schema 迁移或版本回退，无法自动修复；"
+                    "旧数据应停服归档（整体移出运行目录并备份）后，"
+                    f"用 v{ARCHIVE_SCHEMA_VERSION} 重新初始化 master 与账本"
+                ),
             }],
         )
 

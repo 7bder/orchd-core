@@ -12,7 +12,7 @@ from .digest import _ENTRY_CMD
 E007_REASON_GUIDANCE: dict[str, dict[str, Any]] = {
     "register_proposal_missing_fields": {
         "recovery": (
-            "注册提案缺 schema 必填字段（details.missing）：按 schema/_master.schema.json "
+            "注册提案缺 schema 必填字段（details.missing）：按 schema/v3/_master.schema.json "
             "的 tasks[].required 补齐后重试——唯一入口 amend --register <proposal.json> "
             "--confirm-token <token>；带 default 的字段由注册自动补齐"
         ),

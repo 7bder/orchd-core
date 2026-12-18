@@ -390,7 +390,8 @@ TOP_LEVEL_MODULE_REASONS: dict[str, str] = {
     "orchd/line_ctx.py": "分线上下文注入；随 line 域测试覆盖",
     "orchd/line_sync.py": "跨线回移通道；行为面由 tests/test_line_sync*.py 覆盖",
     "orchd/lockfile.py": "文件锁原语；行为面由锁与并发用例覆盖",
-    "orchd/migrate.py": "schema 迁移命令；行为面由迁移相关测试覆盖",
+    "orchd/migrate.py": "仅承载 lessons 运行时搬迁（非任务 schema 迁移入口）；"
+    "行为面由迁移相关测试覆盖",
     "orchd/nogit.py": "无 git 模式降级；行为面由 tests/test_nogit*.py 覆盖",
     "orchd/parallel_face.py": "共享核心面与子域并行面；由 test_concurrency 覆盖",
     "orchd/packages.py": "同 source 包谓词（中立低层，serial_busy_siblings 迁入）；"

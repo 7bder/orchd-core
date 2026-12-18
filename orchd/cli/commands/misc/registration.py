@@ -21,10 +21,8 @@ from .commands import (
 from .evidence import _cmd_ci_record, _cmd_full_regression
 from .storage import (
     _cmd_layout_migrate,
-    _cmd_migrate,
     _cmd_storage_recutover,
     _cmd_storage_rollback,
-    _cmd_upgrade,
 )
 
 def register(sub) -> None:
@@ -74,26 +72,6 @@ def register(sub) -> None:
     p.add_argument("--dry-run", action="store_true",
                    help="只计算搬运计划，不写任何文件")
     p.set_defaults(func=_cmd_ledger_compact)
-
-    # migrate（W1-③）：schema 版本前移（改版本号 + v3 恒建归档空骨架；--dry-run 只算计划）
-    p = sub.add_parser(
-        "migrate",
-        help="schema 版本前移至最新：改 schema_version 并恒建 definition_archive 空骨架（v3 破坏性变更），账本零触碰；--dry-run 只算计划",
-    )
-    p.add_argument("--path", default=None, help="master 文件，默认 canonical 主工作树 .orchd/_master.json")
-    p.add_argument("--dry-run", action="store_true", help="只计算迁移计划，不写文件")
-    p.add_argument("--retreat", action="store_true", help="回退到最早版本（回滚通道）")
-    p.set_defaults(func=_cmd_migrate)
-
-    # upgrade（task-schema-upgrade-gate）：一站式 schema 升级（migrate + validate + doctor）
-    p = sub.add_parser(
-        "upgrade",
-        help="一站式 schema 升级：前移至最新（v3 建 definition_archive 空骨架）+ 迁移 lessons"
-             "+ validate + doctor 版本检查；幂等，--check 只报告落后不写盘",
-    )
-    p.add_argument("--path", default=None, help="master 文件，默认 canonical 主工作树 .orchd/_master.json")
-    p.add_argument("--check", action="store_true", help="只报告当前/最新版本与落后状态，不写任何文件")
-    p.set_defaults(func=_cmd_upgrade)
 
     # master-archive（task-master-archive-write-channel）：终态任务**定义**归档
     # 写入通道，与 ledger-compact（终态任务**事件**归档）对称。

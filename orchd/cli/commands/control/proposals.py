@@ -235,7 +235,7 @@ def _expand_serial_order(data: dict, register: str) -> list[dict]:
 
 
 def _schema_task_contract() -> tuple[tuple[str, ...], dict[str, Any]]:
-    """注册必填字段与 schema 缺省值（唯一真源：``schema/_master.schema.json``）。
+    """注册必填字段与 schema 缺省值（唯一真源：``schema/v3/_master.schema.json``）。
 
     task-engine-defect-fix-unified-u8 AC1：旧实现把 11 字段清单硬编码在代码里，
     与 schema ``tasks[].required``（6 项）及 ``rules/intake.md`` 三处漂移。改为
@@ -253,8 +253,8 @@ def _schema_task_contract() -> tuple[tuple[str, ...], dict[str, Any]]:
             ErrorCode.E001,
             f"register_schema_unreadable: 无法读取 schema 的 tasks[] 契约: {exc}",
             [{
-                "schema": "schema/_master.schema.json",
-                "hint": ("确认仓库内 schema/_master.schema.json 存在，且 "
+                "schema": "schema/v3/_master.schema.json",
+                "hint": ("确认仓库内 schema/v3/_master.schema.json 存在，且 "
                          "tasks[].items.required / default 可解析后重试"),
             }],
         ) from exc
@@ -263,7 +263,7 @@ def _schema_task_contract() -> tuple[tuple[str, ...], dict[str, Any]]:
             ErrorCode.E001,
             "register_schema_unreadable: schema 的 tasks[].required 为空",
             [{
-                "schema": "schema/_master.schema.json",
+                "schema": "schema/v3/_master.schema.json",
                 "hint": "schema 的 properties.tasks.items.required 必须列出注册必填字段",
             }],
         )
@@ -455,7 +455,7 @@ def _append_registered_task(
                 "missing": missing,
                 "required": list(required),
                 "hint": (
-                    "按 schema/_master.schema.json 的 tasks[].required 补齐下列字段后重试："
+                    "按 schema/v3/_master.schema.json 的 tasks[].required 补齐下列字段后重试："
                     + "、".join(missing)
                     + "（id 可由 name 自动派生；带 default 的字段由注册自动补齐，无需手填）"
                 ),

@@ -141,9 +141,54 @@ def _select_backend(orchd_dir: Path, *, readonly: bool = False) -> StorageBacken
       库存在时以 ``mode=ro`` 打开已迁移库。
     """
     from orchd.ledger import resolve_store_dir
-    kind = resolve_backend_kind()
-    store_dir = resolve_store_dir(orchd_dir)
+    store_dir = Path(resolve_store_dir(orchd_dir))
+    from orchd.storage.mode import (
+        backend_locked_error, read_storage_mode, write_storage_mode,
+    )
+
+    raw_requested = os.environ.get(_STORAGE_BACKEND_ENV)
+    requested = (
+        raw_requested.strip().lower()
+        if raw_requested is not None and raw_requested.strip() else None
+    )
+    if requested not in (None, "file", "sqlite"):
+        raise OrchdError(
+            ErrorCode.E007,
+            f"storage_backend_unknown: {ORCHD_STORAGE_BACKEND_ENV}={requested!r} 非法",
+            [{"env": ORCHD_STORAGE_BACKEND_ENV, "value": requested,
+              "allowed": ["file", "sqlite"], "hint": "取值仅 file / sqlite"}],
+        )
+    recorded = read_storage_mode(store_dir)
+    explicit_transfer = os.environ.get("_ORCHD_STORAGE_TRANSFER") == "1"
+    legacy_state = any(
+        (store_dir / name).is_file()
+        for name in ("_ledger.jsonl", "_checkpoint.json", "_ledger.archive.jsonl")
+    )
+    db_present = sqlite_db_path(store_dir).is_file()
+    if recorded is not None:
+        if requested is not None and requested != recorded and not explicit_transfer:
+            raise backend_locked_error(store_dir, recorded, requested)
+        kind = requested if explicit_transfer and requested else recorded
+    elif db_present:
+        # Before receipts existed, sqlite was the default.  Keep that owner on
+        # upgrade (the doctor reports leftover live files separately); never
+        # reinterpret an existing database as a file store just because a
+        # rollback export is lying beside it.
+        if requested == "file":
+            raise backend_locked_error(store_dir, "sqlite", requested)
+        kind = "sqlite"
+    elif legacy_state:
+        # An upgraded file ledger (including a checkpoint-only bootstrap)
+        # stays readable by its owning backend; migration is an explicit act.
+        if requested == "sqlite":
+            kind = "sqlite"
+        else:
+            kind = "file"
+    else:
+        kind = requested or "sqlite"
     if kind == "file":
+        if not readonly and (recorded is None and (requested or legacy_state)):
+            write_storage_mode(store_dir, "file")
         return FilesystemBackend(store_dir)
     if kind == "sqlite":
         from orchd.storage.sqlite import SqliteBackend
@@ -153,6 +198,7 @@ def _select_backend(orchd_dir: Path, *, readonly: bool = False) -> StorageBacken
         backend = SqliteBackend(store_dir, readonly=readonly)
         if readonly:
             return backend
+        migrated = False
         try:
             # task-migration-store-lock：迁移全程持 store 文件锁（双检）——
             # 两进程同时首开同一账本根时串行化，判空与导入不再交错双插。
@@ -162,6 +208,7 @@ def _select_backend(orchd_dir: Path, *, readonly: bool = False) -> StorageBacken
                 try:
                     if backend.needs_migration():
                         backend.import_jsonl()
+                        migrated = True
                 finally:
                     backend.release_lock()
         except OrchdError:
@@ -171,14 +218,12 @@ def _select_backend(orchd_dir: Path, *, readonly: bool = False) -> StorageBacken
             raise
         except Exception:
             pass  # best-effort：迁移失败保留 jsonl，后续命令可重试
+        if backend.db_path.is_file():
+            backend.ensure_canonical_sequence()
+        if recorded is None and (requested or db_present or migrated):
+            write_storage_mode(store_dir, "sqlite")
         return backend
-    raise OrchdError(
-        ErrorCode.E007,
-        f"storage_backend_unknown: {ORCHD_STORAGE_BACKEND_ENV}={kind!r} 非法",
-        [{"env": _STORAGE_BACKEND_ENV, "value": kind,
-          "allowed": ["file", "sqlite"],
-          "hint": "取值仅 file / sqlite（缺省 sqlite）"}],
-    )
+    raise AssertionError(f"unreachable storage backend: {kind}")
 
 
 def open_store(orchd_dir: Path | str) -> Store:

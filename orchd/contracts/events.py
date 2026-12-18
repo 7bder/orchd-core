@@ -98,18 +98,20 @@ CONTRACTS: dict[str, dict[str, Any]] = {
         "required": frozenset(),
         "optional": frozenset({
             "changes_description", "attempt_count", "concerns", "verify",
+            "claim_event_id",
         }),
     },
     EVENT_REVIEW_READY: {
         "version": 1,
         "required": frozenset(),
-        "optional": frozenset({"review_type"}),
+        "optional": frozenset({"review_type", "attempt_id"}),
     },
     EVENT_REVIEW_CLAIMED: {
         "version": 1,
         "required": frozenset(),
         "optional": frozenset({
             "baseline_sha", "is_self_review", "review_type",
+            "attempt_id", "review_ready_event_id",
         }),
     },
     EVENT_REVIEW_SUBMITTED: {
@@ -118,6 +120,8 @@ CONTRACTS: dict[str, dict[str, Any]] = {
         "optional": frozenset({
             "review_type", "is_self_review", "merge_warning",
             "comments", "rework_scope", "merge_pending", "review_points",
+            "attempt_id", "review_ready_event_id", "review_claim_event_id",
+            "baseline_sha", "reviewed_sha",
         }),
     },
     EVENT_FORCE_STATUS: {

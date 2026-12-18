@@ -313,12 +313,13 @@ def validate_quality(
         for j, ac in enumerate(ac_list):
             if not isinstance(ac, str):
                 continue
-            # 检查白名单豁免
-            if any(phrase in ac for phrase in _VAGUE_WORDS_WHITELIST):
-                continue
+            # 白名单短语先遮蔽再扫，防“应该能正常执行”借白名单整条绕过
+            masked = ac
+            for phrase in sorted(_VAGUE_WORDS_WHITELIST, key=len, reverse=True):
+                masked = masked.replace(phrase, "\0")
             # 检查模糊词
             for vague in _VAGUE_WORDS:
-                if vague in ac:
+                if vague in masked:
                     errors.append(
                         ValidationError(
                             code=ErrorCode.E023,
@@ -331,7 +332,7 @@ def validate_quality(
                 # 无模糊词命中 → 结构术语可解析性（task-ac-term-resolvability，
                 # 并入 E023 家族：同一条 AC 只报一次，去重不叠加）。
                 for _term in _term_candidates.get((i, j), []):
-                    if _term in _STRUCTURAL_TERM_ALLOWLIST:
+                    if _term not in masked or _term in _STRUCTURAL_TERM_ALLOWLIST:
                         continue
                     if _term in _corpus():
                         continue

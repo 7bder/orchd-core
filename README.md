@@ -221,7 +221,7 @@ python .orchd/__main__.py review --task <id> ...        # 提交审查结论（A
 
 ## CLI 命令一览
 
-所有命令统一 JSON（UTF-8）输出，统一用 `python .orchd/__main__.py <命令>` 调用。按用途分组（34 个命令全量）：
+所有命令统一 JSON（UTF-8）输出，统一用 `python .orchd/__main__.py <命令>` 调用。按用途分组（33 个命令全量）：
 
 
 
@@ -233,7 +233,7 @@ python .orchd/__main__.py review --task <id> ...        # 提交审查结论（A
 
 * **诊断与维护**：`status` 全局状态・`show` 单任务卡面・`watchdog` 僵死巡检・`doctor` 仓库完整性检测・`sync` 账本跨设备同步・`ledger-compact` 账本归档压实・`context-digest` 读取指纹・`git` git 写操作代理
 
-* **想法与摄入**：`idea` 想法摄入・`ideas` 台账盘点・`ideas-archive` 归档・`intake` 提交摄入产物・`roadmap-land` 版本规划落地・`layout-migrate` 布局迁移・`migrate` schema 迁移
+* **想法与摄入**：`idea` 想法摄入・`ideas` 台账盘点・`ideas-archive` 归档・`intake` 提交摄入产物・`roadmap-land` 版本规划落地・`layout-migrate` 布局迁移
 
 * **经验回灌**：`lesson` 自愈经验打点与审核
 
@@ -257,7 +257,8 @@ python .orchd/__main__.py review --task <id> ...        # 提交审查结论（A
 你的项目/
 └── .orchd/
     ├── orchd/                  # vendored 只读引擎（cli / spec / split / ledger / pool / onboard / report / errors / gitops / ideas / doctor）
-    ├── schema/_master.schema.json
+    ├── schema/v3/_master.schema.json   # 1.7 仅接受 schema_version=3；无顶层/v2 schema 与 migrate/upgrade 命令
+    ├── VERSION                 # 版本收据（安装器 --update 优先写入源树 VERSION，其次包元数据）
     ├── templates/              # architect / implementer / spec-reviewer / code-reviewer prompt
     ├── docs/decomposition-guide.md
     ├── rules/                  # agent 规则目录（session / intake / verify / git / review 等）
@@ -278,3 +279,9 @@ python .orchd/__main__.py review --task <id> ...        # 提交审查结论（A
 ## 许可
 
 MIT License。详见 [LICENSE](LICENSE)。
+## 本地构建验证
+
+正式/本地构建请先在仓库外临时目录暂存干净源码（排除 `.git`、`build/`、`dist/`、`*.egg-info`
+与缓存的 `__pycache__`/`.pytest_cache`/`.ruff_cache`/`.mypy_cache`），再在该目录执行
+`python -m build --no-isolation --outdir <仓库外> --sdist --wheel`；可用
+`python scripts/verify_build_cleanup.py` 检查仓库根无 `build/`。

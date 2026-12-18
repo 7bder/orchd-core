@@ -1,5 +1,5 @@
 """Schema 派生策略（W1-②）。任务字段集合的唯一真源是
-``schema/_master.schema.json`` 的 ``x-amendable`` /
+``schema/v3/_master.schema.json`` 的 ``x-amendable`` /
 ``x-terminal-attachable`` 注解；本模块只做机读推导，不手写集合。
 
 调用方切换在 W1-④；此前 split.py 手写 frozenset 仍为执行真源，
@@ -12,19 +12,19 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-import orchd
-
-
 def _schema_path() -> Path:
-    """``<repo>/schema/_master.schema.json``。
+    """``schema/v3/_master.schema.json``（包内 v3 优先，否则源码树 v3）。
 
     W7-A：锚点取 ``orchd.__file__``（包根）而非本文件层级——拆包 / 搬迁后不再静默错根。
+    orchd 1.7 只解析 v3（无顶层/v2 回退）。
     """
-    return Path(orchd.__file__).resolve().parent.parent / "schema" / "_master.schema.json"
+    from orchd.spec.schema import _resolve_schema_path
+
+    return _resolve_schema_path()
 
 
 def _schema_document() -> dict:
-    """读取无版本回退 schema（与 spec 校验共用 fail-closed 读取路径）。
+    """读取 v3 任务 schema（与 spec 校验共用 fail-closed 读取路径）。
 
     惰性导入 ``orchd.spec.schema``：导入 ``orchd.spec`` 包会连带加载结构校验子模块，
     放在函数体内可避免模块级导入顺序耦合。

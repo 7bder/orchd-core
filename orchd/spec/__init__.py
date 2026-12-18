@@ -43,12 +43,13 @@ from orchd.spec.declarations import (
 )
 
 from orchd.spec.schema import (
-    _DEFAULT_SCHEMA_PATH,
     _SCHEMA_DIR,
+    _SCHEMA_VERSION,
     _build_validator,
     _load_schema,
     _resolve_schema_path,
     jsonschema_available,
+    load_default_schema,
     spec_degraded_guard,
 )
 
@@ -123,8 +124,10 @@ from orchd.spec.quality import (
 )
 
 from orchd.spec.sources import (
+    NEW_TASK_SOURCE_MISSING_MESSAGE,
     _validate_additional_sources,
     validate_source,
+    new_task_source_missing,
     _exact_ref_match,
     _check_idea_reference,
     _roadmap_section_headers,

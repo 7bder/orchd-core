@@ -365,7 +365,8 @@ def _cmd_ledger_repair(args):
 
     result = repair_row(
         Path(getattr(args, "path", ".")),
-        int(args.row),
+        int(args.row) if getattr(args, "row", None) is not None else None,
+        event_id=getattr(args, "event_id", None),
         dry_run=bool(getattr(args, "dry_run", False)),
         quarantine=bool(getattr(args, "quarantine", False)),
     )
@@ -948,7 +949,9 @@ def register(sub) -> None:
     p = sub.add_parser("ledger", help="账本维护（repair：单行 schema 修复/隔离）")
     lp = p.add_subparsers(dest="ledger_command")
     rp = lp.add_parser("repair", help="修复单行事件字段类型错误，或隔离未知形态")
-    rp.add_argument("--row", type=int, required=True, help="物理行号（1-based）")
+    target = rp.add_mutually_exclusive_group(required=True)
+    target.add_argument("--row", type=int, help="后端 1-based 行号；旧用法")
+    target.add_argument("--event-id", help="按稳定事件 ID 定位（推荐）")
     rp.add_argument("--path", default=".", help="项目根目录（含 .orchd），默认当前目录")
     rp.add_argument("--dry-run", action="store_true", help="只报告不落盘")
     rp.add_argument("--quarantine", action="store_true",
@@ -981,4 +984,3 @@ def register(sub) -> None:
     p.add_argument("--master", default=None,
                    help=f"master 路径（默认 canonical 主工作树 {MASTER_REL_PATH}）")
     p.set_defaults(func=_cmd_milestone_check)
-

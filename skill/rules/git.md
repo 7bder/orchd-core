@@ -208,6 +208,7 @@ E007 `details.reason=stale_base` 的 guidance 按上述两站点分流（文案�
 | `docs/kernel-contract.md` | docs done 产物（done 提交/声明域可写） |
 | `docs/runtime-spec.md` | docs done 产物（done 提交/声明域可写） |
 | `docs/user-manual.md` | docs done 产物（done 提交/声明域可写） |
+| `docs/contract-drift-matrix.md` | 主产物（仅物化提交可写） |
 
 - 物化提交由 `ORCHD_SURFACE_MATERIALIZE` 标记；任务分支手工写主产物仍 E020。
 - 写集单一派生：`orchd/surfaces.py::engine_managed_writes`，pre-commit、done 提交、越界守卫、merge materialize 临时 hook 四处同源消费。

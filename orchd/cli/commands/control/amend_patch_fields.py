@@ -19,7 +19,7 @@ def _amend_conflict_policy(master) -> tuple[str, str | None]:
 
     Returns:
         ``(policy, invalid_raw)``；``invalid_raw`` 非空表示读到非法值，调用方必须
-        留痕（非法值可达是 schema 的刻意设计，见 ``schema/_master.schema.json``
+        留痕（非法值可达是 schema 的刻意设计，见 ``schema/v3/_master.schema.json``
         对 ``conflict_policy`` 不设 enum 的理由）。
     """
     config = getattr(master, "config", None)

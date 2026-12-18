@@ -385,7 +385,7 @@ def unknown_task_fields(tasks: Iterable[Any]) -> list[dict[str, Any]]:
                 "field": field,
                 "path": f"$.tasks[{task_id}].{field}",
                 "reason": (f"字段 {field!r} 未在 orchd/contracts/task_schema.py "
-                           "TASK_FIELDS 与 schema/_master.schema.json 登记"),
+                           "TASK_FIELDS 与 schema/v3/_master.schema.json 登记"),
                 "allowed_fields": sorted(TASK_FIELDS),
                 "fix_command": (f"从提案删除 {field!r}（先确认提示词拼写），"
                                 "或先在该卡写集内登记字段与 schema"),
